@@ -1274,6 +1274,29 @@ func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef, command string) (
 	return app.agents.Resume(taskID, directory, agentKind, current.AgentChatPermissionMode, sessionRef, command)
 }
 
+// ListAgentSessionHistory 列出当前任务目录下 Claude/Codex 的原生会话记录。
+func (app *App) ListAgentSessionHistory(taskID string) ([]agent.ExternalSessionSummary, error) {
+	_, directory, _, err := app.taskOperationContext(taskID)
+	if err != nil {
+		return nil, err
+	}
+	return agent.ListExternalSessions(directory)
+}
+
+// ReadAgentSessionHistory 读取一个原生会话的历史分页。
+func (app *App) ReadAgentSessionHistory(taskID, agentKind, sessionRef, cursor string) (agent.HistoryPage, error) {
+	_, directory, _, err := app.taskOperationContext(taskID)
+	if err != nil {
+		return agent.HistoryPage{}, err
+	}
+	return agent.ReadExternalHistory(directory, agentKind, sessionRef, cursor)
+}
+
+// CheckAgentAttachmentPaths 检查粘贴路径是普通文件、文件夹还是不存在。
+func (app *App) CheckAgentAttachmentPaths(paths []string) ([]agent.AttachmentPathCheck, error) {
+	return agent.CheckAttachmentPaths(paths), nil
+}
+
 func (app *App) GetAgentSession(taskID, sessionID string) (agent.SessionInfo, error) {
 	info, found := app.agents.Get(taskID, sessionID)
 	if !found {

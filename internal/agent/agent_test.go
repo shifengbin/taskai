@@ -358,6 +358,19 @@ func TestClaudeAskUserQuestionToolResultDoesNotCreateToolCard(t *testing.T) {
 	}
 }
 
+func TestClaudeAskUserQuestionToolUseDoesNotCreateToolCard(t *testing.T) {
+	session, events := newTestSession(AgentClaude)
+	session.handleClaudeLine([]byte(`{
+		"type":"assistant","message":{"id":"message-1","content":[{"type":"tool_use","id":"call-1","name":"AskUserQuestion",
+		"input":{"questions":[{"question":"今天天气如何？","options":[{"label":"晴天"}]}]}}]}
+	}`))
+	for _, event := range *events {
+		if event.Type == EventToolStarted {
+			t.Fatalf("AskUserQuestion 不应生成工具卡片: %#v", event.Data)
+		}
+	}
+}
+
 func TestAnswerClaudeQuestionWritesAnswers(t *testing.T) {
 	session, _ := newTestSession(AgentClaude)
 	buffer := &bufferWriteCloser{}

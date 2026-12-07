@@ -1,0 +1,386 @@
+package agent
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type codexHistoryContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type codexHistoryPayload struct {
+	Type      string                `json:"type"`
+	ID        string                `json:"id"`
+	SessionID string                `json:"session_id"`
+	ThreadID  string                `json:"thread_id"`
+	Cwd       string                `json:"cwd"`
+	Timestamp string                `json:"timestamp"`
+	Role      string                `json:"role"`
+	Message   string                `json:"message"`
+	Content   []codexHistoryContent `json:"content"`
+	Summary   []codexHistoryContent `json:"summary"`
+	Name      string                `json:"name"`
+	Arguments string                `json:"arguments"`
+	Input     string                `json:"input"`
+	CallID    string                `json:"call_id"`
+	Output    string                `json:"output"`
+}
+
+type codexHistoryLine struct {
+	Type      string              `json:"type"`
+	Timestamp string              `json:"timestamp"`
+	Payload   codexHistoryPayload `json:"payload"`
+}
+
+type codexHistoryFile struct {
+	path       string
+	sessionRef string
+	cwd        string
+	at         time.Time
+	mod        time.Time
+}
+
+func codexHistoryHome() string {
+	if value := strings.TrimSpace(os.Getenv("CODEX_HOME")); value != "" {
+		return value
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".codex")
+}
+
+// readCodexSessionMeta 读取 rollout 第一行的 session_meta。
+func readCodexSessionMeta(path string) (codexHistoryFile, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return codexHistoryFile{}, false
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, historyFileReadBuf)
+	line, err := reader.ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return codexHistoryFile{}, false
+	}
+	var entry codexHistoryLine
+	if json.Unmarshal(line, &entry) != nil || entry.Type != "session_meta" {
+		return codexHistoryFile{}, false
+	}
+	sessionRef := firstNonEmpty(entry.Payload.SessionID, entry.Payload.ID, entry.Payload.ThreadID)
+	if !safeHistorySessionRef(sessionRef) || strings.TrimSpace(entry.Payload.Cwd) == "" {
+		return codexHistoryFile{}, false
+	}
+	at := parseHistoryTime(firstNonEmpty(entry.Payload.Timestamp, entry.Timestamp))
+	info, statErr := os.Stat(path)
+	mod := time.Time{}
+	if statErr == nil {
+		mod = info.ModTime()
+	}
+	if at.IsZero() {
+		at = mod
+	}
+	return codexHistoryFile{path: path, sessionRef: sessionRef, cwd: entry.Payload.Cwd, at: at, mod: mod}, true
+}
+
+func codexHistoryFiles(directory string) []codexHistoryFile {
+	home := codexHistoryHome()
+	if home == "" {
+		return nil
+	}
+	roots := []string{filepath.Join(home, "sessions"), filepath.Join(home, "archived_sessions")}
+	files := make([]codexHistoryFile, 0)
+	for _, root := range roots {
+		_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return nil
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
+				return nil
+			}
+			current, ok := readCodexSessionMeta(path)
+			if !ok {
+				return nil
+			}
+			if !sameHistoryDirectory(canonicalHistoryDirectory(current.cwd), directory) {
+				return nil
+			}
+			files = append(files, current)
+			return nil
+		})
+	}
+	return files
+}
+
+func listCodexHistorySessions(directory string) ([]ExternalSessionSummary, error) {
+	files := codexHistoryFiles(directory)
+	groups := make(map[string][]codexHistoryFile)
+	for _, file := range files {
+		groups[file.sessionRef] = append(groups[file.sessionRef], file)
+	}
+	summaries := make([]ExternalSessionSummary, 0, len(groups))
+	for sessionRef, group := range groups {
+		sortCodexHistoryFiles(group)
+		paths := make([]string, 0, len(group))
+		updatedAt := time.Time{}
+		for _, file := range group {
+			paths = append(paths, file.path)
+			if file.mod.After(updatedAt) {
+				updatedAt = file.mod
+			}
+			if file.at.After(updatedAt) {
+				updatedAt = file.at
+			}
+		}
+		title := readCodexHistoryTitle(paths)
+		if title == "" {
+			title = "Codex · " + shortSessionRef(sessionRef)
+		}
+		summaries = append(summaries, ExternalSessionSummary{
+			Agent: AgentCodex, SessionRef: sessionRef, Cwd: directory, Title: title, UpdatedAt: updatedAt,
+		})
+	}
+	return summaries, nil
+}
+
+var errCodexHistoryTitleFound = errors.New("codex history title found")
+
+func readCodexHistoryTitle(paths []string) string {
+	for _, path := range paths {
+		title := ""
+		err := scanHistoryLines(path, func(line []byte) error {
+			var entry codexHistoryLine
+			if json.Unmarshal(line, &entry) != nil {
+				return nil
+			}
+			if entry.Type == "response_item" && entry.Payload.Type == "message" && entry.Payload.Role == "user" {
+				title = historyTitle(codexHistoryContentText(entry.Payload.Content))
+			} else if entry.Type == "event_msg" && entry.Payload.Type == "user_message" {
+				title = historyTitle(entry.Payload.Message)
+			}
+			if title != "" {
+				return errCodexHistoryTitleFound
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errCodexHistoryTitleFound) {
+			continue
+		}
+		if title != "" {
+			return title
+		}
+	}
+	return ""
+}
+
+func findCodexHistorySource(directory, sessionRef string) (historySource, error) {
+	files := codexHistoryFiles(directory)
+	matching := make([]codexHistoryFile, 0)
+	for _, file := range files {
+		if file.sessionRef == sessionRef {
+			matching = append(matching, file)
+		}
+	}
+	if len(matching) == 0 {
+		return historySource{}, errors.New("会话记录不存在")
+	}
+	sortCodexHistoryFiles(matching)
+	paths := make([]string, 0, len(matching))
+	for _, file := range matching {
+		paths = append(paths, file.path)
+	}
+	return historySource{agent: AgentCodex, sessionRef: sessionRef, files: paths, signature: historySignature(paths)}, nil
+}
+
+func sortCodexHistoryFiles(files []codexHistoryFile) {
+	sort.SliceStable(files, func(i, j int) bool {
+		if files[i].at.Equal(files[j].at) {
+			return files[i].path < files[j].path
+		}
+		return files[i].at.Before(files[j].at)
+	})
+}
+
+// parseCodexHistory 把 rollout 解析成聊天条目，并合并同一 thread 的多个文件。
+func parseCodexHistory(source historySource) ([]HistoryItem, error) {
+	items := make([]HistoryItem, 0)
+	toolIndex := make(map[string]int)
+	seenMessages := make(map[string]bool)
+	messageCount := 0
+	for _, path := range source.files {
+		err := scanHistoryLines(path, func(line []byte) error {
+			var entry codexHistoryLine
+			if json.Unmarshal(line, &entry) != nil || entry.Type != "response_item" {
+				return nil
+			}
+			payload := entry.Payload
+			switch payload.Type {
+			case "message":
+				if payload.Role != "user" && payload.Role != "assistant" {
+					return nil
+				}
+				text := codexHistoryContentText(payload.Content)
+				if strings.TrimSpace(text) == "" {
+					return nil
+				}
+				itemID := payload.ID
+				if itemID == "" {
+					itemID = payload.Role + "-" + strconv.Itoa(messageCount)
+				}
+				messageCount++
+				if seenMessages[itemID] {
+					return nil
+				}
+				seenMessages[itemID] = true
+				items = append(items, HistoryItem{ID: itemID, Kind: payload.Role, Text: text})
+			case "reasoning":
+				text := codexHistoryContentText(payload.Summary)
+				if strings.TrimSpace(text) == "" {
+					text = codexHistoryContentText(payload.Content)
+				}
+				if strings.TrimSpace(text) == "" {
+					return nil
+				}
+				itemID := payload.ID
+				if itemID == "" {
+					itemID = "reasoning-" + strconv.Itoa(messageCount)
+				}
+				messageCount++
+				if seenMessages[itemID] {
+					return nil
+				}
+				seenMessages[itemID] = true
+				items = append(items, HistoryItem{ID: itemID, Kind: "reasoning", Text: text})
+			case "function_call", "custom_tool_call":
+				appendCodexHistoryTool(&items, toolIndex, payload)
+			default:
+				if strings.HasSuffix(payload.Type, "_call") {
+					appendCodexHistoryTool(&items, toolIndex, payload)
+				} else if payload.Type == "function_call_output" || payload.Type == "custom_tool_call_output" {
+					completeCodexHistoryTool(items, toolIndex, payload)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	finishInterruptedHistoryTools(items)
+	return items, nil
+}
+
+func appendCodexHistoryTool(items *[]HistoryItem, toolIndex map[string]int, payload codexHistoryPayload) {
+	callID := firstNonEmpty(payload.CallID, payload.ID)
+	if callID == "" {
+		return
+	}
+	if _, found := toolIndex[callID]; found {
+		return
+	}
+	name := firstNonEmpty(payload.Name, payload.Type)
+	rawInput := firstNonEmpty(payload.Arguments, payload.Input)
+	*items = append(*items, HistoryItem{
+		ID: callID, Kind: "tool", Name: name, Title: codexHistoryToolTitle(name, rawInput), Status: "running",
+	})
+	toolIndex[callID] = len(*items) - 1
+}
+
+func completeCodexHistoryTool(items []HistoryItem, toolIndex map[string]int, payload codexHistoryPayload) {
+	index, found := toolIndex[payload.CallID]
+	if !found {
+		return
+	}
+	status, exitCode := codexHistoryExitStatus(payload.Output)
+	items[index].Status = status
+	items[index].Output = payload.Output
+	items[index].ExitCode = exitCode
+}
+
+func codexHistoryContentText(parts []codexHistoryContent) string {
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part.Text) != "" {
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+func codexHistoryToolTitle(name, raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return name
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(raw), &payload) == nil {
+		for _, key := range []string{"cmd", "command", "file_path", "path", "query", "description", "prompt"} {
+			if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+				return historyTitle(value)
+			}
+		}
+	}
+	return name
+}
+
+func codexHistoryExitStatus(output string) (string, *int) {
+	for _, marker := range []string{"Exit code: ", "Process exited with code ", "exited with code "} {
+		index := strings.Index(output, marker)
+		if index < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(output[index+len(marker):])
+		digits := make([]byte, 0, 4)
+		for _, char := range rest {
+			if char < '0' || char > '9' {
+				break
+			}
+			digits = append(digits, byte(char))
+		}
+		if len(digits) == 0 {
+			continue
+		}
+		code, err := strconv.Atoi(string(digits))
+		if err != nil {
+			continue
+		}
+		status := "success"
+		if code != 0 {
+			status = "error"
+		}
+		return status, &code
+	}
+	return "success", nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func parseHistoryTime(value string) time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed
+		}
+	}
+	return time.Time{}
+}

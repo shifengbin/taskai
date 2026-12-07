@@ -280,8 +280,12 @@ func (manager *Manager) session(taskID, sessionID string) *Session {
 
 func (manager *Manager) remove(sessionID string) {
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
+	session := manager.sessions[sessionID]
 	delete(manager.sessions, sessionID)
+	manager.mu.Unlock()
+	if session != nil && session.sessionRef != "" {
+		ReleaseAgentHistory(session.Agent, session.sessionRef)
+	}
 }
 
 type Session struct {

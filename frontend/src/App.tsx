@@ -65,6 +65,8 @@ import {
 	resolveAgentQuestion,
 	type AgentChatState,
 	type AgentAttachment,
+	type AgentHistoryPage,
+	type AgentHistorySummary,
 	type AgentInputPart,
 	type AgentQuestionAnswer,
 	type AgentSessionRecord,
@@ -202,8 +204,13 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [agentSessions, setAgentSessions] = useState<AgentSessionRecord[]>([])
   const [agentHistories, setAgentHistories] = useState<AgentHistoryRecord[]>([])
   const [selectedAgentSessionID, setSelectedAgentSessionID] = useState<string>()
+  const [agentInputFocusRequest, setAgentInputFocusRequest] = useState(0)
   const [agentChatStates, setAgentChatStates] = useState<Record<string, AgentChatState>>({})
   const [agentMessageQueues, setAgentMessageQueues] = useState<Record<string, QueuedAgentMessage[]>>({})
+  const [agentHistoryPages, setAgentHistoryPages] = useState<Record<string, {cursor: string; hasMore: boolean; loading: boolean}>>({})
+  const [externalAgentSessions, setExternalAgentSessions] = useState<AgentHistorySummary[]>([])
+  const [externalAgentSessionsLoading, setExternalAgentSessionsLoading] = useState(false)
+  const [externalAgentSessionsError, setExternalAgentSessionsError] = useState<string>()
   const [agentRestoreComplete, setAgentRestoreComplete] = useState(false)
   const selectedAgentSessionIDRef = useRef<string | undefined>(undefined)
   const agentSessionsRef = useRef<AgentSessionRecord[]>([])
@@ -484,18 +491,17 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   useEffect(() => {
     const timer = window.setTimeout(() => {
       for (const session of agentSessions) {
-        const chat = agentChatStates[session.id]
-        if (!session.sessionRef || !chat || chat.items.length === 0) {
+        if (!session.sessionRef) {
           continue
         }
         saveAgentHistory({
           taskId: session.taskId, agent: session.agent, sessionRef: session.sessionRef,
-          command: session.command, title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat.items,
+          command: session.command, title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(),
         })
       }
     }, 600)
     return () => window.clearTimeout(timer)
-  }, [agentSessions, agentChatStates])
+  }, [agentSessions])
 
   useEffect(() => {
     const preventFileDropNavigation = (event: DragEvent) => {
@@ -1157,6 +1163,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     setSelectedTaskID(session.taskId)
     setSelectedTerminalID(undefined)
     setSelectedAgentSessionID(session.id)
+    setAgentInputFocusRequest((current) => current + 1)
     setAgentSessions((current) => current.map((item) => item.id === session.id && item.status === 'unread'
       ? {...item, status: item.state === 'working' ? 'working' : 'idle'}
       : item))
@@ -1348,17 +1355,21 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   }
 
   const removeAgentSession = (session: AgentSessionRecord, persistHistory = true) => {
-    const chat = agentChatStatesRef.current[session.id]
-    if (persistHistory && session.sessionRef && (chat?.items.length ?? 0) > 0) {
+    if (persistHistory && session.sessionRef) {
       const record: AgentHistoryRecord = {
         taskId: session.taskId, agent: session.agent, sessionRef: session.sessionRef,
-        command: session.command, title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat?.items ?? [],
+        command: session.command, title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(),
       }
       saveAgentHistory(record)
       upsertAgentHistory(record)
     }
     setAgentSessions((current) => current.filter((item) => item.id !== session.id))
     setAgentChatStates((current) => {
+      const next = {...current}
+      delete next[session.id]
+      return next
+    })
+    setAgentHistoryPages((current) => {
       const next = {...current}
       delete next[session.id]
       return next
@@ -1401,7 +1412,6 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
         return
       }
       const taskIDs = new Set(loadedTasks.filter((task) => task.status !== 'completed').map((task) => task.id))
-      const histories = loadAllAgentHistories()
       let selected: {sessionID: string; taskID: string} | undefined
       for (const saved of state.sessions) {
         if (!taskIDs.has(saved.taskId)) {
@@ -1421,21 +1431,25 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
           continue
         }
         try {
+          const page = await api.readAgentSessionHistory(saved.taskId, saved.agent, saved.sessionRef)
           const info = await api.resumeAgentChat(saved.taskId, saved.agent, saved.sessionRef, saved.command)
           const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: saved.title, alias: saved.alias}
           setAgentSessions((current) => current.some((session) => (
             session.taskId === record.taskId && session.agent === record.agent && session.sessionRef === record.sessionRef
           )) ? current : [...current, record])
-          const history = histories.find((item) => item.taskId === saved.taskId && item.agent === saved.agent && item.sessionRef === saved.sessionRef)
           setAgentChatStates((current) => ({
             ...current,
-            [record.id]: {...(current[record.id] ?? createAgentChatState()), items: history?.items ?? []},
+            [record.id]: {...(current[record.id] ?? createAgentChatState()), items: page.items},
+          }))
+          setAgentHistoryPages((current) => ({
+            ...current,
+            [record.id]: {cursor: page.nextCursor, hasMore: page.hasMore, loading: false},
           }))
           if (selectedMatch) {
             selected = {sessionID: record.id, taskID: record.taskId}
           }
         } catch {
-          // 恢复失败的历史仍留在 /resume 中，不阻塞应用启动。
+          // 原生记录不存在或恢复失败时跳过，不阻塞应用启动。
         }
       }
       if (selected) {
@@ -1449,9 +1463,25 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
   }
 
-  const restoreAgentSession = async (history: AgentHistoryRecord) => {
+  /** 拉取当前任务目录下的 Claude/Codex 原生会话列表。 */
+  const listExternalAgentSessions = async (taskID: string) => {
+    setExternalAgentSessionsLoading(true)
+    setExternalAgentSessionsError(undefined)
+    try {
+      const sessions = await api.listAgentSessionHistory(taskID)
+      setExternalAgentSessions(sessions)
+    } catch (error) {
+      setExternalAgentSessions([])
+      setExternalAgentSessionsError(errorMessage(error))
+    } finally {
+      setExternalAgentSessionsLoading(false)
+    }
+  }
+
+  /** 读取原生历史并恢复会话；恢复失败时保留只读历史。 */
+  const restoreExternalAgentSession = async (summary: AgentHistorySummary, taskID: string) => {
     const live = agentSessionsRef.current.find((session) => (
-      session.taskId === history.taskId && session.agent === history.agent && session.sessionRef === history.sessionRef
+      session.taskId === taskID && session.agent === summary.agent && session.sessionRef === summary.sessionRef
     ))
     if (live) {
       setSelectedTaskID(live.taskId)
@@ -1459,18 +1489,125 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       setSelectedAgentSessionID(live.id)
       return
     }
+    let page: AgentHistoryPage
     try {
-      const info = await api.resumeAgentChat(history.taskId, history.agent, history.sessionRef, history.command)
-      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: history.title, alias: history.alias}
-      setAgentSessions((current) => [...current, record])
+      page = await api.readAgentSessionHistory(taskID, summary.agent, summary.sessionRef)
+    } catch (error) {
+      showError(error, setMessage)
+      return
+    }
+    const meta = agentHistories.find((history) => (
+      history.taskId === taskID && history.agent === summary.agent && history.sessionRef === summary.sessionRef
+    ))
+    const command = meta?.command ?? ''
+    const title = meta?.alias?.trim() || meta?.title?.trim() || summary.title
+    try {
+      const info = await api.resumeAgentChat(taskID, summary.agent, summary.sessionRef, command)
+      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title, alias: meta?.alias}
+      setAgentSessions((current) => [
+        ...current.filter((session) => !(session.taskId === record.taskId && session.agent === record.agent && session.sessionRef === record.sessionRef)),
+        record,
+      ])
       setAgentChatStates((current) => ({
         ...current,
-        [record.id]: {...createAgentChatState(), items: history.items},
+        [record.id]: {...createAgentChatState(), items: page.items},
       }))
-      setSelectedTaskID(history.taskId)
+      setAgentHistoryPages((current) => ({
+        ...current,
+        [record.id]: {cursor: page.nextCursor, hasMore: page.hasMore, loading: false},
+      }))
+      setSelectedTaskID(taskID)
       setSelectedTerminalID(undefined)
       setSelectedAgentSessionID(record.id)
     } catch (error) {
+      const record: AgentSessionRecord = {
+        id: `history-${summary.agent}-${summary.sessionRef}`,
+        taskId: taskID,
+        agent: summary.agent,
+        command,
+        state: 'exited',
+        mode: meta?.mode ?? settings?.agentChatPermissionMode ?? 'bypass',
+        sessionRef: summary.sessionRef,
+        status: 'error',
+        title,
+        alias: meta?.alias,
+        readOnly: true,
+        error: errorMessage(error),
+      }
+      setAgentSessions((current) => current.some((session) => session.id === record.id) ? current : [...current, record])
+      setAgentChatStates((current) => ({
+        ...current,
+        [record.id]: {...createAgentChatState(), items: page.items},
+      }))
+      setAgentHistoryPages((current) => ({
+        ...current,
+        [record.id]: {cursor: page.nextCursor, hasMore: page.hasMore, loading: false},
+      }))
+      setSelectedTaskID(taskID)
+      setSelectedTerminalID(undefined)
+      setSelectedAgentSessionID(record.id)
+    }
+  }
+
+  /** 加载更早的一页历史，插到时间线顶部。 */
+  const loadOlderAgentHistory = async (session: AgentSessionRecord) => {
+    if (!session.sessionRef) {
+      return
+    }
+    const currentPage = agentHistoryPages[session.id]
+    if (!currentPage?.hasMore || currentPage.loading) {
+      return
+    }
+    setAgentHistoryPages((current) => current[session.id]
+      ? {...current, [session.id]: {...current[session.id], loading: true}}
+      : current)
+    try {
+      const page = await api.readAgentSessionHistory(session.taskId, session.agent, session.sessionRef, currentPage.cursor)
+      setAgentChatStates((current) => {
+        const chat = current[session.id] ?? createAgentChatState()
+        const existing = new Set(chat.items.map((item) => item.id))
+        const older = page.items.filter((item) => !existing.has(item.id))
+        return {...current, [session.id]: {...chat, items: [...older, ...chat.items]}}
+      })
+      setAgentHistoryPages((current) => ({
+        ...current,
+        [session.id]: {cursor: page.nextCursor, hasMore: page.hasMore, loading: false},
+      }))
+    } catch (error) {
+      setAgentHistoryPages((current) => current[session.id]
+        ? {...current, [session.id]: {...current[session.id], loading: false}}
+        : current)
+      showError(error, setMessage)
+    }
+  }
+
+  /** 重试恢复只读历史对应的会话。 */
+  const retryReadOnlyAgentSession = async (session: AgentSessionRecord) => {
+    if (!session.readOnly || !session.sessionRef) {
+      return
+    }
+    try {
+      const info = await api.resumeAgentChat(session.taskId, session.agent, session.sessionRef, session.command ?? '')
+      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: session.title, alias: session.alias}
+      setAgentSessions((current) => [...current.filter((item) => item.id !== session.id), record])
+      setAgentChatStates((current) => {
+        const next = {...current}
+        next[record.id] = next[session.id] ?? createAgentChatState()
+        delete next[session.id]
+        return next
+      })
+      setAgentHistoryPages((current) => {
+        const next = {...current}
+        if (next[session.id]) {
+          next[record.id] = next[session.id]
+          delete next[session.id]
+        }
+        return next
+      })
+      setSelectedAgentSessionID(record.id)
+    } catch (error) {
+      const text = errorMessage(error)
+      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, error: text} : item))
       showError(error, setMessage)
     }
   }
@@ -2041,8 +2178,22 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onClose={() => void closeAgentChat(selectedAgentSession)}
                 onSetMode={(mode) => void setAgentMode(selectedAgentSession, mode)}
                 onSetModel={(model) => void setAgentModel(selectedAgentSession, model)}
-                histories={agentHistories.filter((history) => history.taskId === selectedAgentSession.taskId && history.agent === selectedAgentSession.agent)}
-                onRestoreHistory={(history) => void restoreAgentSession(history)}
+                externalSessions={externalAgentSessions
+                  .filter((session) => !agentSessions.some((open) => open.taskId === selectedAgentSession.taskId && open.agent === session.agent && open.sessionRef === session.sessionRef))
+                  .map((session) => {
+                    const meta = agentHistories.find((history) => history.taskId === selectedAgentSession.taskId && history.agent === session.agent && history.sessionRef === session.sessionRef)
+                    return {...session, title: meta?.alias?.trim() || meta?.title?.trim() || session.title, alias: meta?.alias}
+                  })}
+                externalSessionsLoading={externalAgentSessionsLoading}
+                externalSessionsError={externalAgentSessionsError}
+                onLoadExternalSessions={() => void listExternalAgentSessions(selectedAgentSession.taskId)}
+                onRestoreExternalSession={(session) => void restoreExternalAgentSession(session, selectedAgentSession.taskId)}
+                historyHasMore={agentHistoryPages[selectedAgentSession.id]?.hasMore}
+                historyLoading={agentHistoryPages[selectedAgentSession.id]?.loading}
+                onLoadOlderHistory={() => void loadOlderAgentHistory(selectedAgentSession)}
+                onRetryRestore={selectedAgentSession.readOnly ? () => void retryReadOnlyAgentSession(selectedAgentSession) : undefined}
+                focusRequest={agentInputFocusRequest}
+                onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
                 onClearChat={() => clearAgentChat(selectedAgentSession)}
                 onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
                 onRespondApproval={(requestID, decision) => void respondAgentApproval(selectedAgentSession, requestID, decision)}
@@ -4331,7 +4482,11 @@ function setTaskMenuDragImage(event: {dataTransfer: DataTransfer | null}, label:
 }
 
 function showError(error: unknown, setMessage: Dispatch<SetStateAction<Notification | undefined>>) {
-	setMessage({text: error instanceof Error ? error.message : String(error), severity: 'error'})
+	setMessage({text: errorMessage(error), severity: 'error'})
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error)
 }
 
 function normalizeTerminalFontCandidates(candidates: TerminalFontCandidate[]): TerminalFontCandidate[] {

@@ -1,9 +1,6 @@
-import type {AgentChatItem} from './agent-chat'
 import type {AgentChatPermissionMode, AgentKind} from './types'
 
 const historyPrefix = 'taskai.agent-history.'
-const maxHistoryItems = 200
-const maxItemText = 20000
 
 export interface AgentHistoryRecord {
   taskId: string
@@ -14,7 +11,6 @@ export interface AgentHistoryRecord {
   alias?: string
   mode: AgentChatPermissionMode
   updatedAt: number
-  items: AgentChatItem[]
 }
 
 export function saveAgentHistory(record: AgentHistoryRecord): void {
@@ -23,10 +19,9 @@ export function saveAgentHistory(record: AgentHistoryRecord): void {
     return
   }
   try {
-    const items = sanitizeHistoryItems(record.items).slice(-maxHistoryItems)
-    store.setItem(historyKey(record.taskId, record.agent, record.sessionRef), JSON.stringify({...record, items}))
+    store.setItem(historyKey(record.taskId, record.agent, record.sessionRef), JSON.stringify(record))
   } catch {
-    // History is a convenience; quota or privacy settings must not break chat.
+    // Metadata is small; quota or privacy settings must not break chat.
   }
 }
 
@@ -128,52 +123,8 @@ function parseHistoryRecord(raw: string): AgentHistoryRecord | undefined {
       alias: typeof value.alias === 'string' ? value.alias : undefined,
       mode: value.mode === 'approval' ? 'approval' : 'bypass',
       updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : 0,
-      items: Array.isArray(value.items) ? value.items.filter(isChatItem) as AgentChatItem[] : [],
     }
   } catch {
     return undefined
   }
-}
-
-function isChatItem(value: unknown): boolean {
-  return Boolean(value && typeof value === 'object' && typeof (value as {id?: unknown}).id === 'string' && typeof (value as {kind?: unknown}).kind === 'string')
-}
-
-function sanitizeHistoryItems(items: AgentChatItem[]): AgentChatItem[] {
-  return items
-    .filter((item) => item.kind !== 'approval' && item.kind !== 'question')
-    .map((item) => {
-      const next: AgentChatItem = {...item}
-      if (next.kind === 'tool' && next.status === 'running') {
-        next.status = 'error'
-        next.error = '会话已中断'
-      }
-      if (next.streaming) {
-        next.streaming = false
-      }
-      next.text = limitText(next.text)
-      next.output = limitText(next.output)
-      next.diff = limitText(next.diff)
-      next.error = limitText(next.error)
-      if (next.input !== undefined) {
-        const serialized = typeof next.input === 'string' ? next.input : JSON.stringify(next.input)
-        if (serialized && serialized.length > maxItemText) {
-          next.input = `${serialized.slice(0, maxItemText)}…`
-        }
-      }
-      if (next.attachments) {
-        next.attachments = next.attachments.map((attachment) => ({
-          id: attachment.id, name: attachment.name, path: attachment.path,
-          kind: attachment.kind, size: attachment.size, copied: attachment.copied,
-        }))
-      }
-      return next
-    })
-}
-
-function limitText(value: string | undefined): string | undefined {
-  if (!value || value.length <= maxItemText) {
-    return value
-  }
-  return `${value.slice(0, maxItemText)}…`
 }

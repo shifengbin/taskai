@@ -9,11 +9,6 @@ const record = {
   title: '测试会话',
   mode: 'bypass' as const,
   updatedAt: 1,
-  items: [
-    {id: 'u1', kind: 'user' as const, text: '你好'},
-    {id: 't1', kind: 'tool' as const, name: 'Bash', title: 'ls', status: 'running'},
-    {id: 'a1', kind: 'approval' as const, request: {requestId: 'a1', kind: 'tool', title: 'Bash', options: []}},
-  ],
 }
 
 describe('agent history storage', () => {
@@ -31,12 +26,11 @@ describe('agent history storage', () => {
     Object.defineProperty(window, 'localStorage', {configurable: true, value: new MemoryStorage()})
   })
 
-  it('saves and loads a session history with interrupted tools sanitized', () => {
+  it('saves and loads session metadata without chat items', () => {
     saveAgentHistory(record)
     const loaded = loadAgentHistory('task-1', 'claude', 'ref-1')
-    expect(loaded).toMatchObject({sessionRef: 'ref-1', title: '测试会话'})
-    expect(loaded?.items).toHaveLength(2)
-    expect(loaded?.items[1]).toMatchObject({id: 't1', status: 'error', error: '会话已中断'})
+    expect(loaded).toMatchObject({sessionRef: 'ref-1', title: '测试会话', mode: 'bypass'})
+    expect(loaded && 'items' in loaded).toBe(false)
   })
 
   it('lists all histories and removes them by task', () => {
@@ -55,5 +49,14 @@ describe('agent history storage', () => {
 
     saveAgentHistory({...record, sessionRef: 'ref-old'})
     expect(loadAgentHistory('task-1', 'claude', 'ref-old')?.command).toBeUndefined()
+  })
+
+  it('ignores legacy chat items in old records', () => {
+    window.localStorage.setItem('taskai.agent-history.task-1.claude.ref-legacy', JSON.stringify({
+      ...record, sessionRef: 'ref-legacy', items: [{id: 'u1', kind: 'user', text: '旧消息'}],
+    }))
+    const loaded = loadAgentHistory('task-1', 'claude', 'ref-legacy')
+    expect(loaded).toMatchObject({sessionRef: 'ref-legacy', title: '测试会话'})
+    expect(loaded && 'items' in loaded).toBe(false)
   })
 })
