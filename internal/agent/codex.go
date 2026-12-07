@@ -26,7 +26,7 @@ type codexMessage struct {
 }
 
 func (session *Session) startCodex() error {
-	started, err := startAgentProcess(AgentCodex, session.Directory, []string{"app-server"}, []string{"TASKAI_TASK_ID=" + session.TaskID})
+	started, err := startAgentProcess(session.executable(), session.Directory, []string{"app-server"}, []string{"TASKAI_TASK_ID=" + session.TaskID})
 	if err != nil {
 		return err
 	}

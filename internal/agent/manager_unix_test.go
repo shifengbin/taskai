@@ -23,7 +23,7 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
 
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass)
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -38,7 +38,7 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 		t.Fatalf("就绪事件会话 ID = %q，期望 %q", ready.SessionID, info.ID)
 	}
 
-	second, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass)
+	second, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "")
 	if err != nil {
 		t.Fatalf("第二次 Start() error = %v", err)
 	}
@@ -60,6 +60,40 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 	}
 }
 
+func TestManagerStartsClaudeSessionWithCustomCommand(t *testing.T) {
+	directory := t.TempDir()
+	initJSON := `{"type":"system","subtype":"init","session_id":"custom-session","model":"test-model","slash_commands":[],"skills":[]}`
+	script := "#!/bin/sh\nprintf '%s\\n' '" + initJSON + "'\nwhile IFS= read -r line; do :; done\n"
+	customPath := filepath.Join(directory, "custom-claude")
+	if err := os.WriteFile(customPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(custom-claude) error = %v", err)
+	}
+
+	events := make(chan Event, 100)
+	manager := NewManager(func(event Event) { events <- event })
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, customPath)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if info.Command != customPath {
+		t.Fatalf("会话启动命令 = %q，期望 %q", info.Command, customPath)
+	}
+	waitForEvent(t, events, func(event Event) bool {
+		return event.Type == EventSessionReady && event.SessionID == info.ID
+	})
+	if err := manager.Close("task-1", info.ID); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestManagerReportsMissingCustomCommand(t *testing.T) {
+	directory := t.TempDir()
+	manager := NewManager(func(Event) {})
+	if _, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, filepath.Join(directory, "missing-claude")); err == nil {
+		t.Fatal("自定义命令不存在时未返回错误")
+	}
+}
+
 func TestManagerStartsCodexAppServerHandshake(t *testing.T) {
 	directory := t.TempDir()
 	script := `#!/bin/sh
@@ -76,7 +110,7 @@ done
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass)
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -108,12 +142,39 @@ done
 `
 	writeFakeAgent(t, directory, "codex", script)
 	manager := NewManager(func(Event) {})
-	info, err := manager.Resume("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "thread-resumed")
+	info, err := manager.Resume("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "thread-resumed", "")
 	if err != nil {
 		t.Fatalf("Resume() error = %v", err)
 	}
 	if info.SessionRef != "thread-resumed" {
 		t.Fatalf("恢复后的线程 ID = %q", info.SessionRef)
+	}
+	manager.Close("task-1", info.ID)
+}
+
+func TestManagerResumesCodexWithCustomCommand(t *testing.T) {
+	directory := t.TempDir()
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1,'*'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
+    *'"id":2,'*'"method":"thread/resume"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thread-resumed","model":"test-model"}}}' ;;
+    *'"id":3,'*'"method":"skills/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"data":[]}}' ;;
+    *'"id":4,'*'"method":"model/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"data":[{"id":"test-model","model":"test-model","displayName":"Test Model","description":"测试模型"}]}}' ;;
+  esac
+done
+`
+	customPath := filepath.Join(directory, "custom-codex")
+	if err := os.WriteFile(customPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(custom-codex) error = %v", err)
+	}
+	manager := NewManager(func(Event) {})
+	info, err := manager.Resume("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "thread-resumed", customPath)
+	if err != nil {
+		t.Fatalf("Resume() error = %v", err)
+	}
+	if info.Command != customPath || info.SessionRef != "thread-resumed" {
+		t.Fatalf("恢复后的会话信息 = %#v", info)
 	}
 	manager.Close("task-1", info.ID)
 }
@@ -134,7 +195,7 @@ func TestManagerReportsUnexpectedAgentExit(t *testing.T) {
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass)
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}

@@ -1391,7 +1391,7 @@ describe('TaskTree', () => {
 
     await user.click(screen.getByRole('button', {name: '任务操作'}))
     await user.click(screen.getByRole('menuitem', {name: 'codex'}))
-    expect(onStartAgentChat).toHaveBeenCalledWith('task-1', 'codex')
+    expect(onStartAgentChat).toHaveBeenCalledWith('task-1', 'codex', undefined)
   })
 
   it('双击代理会话标题后可修改名称', async () => {

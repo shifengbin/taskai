@@ -28,6 +28,7 @@ export interface AgentSessionInfo {
   id: string
   taskId: string
   agent: AgentKind
+  command?: string
   state: AgentSessionState
   mode: AgentChatPermissionMode
   sessionRef?: string

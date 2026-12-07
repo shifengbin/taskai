@@ -48,19 +48,19 @@ func NewManager(publish func(Event)) *Manager {
 	}
 }
 
-func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode) (SessionInfo, error) {
-	return manager.startSession(taskID, directory, agentKind, mode, "")
+func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, command string) (SessionInfo, error) {
+	return manager.startSession(taskID, directory, agentKind, mode, "", command)
 }
 
-func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef string) (SessionInfo, error) {
+func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef, command string) (SessionInfo, error) {
 	sessionRef = strings.TrimSpace(sessionRef)
 	if sessionRef == "" {
 		return SessionInfo{}, errors.New("恢复会话的 ID 不能为空")
 	}
-	return manager.startSession(taskID, directory, agentKind, mode, sessionRef)
+	return manager.startSession(taskID, directory, agentKind, mode, sessionRef, command)
 }
 
-func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, resumeRef string) (SessionInfo, error) {
+func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, resumeRef, command string) (SessionInfo, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return SessionInfo{}, errors.New("任务 ID 不能为空")
 	}
@@ -82,6 +82,7 @@ func (manager *Manager) startSession(taskID, directory, agentKind string, mode s
 		TaskID:              taskID,
 		Agent:               agentKind,
 		Directory:           directory,
+		Command:             strings.TrimSpace(command),
 		Mode:                mode,
 		resumeRef:           resumeRef,
 		publish:             manager.publish,
@@ -288,6 +289,7 @@ type Session struct {
 	TaskID    string
 	Agent     string
 	Directory string
+	Command   string
 	Mode      settings.AgentChatPermissionMode
 	publish   func(Event)
 	resumeRef string
@@ -349,6 +351,7 @@ func (session *Session) Info() SessionInfo {
 		ID:         session.ID,
 		TaskID:     session.TaskID,
 		Agent:      session.Agent,
+		Command:    session.Command,
 		State:      session.state,
 		Mode:       session.Mode,
 		SessionRef: session.sessionRef,
@@ -368,6 +371,14 @@ func (session *Session) start() error {
 	default:
 		return fmt.Errorf("不支持的代理类型: %q", session.Agent)
 	}
+}
+
+// executable 返回会话启动时使用的命令；未配置时使用代理默认命令。
+func (session *Session) executable() string {
+	if session.Command != "" {
+		return session.Command
+	}
+	return session.Agent
 }
 
 func (session *Session) startPumps() {

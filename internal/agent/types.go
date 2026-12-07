@@ -51,6 +51,7 @@ type SessionInfo struct {
 	ID         string                           `json:"id"`
 	TaskID     string                           `json:"taskId"`
 	Agent      string                           `json:"agent"`
+	Command    string                           `json:"command,omitempty"`
 	State      State                            `json:"state"`
 	Mode       settings.AgentChatPermissionMode `json:"mode"`
 	SessionRef string                           `json:"sessionRef,omitempty"`

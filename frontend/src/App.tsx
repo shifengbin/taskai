@@ -72,6 +72,7 @@ import {
 } from './agent-chat'
 import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
 import {loadAgentOpenState, saveAgentOpenState, type AgentOpenState} from './agent-session-state'
+import {agentKindForCommand, isDetectedAgentTaskMenuItemID, moveTaskMenuItemTo} from './task-menu'
 import {UpdateControl} from './components/UpdateControl'
 import {TerminalSessionRegistry} from './terminal-session'
 import {
@@ -269,9 +270,12 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [taskMenuItemDraft, setTaskMenuItemDraft] = useState<TaskMenuItem>()
   const [taskMenuItemEditorMode, setTaskMenuItemEditorMode] = useState<'create' | 'edit'>()
   const [taskMenuItemEditorTab, setTaskMenuItemEditorTab] = useState<'basic' | 'scripts'>('basic')
+  const [draggedMenuItemIndex, setDraggedMenuItemIndex] = useState<number>()
 	const taskMenuItemIsCommand = taskMenuItemDraft?.kind === 'command'
 	const taskMenuItemIsAgentChat = taskMenuItemDraft?.kind === 'agent-chat'
 	const taskMenuItemIsShelvingToggle = taskMenuItemDraft?.kind === 'toggle-shelved'
+	const taskMenuItemCommandAgentKind = taskMenuItemDraft?.kind === 'command' ? agentKindForCommand(taskMenuItemDraft.command) : undefined
+	const taskMenuItemIsDetectedAgentChat = taskMenuItemDraft?.kind === 'agent-chat' && isDetectedAgentTaskMenuItemID(taskMenuItemDraft.id)
   const [scriptHelpAnchor, setScriptHelpAnchor] = useState<HTMLElement>()
   const [message, setMessage] = useState<Notification>()
   const showErrorMessage = (text: string) => setMessage({text, severity: 'error'})
@@ -486,7 +490,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
         }
         saveAgentHistory({
           taskId: session.taskId, agent: session.agent, sessionRef: session.sessionRef,
-          title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat.items,
+          command: session.command, title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat.items,
         })
       }
     }, 600)
@@ -1133,9 +1137,9 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
   }
 
-  const startAgentChat = async (taskID: string, agent: AgentKind) => {
+  const startAgentChat = async (taskID: string, agent: AgentKind, command = '') => {
     try {
-      const info = await api.startAgentChat(taskID, agent)
+      const info = await api.startAgentChat(taskID, agent, command)
       const record = createAgentSessionRecord(info)
       setAgentSessions((current) => current.some((session) => session.id === record.id)
         ? current.map((session) => session.id === record.id ? {...session, ...record, status: session.status === 'unread' ? 'unread' : record.status} : session)
@@ -1348,7 +1352,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     if (persistHistory && session.sessionRef && (chat?.items.length ?? 0) > 0) {
       const record: AgentHistoryRecord = {
         taskId: session.taskId, agent: session.agent, sessionRef: session.sessionRef,
-        title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat?.items ?? [],
+        command: session.command, title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat?.items ?? [],
       }
       saveAgentHistory(record)
       upsertAgentHistory(record)
@@ -1378,6 +1382,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       taskId: session.taskId,
       agent: session.agent,
       sessionRef: session.sessionRef,
+      command: session.command,
       title: session.title,
       alias: session.alias,
     }] : [])
@@ -1416,7 +1421,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
           continue
         }
         try {
-          const info = await api.resumeAgentChat(saved.taskId, saved.agent, saved.sessionRef)
+          const info = await api.resumeAgentChat(saved.taskId, saved.agent, saved.sessionRef, saved.command)
           const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: saved.title, alias: saved.alias}
           setAgentSessions((current) => current.some((session) => (
             session.taskId === record.taskId && session.agent === record.agent && session.sessionRef === record.sessionRef
@@ -1455,7 +1460,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       return
     }
     try {
-      const info = await api.resumeAgentChat(history.taskId, history.agent, history.sessionRef)
+      const info = await api.resumeAgentChat(history.taskId, history.agent, history.sessionRef, history.command)
       const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: history.title, alias: history.alias}
       setAgentSessions((current) => [...current, record])
       setAgentChatStates((current) => ({
@@ -1494,7 +1499,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const restartAgentChat = async (session: AgentSessionRecord) => {
     removeAgentSession(session)
     void api.closeAgentChat(session.taskId, session.id).catch((error) => showError(error, setMessage))
-    await startAgentChat(session.taskId, session.agent)
+    await startAgentChat(session.taskId, session.agent, session.command)
   }
 
   const selectAgentAttachments = async (session: AgentSessionRecord) => {
@@ -1680,15 +1685,30 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         return current
       }
       const index = current.taskMenuItems.findIndex((item) => item.id === itemID)
-      const nextIndex = index + offset
-      if (index < 0 || nextIndex < 0 || nextIndex >= current.taskMenuItems.length) {
+      if (index < 0) {
         return current
       }
-      const taskMenuItems = [...current.taskMenuItems]
-      const [item] = taskMenuItems.splice(index, 1)
-      taskMenuItems.splice(nextIndex, 0, item)
-      return {...current, taskMenuItems}
+      const taskMenuItems = moveTaskMenuItemTo(current.taskMenuItems, index, index + offset)
+      return taskMenuItems === current.taskMenuItems ? current : {...current, taskMenuItems}
     })
+  }
+
+  const moveTaskMenuItemToIndex = (fromIndex: number, toIndex: number) => {
+    setSettingsDraft((current) => {
+      if (!current) {
+        return current
+      }
+      const taskMenuItems = moveTaskMenuItemTo(current.taskMenuItems, fromIndex, toIndex)
+      return taskMenuItems === current.taskMenuItems ? current : {...current, taskMenuItems}
+    })
+  }
+
+  const convertTaskMenuItemToAgentChat = (agent: AgentKind) => {
+    setTaskMenuItemDraft((current) => current ? {...current, kind: 'agent-chat', agent} : current)
+  }
+
+  const revertTaskMenuItemToCommand = () => {
+    setTaskMenuItemDraft((current) => current ? {...current, kind: 'command', agent: undefined} : current)
   }
 
   const openTaskMenuItemEditor = (item?: TaskMenuItem) => {
@@ -1725,10 +1745,12 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         name: taskMenuItemDraft.name.trim(),
         unshelveName: taskMenuItemDraft.kind === 'toggle-shelved' ? taskMenuItemDraft.unshelveName?.trim() : undefined,
         agent: taskMenuItemDraft.kind === 'agent-chat' ? taskMenuItemDraft.agent : undefined,
+        command: taskMenuItemDraft.kind === 'agent-chat' ? taskMenuItemDraft.command?.trim() : undefined,
         showTerminal: false,
       }
-    if (!item.name || (item.kind === 'command' && !item.command) || (item.kind === 'agent-chat' && !item.agent) || (item.kind === 'toggle-shelved' && !item.unshelveName)) {
-      showErrorMessage(item.kind === 'command' ? '菜单名称和启动命令不能为空' : '菜单名称不能为空')
+    const missingAgentChatCommand = item.kind === 'agent-chat' && !isDetectedAgentTaskMenuItemID(item.id) && !item.command
+    if (!item.name || (item.kind === 'command' && !item.command) || (item.kind === 'agent-chat' && !item.agent) || missingAgentChatCommand || (item.kind === 'toggle-shelved' && !item.unshelveName)) {
+      showErrorMessage(item.kind === 'command' ? '菜单名称和启动命令不能为空' : missingAgentChatCommand ? '代理聊天菜单项的启动命令不能为空' : '菜单名称不能为空')
       return
     }
     setSettingsDraft((current) => current ? {
@@ -1962,7 +1984,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 }}
                 onOpenTaskFolder={(taskID) => void openTaskFolder(taskID)}
                 onRunMenuCommand={(taskID, itemID) => void runTaskMenuCommand(taskID, itemID)}
-                onStartAgentChat={(taskID, agent) => void startAgentChat(taskID, agent)}
+                onStartAgentChat={(taskID, agent, command) => void startAgentChat(taskID, agent, command)}
                 onStartTask={(taskID) => void startTask(taskID)}
 				onFinishTask={(taskID) => setFinishTask(tasks.find((task) => task.id === taskID))}
 				onRetryLifecycle={(taskID) => void retryLifecycleChain(taskID)}
@@ -2634,7 +2656,27 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 </div>
                 <div className="overflow-hidden rounded-snap border-2 border-snap-outline divide-y divide-snap-outline">
                   {settingsDraft?.taskMenuItems.map((item, index) => (
-                    <div key={item.id} className="flex items-center gap-2 px-3 py-2">
+                    <div
+                      key={item.id}
+                      draggable
+                      onDragStart={(event) => {
+                        event.dataTransfer.setData('text/plain', String(index))
+                        event.dataTransfer.effectAllowed = 'move'
+                        setDraggedMenuItemIndex(index)
+                        setTaskMenuDragImage(event, item.name)
+                      }}
+                      onDragEnd={() => setDraggedMenuItemIndex(undefined)}
+                      onDragOver={(event) => event.preventDefault()}
+                      onDrop={(event) => {
+                        const fromIndex = Number(event.dataTransfer.getData('text/plain'))
+                        moveTaskMenuItemToIndex(fromIndex, index)
+                        setDraggedMenuItemIndex(undefined)
+                      }}
+                      className={cn(
+                        'flex items-center gap-2 px-3 py-2 cursor-grab active:cursor-grabbing',
+                        draggedMenuItemIndex === index && 'opacity-50',
+                      )}
+                    >
                       <div className="min-w-0 flex-1">
                         <span className="block text-sm font-bold text-snap-ink truncate">{item.name}</span>
                         <span className="block text-xs text-snap-muted truncate">{item.kind === 'command' ? item.command : item.kind === 'agent-chat' ? '代理聊天' : '系统固定操作'}</span>
@@ -2825,7 +2867,10 @@ const closeTerminal = async (terminal: TerminalRecord) => {
             <div className="grid gap-3 px-1 py-1" style={{overflowY: 'auto', minHeight: 0}}>
               {taskMenuItemEditorTab === 'basic' && taskMenuItemIsCommand && <>
                 <Field label="菜单名称"><Input autoFocus required value={taskMenuItemDraft.name} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, name: event.target.value} : current)}/></Field>
-                <Field label="启动命令"><Input required value={taskMenuItemDraft.command ?? ''} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, command: event.target.value} : current)}/></Field>
+                <Field label="启动命令" hint="claude、codex 或它们的可执行文件路径可以设为代理聊天。"><Input required value={taskMenuItemDraft.command ?? ''} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, command: event.target.value} : current)}/></Field>
+                {taskMenuItemCommandAgentKind && <div className="flex justify-start">
+                  <SnapButton variant="secondary" size="sm" onClick={() => convertTaskMenuItemToAgentChat(taskMenuItemCommandAgentKind)}>设为代理聊天（{taskMenuItemCommandAgentKind}）</SnapButton>
+                </div>}
                 <Field label="启动参数（每行一个）" hint="每行代表一个启动参数。"><Textarea rows={2} value={(taskMenuItemDraft.arguments ?? []).join('\n')} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, arguments: event.target.value.split('\n')} : current)}/></Field>
                 <label className="flex items-center gap-2 text-sm text-snap-ink">
                   <SnapSwitch checked={taskMenuItemDraft.showTerminal} onCheckedChange={(checked) => setTaskMenuItemDraft((current) => current ? {...current, showTerminal: checked === true} : current)}/>
@@ -2834,7 +2879,14 @@ const closeTerminal = async (terminal: TerminalRecord) => {
               </>}
 
               {taskMenuItemEditorTab === 'basic' && taskMenuItemIsAgentChat && <>
-                <span className="text-sm text-snap-muted">此菜单项由启动时检测自动添加，可改名、排序或删除。</span>
+                {taskMenuItemIsDetectedAgentChat ? <span className="text-sm text-snap-muted">此菜单项由启动时检测自动添加，可改名、排序或删除。</span> : <>
+                  <span className="text-sm text-snap-muted">自建代理聊天项，点击菜单会直接打开聊天窗口。</span>
+                  <Field label="代理类型"><Input readOnly value={taskMenuItemDraft.agent ?? ''}/></Field>
+                  <Field label="启动命令"><Input readOnly value={taskMenuItemDraft.command ?? ''}/></Field>
+                  <div className="flex justify-start">
+                    <SnapButton variant="secondary" size="sm" onClick={revertTaskMenuItemToCommand}>改回普通命令</SnapButton>
+                  </div>
+                </>}
                 <Field label="菜单名称"><Input autoFocus required value={taskMenuItemDraft.name} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, name: event.target.value} : current)}/></Field>
               </>}
 
@@ -3333,7 +3385,10 @@ function LifecycleManagement({
 								<div
 									key={`${reference.commandId}-${index}`}
 									draggable
-									onDragStart={(event) => event.dataTransfer.setData('text/plain', String(index))}
+									onDragStart={(event) => {
+										event.dataTransfer.setData('text/plain', String(index))
+										setTaskMenuDragImage(event, commandNames.get(reference.commandId) ?? '已删除命令')
+									}}
 									onDragOver={(event) => event.preventDefault()}
 									onDrop={(event) => {
 										const fromIndex = Number(event.dataTransfer.getData('text/plain'))
@@ -4260,6 +4315,19 @@ function createCustomTaskMenuItem(): TaskMenuItem {  const randomID = globalThis
     arguments: [],
     showTerminal: true,
   }
+}
+
+/** 使用独立预览元素作为拖动图像，避免对话框的半透明背景把下层内容带进拖动图像。 */
+function setTaskMenuDragImage(event: {dataTransfer: DataTransfer | null}, label: string) {
+  if (!event.dataTransfer) {
+    return
+  }
+  const preview = document.createElement('div')
+  preview.textContent = label
+  preview.style.cssText = 'position:fixed;top:-1000px;left:-1000px;padding:6px 12px;border:2px solid var(--snap-outline);border-radius:8px;background:var(--snap-surface);color:var(--snap-ink);font-weight:700;font-size:14px;white-space:nowrap;box-shadow:0 6px 16px rgba(0,0,0,0.18);'
+  document.body.appendChild(preview)
+  event.dataTransfer.setDragImage(preview, 16, 16)
+  window.setTimeout(() => preview.remove(), 0)
 }
 
 function showError(error: unknown, setMessage: Dispatch<SetStateAction<Notification | undefined>>) {

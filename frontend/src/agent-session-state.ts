@@ -7,6 +7,7 @@ export interface OpenAgentSession {
   taskId: string
   agent: AgentKind
   sessionRef: string
+  command?: string
   title?: string
   alias?: string
 }
@@ -95,6 +96,7 @@ function isOpenAgentSession(value: unknown): value is OpenAgentSession {
   return typeof session.taskId === 'string' && session.taskId !== ''
     && (session.agent === 'claude' || session.agent === 'codex')
     && typeof session.sessionRef === 'string' && session.sessionRef !== ''
+    && (session.command === undefined || typeof session.command === 'string')
     && (session.title === undefined || typeof session.title === 'string')
     && (session.alias === undefined || typeof session.alias === 'string')
 }

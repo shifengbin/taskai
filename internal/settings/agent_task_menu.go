@@ -48,8 +48,12 @@ func IsDetectedAgentTaskMenuItemID(id string) bool {
 func MergeDetectedAgentTaskMenuItems(items []TaskMenuItem, detected DetectedAgentCommands, dismissedLists ...[]string) ([]TaskMenuItem, bool) {
 	merged := append([]TaskMenuItem(nil), items...)
 	seen := make(map[string]bool, len(items))
+	customChatAgents := make(map[string]bool, 2)
 	for _, item := range items {
 		seen[item.ID] = true
+		if item.Kind == TaskMenuItemKindAgentChat && !IsDetectedAgentTaskMenuItemID(item.ID) {
+			customChatAgents[item.Agent] = true
+		}
 	}
 	dismissed := make(map[string]bool, 2)
 	for _, dismissedList := range dismissedLists {
@@ -60,7 +64,7 @@ func MergeDetectedAgentTaskMenuItems(items []TaskMenuItem, detected DetectedAgen
 
 	changed := false
 	for _, item := range detectedAgentTaskMenuItems(detected) {
-		if seen[item.ID] || dismissed[item.ID] {
+		if seen[item.ID] || dismissed[item.ID] || customChatAgents[item.Agent] {
 			continue
 		}
 		merged = append(merged, item)

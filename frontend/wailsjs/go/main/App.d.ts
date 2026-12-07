@@ -133,7 +133,7 @@ export function ResizeTerminal(arg1:string,arg2:string,arg3:number,arg4:number):
 
 export function RespondAgentApproval(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
-export function ResumeAgentChat(arg1:string,arg2:string,arg3:string):Promise<agent.SessionInfo>;
+export function ResumeAgentChat(arg1:string,arg2:string,arg3:string,arg4:string):Promise<agent.SessionInfo>;
 
 export function RetryTaskLifecycleCommandChain(arg1:string):Promise<task.Task>;
 
@@ -173,7 +173,7 @@ export function SetAgentPermissionMode(arg1:string,arg2:string,arg3:string):Prom
 
 export function SetTaskShelved(arg1:string,arg2:boolean):Promise<Array<task.Task>>;
 
-export function StartAgentChat(arg1:string,arg2:string):Promise<agent.SessionInfo>;
+export function StartAgentChat(arg1:string,arg2:string,arg3:string):Promise<agent.SessionInfo>;
 
 export function StartTask(arg1:string):Promise<task.Task>;
 

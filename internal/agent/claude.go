@@ -17,7 +17,7 @@ func (session *Session) startClaude() error {
 		session.sessionRef = session.resumeRef
 	}
 	arguments := session.claudeArguments()
-	started, err := startAgentProcess(AgentClaude, session.Directory, arguments, []string{"TASKAI_TASK_ID=" + session.TaskID})
+	started, err := startAgentProcess(session.executable(), session.Directory, arguments, []string{"TASKAI_TASK_ID=" + session.TaskID})
 	if err != nil {
 		return err
 	}

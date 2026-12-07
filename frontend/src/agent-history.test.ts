@@ -48,4 +48,12 @@ describe('agent history storage', () => {
     removeTaskAgentHistories('task-1')
     expect(loadAllAgentHistories()).toHaveLength(0)
   })
+
+  it('keeps the launch command and accepts old records without it', () => {
+    saveAgentHistory({...record, command: '/opt/claude/bin/claude'})
+    expect(loadAgentHistory('task-1', 'claude', 'ref-1')?.command).toBe('/opt/claude/bin/claude')
+
+    saveAgentHistory({...record, sessionRef: 'ref-old'})
+    expect(loadAgentHistory('task-1', 'claude', 'ref-old')?.command).toBeUndefined()
+  })
 })

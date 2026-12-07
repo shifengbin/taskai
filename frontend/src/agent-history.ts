@@ -9,6 +9,7 @@ export interface AgentHistoryRecord {
   taskId: string
   agent: AgentKind
   sessionRef: string
+  command?: string
   title?: string
   alias?: string
   mode: AgentChatPermissionMode
@@ -122,6 +123,7 @@ function parseHistoryRecord(raw: string): AgentHistoryRecord | undefined {
       taskId: value.taskId,
       agent: value.agent,
       sessionRef: value.sessionRef,
+      command: typeof value.command === 'string' && value.command.trim() ? value.command : undefined,
       title: typeof value.title === 'string' ? value.title : undefined,
       alias: typeof value.alias === 'string' ? value.alias : undefined,
       mode: value.mode === 'approval' ? 'approval' : 'bypass',

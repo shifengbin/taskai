@@ -35,6 +35,16 @@ describe('agent open state storage', () => {
     })
   })
 
+  it('keeps the launch command for custom chat sessions', () => {
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude'}],
+    })
+
+    expect(loadAgentOpenState().sessions).toEqual([
+      {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude'},
+    ])
+  })
+
   it('filters invalid sessions and removes duplicates', () => {
     saveAgentOpenState({
       sessions: [
