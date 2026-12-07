@@ -217,12 +217,59 @@ func TestNormalizeTaskMenuItemsAcceptsDetectedAgentChatItems(t *testing.T) {
 	}
 }
 
-func TestNormalizeTaskMenuItemsRejectsAgentChatForCustomID(t *testing.T) {
-	_, err := NormalizeTaskMenuItems([]TaskMenuItem{{
-		ID: "custom.agent", Kind: TaskMenuItemKindAgentChat, Name: "自定义聊天", Agent: AgentKindClaude,
+func TestNormalizeTaskMenuItemsAcceptsCustomAgentChatItem(t *testing.T) {
+	normalized, err := NormalizeTaskMenuItems([]TaskMenuItem{{
+		ID: "custom.claude-chat", Kind: TaskMenuItemKindAgentChat, Name: " Claude 聊天 ",
+		Agent: AgentKindClaude, Command: " /opt/claude/bin/claude ", Arguments: []string{"--ignored"},
+		ShowTerminal: true, BeforeScript: &TaskScript{Script: "ignored"}, AfterScript: &TaskScript{Script: "ignored"},
 	}})
-	if err == nil {
-		t.Fatal("自定义 ID 使用聊天类型时未返回错误")
+	if err != nil {
+		t.Fatalf("NormalizeTaskMenuItems() error = %v", err)
+	}
+	var got TaskMenuItem
+	for _, item := range normalized {
+		if item.ID == "custom.claude-chat" {
+			got = item
+		}
+	}
+	if got.Kind != TaskMenuItemKindAgentChat || got.Agent != AgentKindClaude || got.Name != "Claude 聊天" || got.Command != "/opt/claude/bin/claude" || len(got.Arguments) != 0 || got.ShowTerminal || got.BeforeScript != nil || got.AfterScript != nil {
+		t.Fatalf("自建聊天项规范化结果 = %#v", got)
+	}
+}
+
+func TestNormalizeTaskMenuItemsRejectsIncompleteCustomAgentChatItems(t *testing.T) {
+	tests := []TaskMenuItem{
+		{ID: "custom.agent", Kind: TaskMenuItemKindAgentChat, Name: "自定义聊天"},
+		{ID: "custom.agent", Kind: TaskMenuItemKindAgentChat, Name: "自定义聊天", Agent: "gemini", Command: "gemini"},
+		{ID: "custom.agent", Kind: TaskMenuItemKindAgentChat, Name: "自定义聊天", Agent: AgentKindClaude, Command: "  "},
+	}
+	for _, item := range tests {
+		if _, err := NormalizeTaskMenuItems([]TaskMenuItem{item}); err == nil {
+			t.Fatalf("不完整的自建聊天项未返回错误: %#v", item)
+		}
+	}
+}
+
+func TestMergeDetectedAgentTaskMenuItemsSkipsAgentsWithCustomChatItems(t *testing.T) {
+	existing := []TaskMenuItem{
+		{ID: "custom.claude-chat", Kind: TaskMenuItemKindAgentChat, Name: "Claude 聊天", Agent: AgentKindClaude, Command: "/opt/claude/bin/claude"},
+	}
+
+	merged, changed := MergeDetectedAgentTaskMenuItems(existing, DetectedAgentCommands{Codex: true, Claude: true})
+
+	if !changed {
+		t.Fatal("已有自建聊天项时 changed = false，期望补充 Codex")
+	}
+	if !reflect.DeepEqual(merged[:len(existing)], existing) {
+		t.Fatalf("已有自建聊天项被修改 = %#v", merged[:len(existing)])
+	}
+	if len(merged) != len(existing)+1 || merged[len(existing)].ID != TaskMenuItemDetectedCodexID {
+		t.Fatalf("自建 Claude 聊天项抑制后的合并结果 = %#v", merged)
+	}
+
+	second, changed := MergeDetectedAgentTaskMenuItems(merged, DetectedAgentCommands{Codex: true, Claude: true})
+	if changed || !reflect.DeepEqual(second, merged) {
+		t.Fatalf("重复合并结果 = (%#v, %t)，期望保持不变", second, changed)
 	}
 }
 

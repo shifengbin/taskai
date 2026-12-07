@@ -116,6 +116,7 @@ export namespace agent {
 	    id: string;
 	    taskId: string;
 	    agent: string;
+	    command?: string;
 	    state: string;
 	    mode: string;
 	    sessionRef?: string;
@@ -133,6 +134,7 @@ export namespace agent {
 	        this.id = source["id"];
 	        this.taskId = source["taskId"];
 	        this.agent = source["agent"];
+	        this.command = source["command"];
 	        this.state = source["state"];
 	        this.mode = source["mode"];
 	        this.sessionRef = source["sessionRef"];

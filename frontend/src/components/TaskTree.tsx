@@ -90,7 +90,7 @@ interface TaskTreeProps {
   onEditTask(taskID: string): void
   onOpenTaskFolder(taskID: string): void
   onRunMenuCommand?(taskID: string, itemID: string): void
-  onStartAgentChat?(taskID: string, agent: AgentKind): void
+  onStartAgentChat?(taskID: string, agent: AgentKind, command?: string): void
   onStartTask(taskID: string): void
   onFinishTask(taskID: string): void
   onRetryLifecycle?(taskID: string): void
@@ -377,7 +377,7 @@ export function TaskTree({
     } else if (item.kind === 'command') {
       onRunMenuCommand?.(taskMenu.taskID, item.id)
     } else if (item.kind === 'agent-chat' && item.agent) {
-      onStartAgentChat?.(taskMenu.taskID, item.agent)
+      onStartAgentChat?.(taskMenu.taskID, item.agent, item.command)
     }
     setTaskMenu(null)
   }

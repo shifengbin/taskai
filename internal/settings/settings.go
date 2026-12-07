@@ -1254,21 +1254,29 @@ func normalizeTaskMenuItems(items []TaskMenuItem) ([]TaskMenuItem, error) {
 			continue
 		}
 		if item.Kind == TaskMenuItemKindAgentChat {
-			agentKind, supported := detectedAgentKindForMenuItemID(item.ID)
-			if !supported {
-				return nil, fmt.Errorf("代理聊天菜单项必须使用自动检测标识: %q", item.ID)
-			}
 			item.Name = strings.TrimSpace(item.Name)
 			if item.Name == "" {
 				return nil, fmt.Errorf("代理聊天菜单项名称不能为空")
 			}
-			item.Agent = agentKind
 			item.UnshelveName = nil
-			item.Command = ""
 			item.Arguments = nil
 			item.ShowTerminal = false
 			item.BeforeScript = nil
 			item.AfterScript = nil
+			if agentKind, supported := detectedAgentKindForMenuItemID(item.ID); supported {
+				item.Agent = agentKind
+				item.Command = ""
+			} else {
+				agentKind := strings.TrimSpace(item.Agent)
+				if agentKind != AgentKindCodex && agentKind != AgentKindClaude {
+					return nil, fmt.Errorf("代理聊天菜单项必须指定 claude 或 codex: %q", item.Agent)
+				}
+				item.Agent = agentKind
+				item.Command = strings.TrimSpace(item.Command)
+				if item.Command == "" {
+					return nil, fmt.Errorf("代理聊天菜单项启动命令不能为空")
+				}
+			}
 			normalized = append(normalized, item)
 			continue
 		}

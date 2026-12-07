@@ -243,7 +243,26 @@ describe('App confirmation flows', () => {
     render(<App/>)
 
     expect(await screen.findByText('恢复的消息')).toBeInTheDocument()
-    expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-1')
+    expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-1', '')
+  })
+
+  it('启动时恢复自建聊天项会话时传入启动命令', async () => {
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude', mode: 'bypass', updatedAt: 1,
+      items: [{id: 'u1', kind: 'user', text: '自建会话消息'}],
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom'},
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'restored-custom', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('自建会话消息')).toBeInTheDocument()
+    expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-custom', '/opt/claude/bin/claude')
   })
 
 	it('结束任务在确认前不会调用后端，并在确认后执行', async () => {
@@ -4096,6 +4115,54 @@ describe('App confirmation flows', () => {
     const savedItem = saved?.taskMenuItems.find((item: {command?: string}) => item.command === 'claude')
     expect(savedItem).toEqual(expect.objectContaining({command: 'claude', showTerminal: true}))
     expect(savedItem).not.toHaveProperty('disableTaskAIMouseClipboard')
+  })
+
+  it('启动命令为 claude 或路径时可将菜单项设为代理聊天并保留命令', async () => {
+    const user = userEvent.setup()
+    bindings.SaveSettings.mockImplementation(async (next) => next)
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    await user.click(screen.getByRole('tab', {name: '菜单管理'}))
+    await user.click(screen.getByRole('button', {name: '新增菜单项'}))
+
+    const dialog = screen.getByRole('dialog', {name: '新增菜单项'})
+    await user.type(within(dialog).getByRole('textbox', {name: '启动命令'}), '/opt/claude/bin/claude')
+    await user.click(within(dialog).getByRole('button', {name: '设为代理聊天（claude）'}))
+
+    expect(within(dialog).getByRole('textbox', {name: '代理类型'})).toHaveValue('claude')
+    expect(within(dialog).getByRole('textbox', {name: '启动命令'})).toHaveValue('/opt/claude/bin/claude')
+    await user.click(within(dialog).getByRole('button', {name: '添加菜单项'}))
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalled())
+    const saved = bindings.SaveSettings.mock.calls.at(-1)?.[0]
+    expect(saved?.taskMenuItems).toContainEqual(expect.objectContaining({
+      kind: 'agent-chat', agent: 'claude', command: '/opt/claude/bin/claude',
+    }))
+  })
+
+  it('自建代理聊天项可以改回普通命令', async () => {
+    const user = userEvent.setup()
+    bindings.SaveSettings.mockImplementation(async (next) => next)
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    await user.click(screen.getByRole('tab', {name: '菜单管理'}))
+    await user.click(screen.getByRole('button', {name: '新增菜单项'}))
+
+    const dialog = screen.getByRole('dialog', {name: '新增菜单项'})
+    await user.type(within(dialog).getByRole('textbox', {name: '启动命令'}), 'codex')
+    await user.click(within(dialog).getByRole('button', {name: '设为代理聊天（codex）'}))
+    await user.click(within(dialog).getByRole('button', {name: '改回普通命令'}))
+
+    expect(within(dialog).getByRole('textbox', {name: '启动命令'})).toHaveValue('codex')
+    await user.click(within(dialog).getByRole('button', {name: '添加菜单项'}))
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalled())
+    const saved = bindings.SaveSettings.mock.calls.at(-1)?.[0]
+    expect(saved?.taskMenuItems).toContainEqual(expect.objectContaining({kind: 'command', command: 'codex'}))
   })
 
   it('菜单管理允许编辑系统项名称并为搁置项提供两种名称', async () => {

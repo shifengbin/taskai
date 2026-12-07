@@ -16,7 +16,7 @@
 
 ## 3. Agent 后端骨架与事件
 
-- [x] 3.1 新增 `internal/agent` 的会话管理、进程启动和关闭逻辑：按任务和代理唯一会话，使用管道而非 PTY，stdout 用无 64KB 限制的读取方式，stderr 单独收集，stdin 串行写入，Windows 隐藏控制台并处理 `.cmd`。验证：使用假 CLI 脚本的单元测试覆盖创建、复用、关闭、stdout 大行和 Windows 命令构造。
+- [x] 3.1 新增 `internal/agent` 的会话管理、进程启动和关闭逻辑：允许同一任务同一代理存在多个会话，使用管道而非 PTY，stdout 用无 64KB 限制的读取方式，stderr 单独收集，stdin 串行写入，Windows 隐藏控制台并处理 `.cmd`。验证：使用假 CLI 脚本的单元测试覆盖创建、重复创建、关闭、stdout 大行和 Windows 命令构造。
 - [x] 3.2 定义统一事件类型、事件发布和分块规则；未知事件跳过，坏行计数超过阈值终止会话。验证：事件归一化单元测试覆盖文本、工具、回合完成、未知事件、坏行阈值和 64KB 分块。
 - [x] 3.3 在 `app.go` 增加开始会话、发送消息、中断、切换权限模式、响应审批、回答问题、关闭会话、选择附件等 Wails 绑定；注入生命周期组合关闭器，先关闭代理再关闭终端；`shutdown` 和 `PrepareQuit` 关闭所有代理会话。验证：绑定层和生命周期单元测试通过，任务结束时调用顺序正确。
 - [x] 3.4 运行 `wails generate module`，检查 `frontend/wailsjs/` 生成绑定。验证：生成命令成功，`git diff -- frontend/wailsjs/` 只包含本次预期新增和修改。
@@ -84,6 +84,23 @@
 - [x] 11.2 启动恢复：加载任务后逐个恢复打开的会话，用历史记录填充时间线并选中上次会话；任务不存在、已完成或恢复失败时跳过；恢复完成前不覆盖旧状态。验证：App 启动恢复测试通过。
 - [x] 11.3 运行验证：`cd frontend && npm test && npm run build` 通过。
 - [ ] 11.4 手动验证：打开聊天后退出应用，重新打开能看到记录并继续对话；关闭某个会话后重启不再恢复。验证：逐项记录结果。
+
+## 12. 自建代理聊天菜单项
+
+- [x] 12.1 设置校验与自动补充：`normalizeTaskMenuItems` 允许非自动 ID 的 `agent-chat`，自建项必须带 `claude`/`codex` 的 `Agent` 和非空 `Command`，清空参数、显示终端和脚本；自动 ID 仍由 ID 决定代理并清空命令。`MergeDetectedAgentTaskMenuItems` 在已有同代理自建聊天项时跳过自动项。更新 `TestNormalizeTaskMenuItemsRejectsAgentChatForCustomID` 和合并测试。验证：`go test ./internal/settings/` 通过，新增用例覆盖自建项、空命令、非法代理、去重和命令项不阻止自动项。
+- [x] 12.2 Agent 启动命令：`Session` 增加 `Command`，`Manager.Start/Resume` 增加启动命令参数，`startAgentProcess` 用该命令解析可执行文件，`SessionInfo` 返回命令；Windows 继续处理 `.cmd`/`.bat`/`.ps1`。验证：假 CLI 测试覆盖绝对路径启动、默认命令、恢复命令和命令不存在。
+- [x] 12.3 Wails 绑定与前端 API：更新 `StartAgentChat`、`ResumeAgentChat` 签名，运行 `wails generate module`，同步 `api.ts` 和 `AgentSessionInfo.command`。验证：`wails generate module` 成功，`git diff -- frontend/wailsjs/` 只包含预期改动，前端类型检查通过。
+- [x] 12.4 菜单编辑器：新增启动命令匹配函数（精确 `claude`/`codex`、路径最后一段、忽略扩展名和大小写），在命令项中显示“设为代理聊天（claude/codex）”；转换保留命令文本，支持“改回普通命令”；编辑自建聊天项时显示只读命令，自动项保持只改名。保存时校验自建项命令非空。验证：组件测试覆盖匹配、转换、改回、空命令提示和自动项行为。
+- [x] 12.5 会话记录与恢复：`agent-chat.ts`、`agent-history.ts`、`agent-session-state.ts` 增加可选 `command` 字段，保存时写入，恢复时传给 `ResumeAgentChat`；旧记录没有命令时按默认命令恢复。验证：存储和恢复测试覆盖自建命令会话、旧记录和 `/resume` 列表。
+- [x] 12.6 会话唯一性规格同步：按现有代码把规格和设计改为“每次选择创建新会话，允许同一任务同一代理多个会话”。验证：`openspec validate add-agent-chat-sessions --strict` 通过。
+- [x] 12.7 运行验证：`go test -race ./...`、`cd frontend && npm test && npm run build` 通过。
+- [ ] 12.8 手动验证：用绝对路径创建 Claude/Codex 聊天项并对话；命令不存在时显示错误和重试；重启后恢复自建会话；已有自建 claude 项时重启不重复补充自动项；删除自建项后自动项恢复。
+
+## 13. 任务菜单拖动排序
+
+- [x] 13.1 菜单列表拖动：抽取 `moveTaskMenuItemTo(from, to)` 纯函数；设置菜单列表每一行支持 HTML5 拖动，拖动只修改 `settingsDraft.taskMenuItems`，保留上移/下移按钮。验证：纯函数单元测试覆盖向前、向后、首尾和无效索引；前端测试通过。
+- [x] 13.2 运行验证：`cd frontend && npm test && npm run build` 通过。
+- [ ] 13.3 手动验证：拖动系统项和自定义项后保存，右键菜单和任务操作下拉菜单顺序一致；取消设置后顺序恢复；拖动后继续使用上下按钮。
 
 ## Workflow follow-up
 

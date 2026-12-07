@@ -242,8 +242,8 @@ export function RespondAgentApproval(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['RespondAgentApproval'](arg1, arg2, arg3, arg4);
 }
 
-export function ResumeAgentChat(arg1, arg2, arg3) {
-  return window['go']['main']['App']['ResumeAgentChat'](arg1, arg2, arg3);
+export function ResumeAgentChat(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['ResumeAgentChat'](arg1, arg2, arg3, arg4);
 }
 
 export function RetryTaskLifecycleCommandChain(arg1) {
@@ -322,8 +322,8 @@ export function SetTaskShelved(arg1, arg2) {
   return window['go']['main']['App']['SetTaskShelved'](arg1, arg2);
 }
 
-export function StartAgentChat(arg1, arg2) {
-  return window['go']['main']['App']['StartAgentChat'](arg1, arg2);
+export function StartAgentChat(arg1, arg2, arg3) {
+  return window['go']['main']['App']['StartAgentChat'](arg1, arg2, arg3);
 }
 
 export function StartTask(arg1) {

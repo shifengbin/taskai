@@ -17,8 +17,8 @@ type process struct {
 	stderr *bufio.Reader
 }
 
-func startAgentProcess(agent, directory string, arguments []string, environment []string) (*process, error) {
-	command, arguments, err := resolveAgentCommand(agent, arguments)
+func startAgentProcess(command, directory string, arguments []string, environment []string) (*process, error) {
+	command, arguments, err := resolveAgentCommand(command, arguments)
 	if err != nil {
 		return nil, err
 	}

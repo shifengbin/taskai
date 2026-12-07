@@ -1250,7 +1250,7 @@ func (app *App) ExecuteTaskMenuCommand(taskID, itemID string, columns, rows uint
 	return application.TaskMenuCommandResult{}, nil
 }
 
-func (app *App) StartAgentChat(taskID, agentKind string) (agent.SessionInfo, error) {
+func (app *App) StartAgentChat(taskID, agentKind, command string) (agent.SessionInfo, error) {
 	_, directory, _, err := app.taskOperationContext(taskID)
 	if err != nil {
 		return agent.SessionInfo{}, err
@@ -1259,10 +1259,10 @@ func (app *App) StartAgentChat(taskID, agentKind string) (agent.SessionInfo, err
 	if err != nil {
 		return agent.SessionInfo{}, err
 	}
-	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode)
+	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode, command)
 }
 
-func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef string) (agent.SessionInfo, error) {
+func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef, command string) (agent.SessionInfo, error) {
 	_, directory, _, err := app.taskOperationContext(taskID)
 	if err != nil {
 		return agent.SessionInfo{}, err
@@ -1271,7 +1271,7 @@ func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef string) (agent.Ses
 	if err != nil {
 		return agent.SessionInfo{}, err
 	}
-	return app.agents.Resume(taskID, directory, agentKind, current.AgentChatPermissionMode, sessionRef)
+	return app.agents.Resume(taskID, directory, agentKind, current.AgentChatPermissionMode, sessionRef, command)
 }
 
 func (app *App) GetAgentSession(taskID, sessionID string) (agent.SessionInfo, error) {
