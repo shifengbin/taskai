@@ -1,12 +1,11 @@
-import {useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
+import {useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {AlertCircle, Bot, Check, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
-import type {AgentAttachment, AgentChatItem, AgentChatState, AgentCommand, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
-import type {AgentHistoryRecord} from '../agent-history'
 import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
 import {
   Button as SnapButton,
@@ -45,8 +44,16 @@ interface AgentChatViewProps {
   onRemoveAttachment(attachmentId: string): void
   onCompact(): void
   onSetModel(model: string): void
-  histories: AgentHistoryRecord[]
-  onRestoreHistory(history: AgentHistoryRecord): void
+  externalSessions: AgentHistorySummary[]
+  externalSessionsLoading: boolean
+  externalSessionsError?: string
+  onLoadExternalSessions(): void
+  onRestoreExternalSession(session: AgentHistorySummary): void
+  historyHasMore?: boolean
+  historyLoading?: boolean
+  onLoadOlderHistory?(): void
+  onRetryRestore?(): void
+  onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
   onClearChat(): void
   onRetryLastMessage(): void
   notes?: TerminalNote[]
@@ -78,8 +85,16 @@ export function AgentChatView({
   onRemoveAttachment,
   onCompact,
   onSetModel,
-  histories,
-  onRestoreHistory,
+  externalSessions,
+  externalSessionsLoading,
+  externalSessionsError,
+  onLoadExternalSessions,
+  onRestoreExternalSession,
+  historyHasMore = false,
+  historyLoading = false,
+  onLoadOlderHistory = () => {},
+  onRetryRestore,
+  onCheckAttachmentPaths,
   onClearChat,
   onRetryLastMessage,
   notes = [],
@@ -96,6 +111,7 @@ export function AgentChatView({
   const [showJump, setShowJump] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const prependRef = useRef<{height: number; top: number} | null>(null)
   const composingRef = useRef(false)
   const atBottomRef = useRef(true)
   const addPathsRef = useRef(onAddAttachmentPaths)
@@ -152,6 +168,22 @@ export function AgentChatView({
     }
   }, [chat.items])
 
+  useLayoutEffect(() => {
+    const element = scrollRef.current
+    const pending = prependRef.current
+    if (!element || !pending) {
+      return
+    }
+    prependRef.current = null
+    element.scrollTop = pending.top + (element.scrollHeight - pending.height)
+  }, [chat.items])
+
+  useEffect(() => {
+    if (!historyLoading) {
+      prependRef.current = null
+    }
+  }, [historyLoading])
+
   const paletteItems = useMemo(() => {
     const appCommands: AgentCommand[] = [
       {name: 'resume', description: '恢复历史会话', kind: 'command'},
@@ -186,6 +218,14 @@ export function AgentChatView({
     atBottomRef.current = atBottom
     setShowJump(!atBottom)
     setSelectionNote(undefined)
+  }
+
+  const loadOlderHistory = () => {
+    const element = scrollRef.current
+    if (element) {
+      prependRef.current = {height: element.scrollHeight, top: element.scrollTop}
+    }
+    onLoadOlderHistory()
   }
 
   const captureSelection = () => {
@@ -332,6 +372,7 @@ export function AgentChatView({
       }
       const name = commandMatch[1]
       if (name === 'resume') {
+        onLoadExternalSessions()
         setResumeDialogOpen(true)
         setInput('')
         return
@@ -418,17 +459,19 @@ export function AgentChatView({
     }
   }
 
-  const addPaths = async (paths: string[]) => {
+  const addPaths = async (paths: string[]): Promise<AgentAttachment[]> => {
     if (paths.length === 0) {
-      return
+      return []
     }
     try {
       const added = await onAddAttachmentPaths(paths)
       if (added.length > 0) {
         setAttachments((current) => [...current, ...added])
       }
+      return added
     } catch {
       // The backend reports rejected attachments through the agent event stream.
+      return []
     }
   }
 
@@ -446,6 +489,45 @@ export function AgentChatView({
       const position = start + text.length
       textarea.setSelectionRange(position, position)
     })
+  }
+
+  const pastePathEntries = async (entries: Array<{path: string; text: string}>) => {
+    let checks: AgentAttachmentPathCheck[]
+    try {
+      checks = await onCheckAttachmentPaths(entries.map((entry) => entry.path))
+    } catch {
+      const added = await addPaths(entries.map((entry) => entry.path))
+      if (added.length === 0) {
+        insertTextAtCursor(entries.map((entry) => entry.text).join('\n'))
+      }
+      return
+    }
+    const added: AgentAttachment[] = []
+    const textParts: string[] = []
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]
+      const check = checks[index]
+      if (!check || check.kind !== 'file') {
+        textParts.push(entry.text)
+        continue
+      }
+      try {
+        const current = await onAddAttachmentPaths([entry.path])
+        if (current.length > 0) {
+          added.push(...current)
+        } else {
+          textParts.push(entry.text)
+        }
+      } catch {
+        textParts.push(entry.text)
+      }
+    }
+    if (added.length > 0) {
+      setAttachments((current) => [...current, ...added])
+    }
+    if (textParts.length > 0) {
+      insertTextAtCursor(textParts.join('\n'))
+    }
   }
 
   const handlePaste = (event: React.ClipboardEvent<HTMLElement>) => {
@@ -482,9 +564,9 @@ export function AgentChatView({
         // Native clipboard is unavailable in browser development.
       }
       for (const candidate of [eventURI, eventText, nativeText]) {
-        const paths = pathsFromClipboardText(candidate)
-        if (paths.length > 0) {
-          await addPaths(paths)
+        const entries = clipboardPathEntries(candidate)
+        if (entries.length > 0) {
+          await pastePathEntries(entries)
           return
         }
       }
@@ -505,8 +587,9 @@ export function AgentChatView({
         </div>
         <select
           aria-label="代理权限模式"
-          className="rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink"
+          className="rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
           value={session.mode}
+          disabled={session.readOnly}
           onChange={(event) => onSetMode(event.target.value === 'approval' ? 'approval' : 'bypass')}
         >
           <option value="bypass">跳过权限</option>
@@ -551,6 +634,13 @@ export function AgentChatView({
           <X className="h-4 w-4"/>
         </IconButton>
       </div>
+      {session.readOnly && (
+        <div className="flex items-center gap-2 border-b border-snap-outline/40 bg-snap-error/5 px-3 py-2 text-xs text-snap-error" data-testid="agent-read-only-banner">
+          <AlertCircle className="h-4 w-4 shrink-0"/>
+          <span className="min-w-0 flex-1">无法恢复实时会话，当前只显示历史记录。{session.error ? ` ${session.error}` : ''}</span>
+          {onRetryRestore && <button type="button" className="shrink-0 font-bold underline" onClick={onRetryRestore}>重试恢复</button>}
+        </div>
+      )}
       {session.agent === 'codex' && session.mode === 'approval' && (
         <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
       )}
@@ -570,6 +660,18 @@ export function AgentChatView({
         {chat.items.length === 0 && (
           <div className="flex h-full items-center justify-center text-sm text-snap-muted">
             输入消息开始与 {session.agent === 'codex' ? 'Codex' : 'Claude'} 对话
+          </div>
+        )}
+        {historyHasMore && (
+          <div className="mb-3 flex justify-center">
+            <button
+              type="button"
+              disabled={historyLoading}
+              onClick={loadOlderHistory}
+              className="rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap disabled:opacity-50"
+            >
+              {historyLoading ? '正在加载更早消息…' : '加载更早消息'}
+            </button>
           </div>
         )}
         <div className="grid min-w-0 gap-3">
@@ -716,7 +818,7 @@ export function AgentChatView({
             </button>
           )}
         </div>
-        {session.state === 'exited' && (
+        {session.state === 'exited' && !session.readOnly && (
           <div className="mt-2 flex items-center justify-between gap-2 text-xs text-snap-error">
             <span>会话已退出。</span>
             <button type="button" className="font-bold underline" onClick={onNewSession}>重新启动</button>
@@ -754,30 +856,46 @@ export function AgentChatView({
         </SnapDialogContent>
       </SnapDialog>
 
-      <SnapDialog open={resumeDialogOpen} onOpenChange={setResumeDialogOpen}>
+      <SnapDialog open={resumeDialogOpen} onOpenChange={(open) => {
+        setResumeDialogOpen(open)
+        if (open) {
+          onLoadExternalSessions()
+        }
+      }}>
         <SnapDialogContent>
           <SnapDialogHeader>
             <SnapDialogTitle>恢复历史会话</SnapDialogTitle>
           </SnapDialogHeader>
-          <div className="grid max-h-80 gap-1 overflow-y-auto">
-            {histories.length === 0 ? <p className="py-3 text-sm text-snap-muted">暂无历史会话。</p> : histories.map((history) => (
-              <button
-                key={`${history.taskId}-${history.sessionRef}`}
-                type="button"
-                onClick={() => {
-                  onRestoreHistory(history)
-                  setResumeDialogOpen(false)
-                }}
-                className="flex items-center gap-2 rounded-snap border border-snap-outline px-3 py-2 text-left text-sm hover:bg-snap-surface-2"
-              >
-                <History className="h-4 w-4 shrink-0 text-snap-violet"/>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-bold text-snap-ink">{history.alias?.trim() || history.title?.trim() || agentLabel(history.agent)}</span>
-                  <span className="block truncate text-xs text-snap-muted">{agentLabel(history.agent)} · {history.updatedAt ? new Date(history.updatedAt).toLocaleString() : '历史会话'}</span>
-                </span>
-              </button>
-            ))}
-          </div>
+          {externalSessionsLoading ? (
+            <p className="py-3 text-sm text-snap-muted">正在读取当前目录的本机会话…</p>
+          ) : externalSessionsError ? (
+            <div className="grid gap-2 py-2 text-sm text-snap-error">
+              <span>{externalSessionsError}</span>
+              <button type="button" className="justify-self-start font-bold underline" onClick={onLoadExternalSessions}>重试</button>
+            </div>
+          ) : externalSessions.length === 0 ? (
+            <p className="py-3 text-sm text-snap-muted">当前任务目录下暂无 Claude/Codex 本机会话记录。</p>
+          ) : (
+            <div className="grid max-h-80 gap-1 overflow-y-auto">
+              {externalSessions.map((history) => (
+                <button
+                  key={`${history.agent}-${history.sessionRef}`}
+                  type="button"
+                  onClick={() => {
+                    onRestoreExternalSession(history)
+                    setResumeDialogOpen(false)
+                  }}
+                  className="flex items-center gap-2 rounded-snap border border-snap-outline px-3 py-2 text-left text-sm hover:bg-snap-surface-2"
+                >
+                  <History className="h-4 w-4 shrink-0 text-snap-violet"/>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-bold text-snap-ink">{history.alias?.trim() || history.title?.trim() || agentLabel(history.agent)}</span>
+                    <span className="block truncate text-xs text-snap-muted">{agentLabel(history.agent)} · {history.updatedAt ? new Date(history.updatedAt).toLocaleString() : '历史会话'}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </SnapDialogContent>
       </SnapDialog>
 
@@ -1199,22 +1317,23 @@ function readFileAsDataURL(file: File): Promise<string> {
 }
 
 // File managers put copied files on the clipboard as file:// URIs or as a
-// plain absolute path, not always as a File object. Parse both forms so
-// Ctrl+V can attach the file instead of pasting its path as text.
-function pathsFromClipboardText(text: string): string[] {
-  const paths: string[] = []
+// plain absolute path, not always as a File object. Keep each original line
+// so a folder path can fall back to text while files become attachments.
+function clipboardPathEntries(text: string): Array<{path: string; text: string}> {
+  const entries: Array<{path: string; text: string}> = []
   for (const line of text.split(/\r?\n/)) {
-    const value = unquoteClipboardText(line.trim())
+    const raw = line.trim()
+    const value = unquoteClipboardText(raw)
     if (!value || value.startsWith('#')) {
       continue
     }
     const path = fileURIPath(value)
     if (path) {
-      paths.push(path)
+      entries.push({path, text: raw})
     }
   }
-  if (paths.length > 0) {
-    return paths
+  if (entries.length > 0) {
+    return entries
   }
   const single = unquoteClipboardText(text.trim())
   if (!single || single.includes('\n')) {
@@ -1222,9 +1341,9 @@ function pathsFromClipboardText(text: string): string[] {
   }
   const uriPath = fileURIPath(single)
   if (uriPath) {
-    return [uriPath]
+    return [{path: uriPath, text: text.trim()}]
   }
-  return isAbsolutePath(single) ? [single] : []
+  return isAbsolutePath(single) ? [{path: single, text: text.trim()}] : []
 }
 
 function unquoteClipboardText(value: string): string {

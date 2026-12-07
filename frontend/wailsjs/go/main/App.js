@@ -14,6 +14,10 @@ export function AnswerAgentQuestion(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['AnswerAgentQuestion'](arg1, arg2, arg3, arg4);
 }
 
+export function CheckAgentAttachmentPaths(arg1) {
+  return window['go']['main']['App']['CheckAgentAttachmentPaths'](arg1);
+}
+
 export function ClearSelectedTerminal() {
   return window['go']['main']['App']['ClearSelectedTerminal']();
 }
@@ -154,6 +158,10 @@ export function LaunchDownloadedUpdate() {
   return window['go']['main']['App']['LaunchDownloadedUpdate']();
 }
 
+export function ListAgentSessionHistory(arg1) {
+  return window['go']['main']['App']['ListAgentSessionHistory'](arg1);
+}
+
 export function ListExtraInfoCatalogues() {
   return window['go']['main']['App']['ListExtraInfoCatalogues']();
 }
@@ -212,6 +220,10 @@ export function PrepareQuit() {
 
 export function PublishTaskGitRepository(arg1, arg2) {
   return window['go']['main']['App']['PublishTaskGitRepository'](arg1, arg2);
+}
+
+export function ReadAgentSessionHistory(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['ReadAgentSessionHistory'](arg1, arg2, arg3, arg4);
 }
 
 export function RemoveAgentAttachment(arg1, arg2, arg3) {

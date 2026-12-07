@@ -42,6 +42,29 @@ export interface AgentSessionRecord extends AgentSessionInfo {
   status: AgentSessionStatus
   title?: string
   alias?: string
+  readOnly?: boolean
+  error?: string
+}
+
+export interface AgentHistorySummary {
+  agent: AgentKind
+  sessionRef: string
+  cwd: string
+  title: string
+  updatedAt: string
+  alias?: string
+}
+
+export interface AgentHistoryPage {
+  items: AgentChatItem[]
+  nextCursor: string
+  hasMore: boolean
+}
+
+export interface AgentAttachmentPathCheck {
+  path: string
+  kind: 'file' | 'dir' | 'missing'
+  size: number
 }
 
 export interface AgentAttachment {

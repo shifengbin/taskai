@@ -19,6 +19,8 @@ export function AddAgentAttachmentPaths(arg1:string,arg2:string,arg3:Array<strin
 
 export function AnswerAgentQuestion(arg1:string,arg2:string,arg3:string,arg4:Array<agent.QuestionAnswer>):Promise<void>;
 
+export function CheckAgentAttachmentPaths(arg1:Array<string>):Promise<Array<agent.AttachmentPathCheck>>;
+
 export function ClearSelectedTerminal():Promise<void>;
 
 export function CloseAgentChat(arg1:string,arg2:string):Promise<void>;
@@ -89,6 +91,8 @@ export function InterruptAgentTurn(arg1:string,arg2:string):Promise<void>;
 
 export function LaunchDownloadedUpdate():Promise<void>;
 
+export function ListAgentSessionHistory(arg1:string):Promise<Array<agent.ExternalSessionSummary>>;
+
 export function ListExtraInfoCatalogues():Promise<Array<string>>;
 
 export function ListExtraInfoTemplates():Promise<Array<task.ExtraInfoTemplate>>;
@@ -118,6 +122,8 @@ export function OpenUpdateReleasePage():Promise<void>;
 export function PrepareQuit():Promise<void>;
 
 export function PublishTaskGitRepository(arg1:string,arg2:string):Promise<repositorygit.Repository>;
+
+export function ReadAgentSessionHistory(arg1:string,arg2:string,arg3:string,arg4:string):Promise<agent.HistoryPage>;
 
 export function RemoveAgentAttachment(arg1:string,arg2:string,arg3:string):Promise<void>;
 

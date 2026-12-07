@@ -1,0 +1,263 @@
+package agent
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func writeHistoryFixture(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	content := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+}
+
+func TestClaudeProjectSlug(t *testing.T) {
+	got := claudeProjectSlug("/home/shifengbin/.config/taskai")
+	want := "-home-shifengbin--config-taskai"
+	if got != want {
+		t.Fatalf("claudeProjectSlug() = %q, want %q", got, want)
+	}
+	if got := claudeProjectSlug("C:\\Users\\me\\work"); got != "C--Users-me-work" {
+		t.Fatalf("Windows slug = %q", got)
+	}
+}
+
+func TestListAndParseClaudeHistory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "11111111-2222-4333-8444-555555555555"
+	projectFolder := filepath.Join(home, "projects", claudeProjectSlug(directory))
+	path := filepath.Join(projectFolder, sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"custom-title","customTitle":"测试会话"}`,
+		`{"type":"user","uuid":"u1","sessionId":"`+sessionRef+`","cwd":"`+directory+`","message":{"role":"user","content":[{"type":"text","text":"你好"}]}}`,
+		`{"type":"assistant","uuid":"a1","message":{"id":"msg-1","role":"assistant","content":[{"type":"thinking","thinking":"思考"},{"type":"text","text":"回复"},{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"pwd"}}]}}`,
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":"/tmp"}]}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("summaries = %#v", summaries)
+	}
+	summary := summaries[0]
+	if summary.Agent != AgentClaude || summary.SessionRef != sessionRef || summary.Title != "测试会话" {
+		t.Fatalf("summary = %#v", summary)
+	}
+	if summary.UpdatedAt.IsZero() {
+		t.Fatal("UpdatedAt 为空")
+	}
+
+	page, err := ReadExternalHistory(directory, AgentClaude, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	if page.Items[0].Kind != "user" || page.Items[0].Text != "你好" {
+		t.Fatalf("第一条 = %#v", page.Items[0])
+	}
+	if page.Items[1].Kind != "reasoning" || page.Items[1].Text != "思考" {
+		t.Fatalf("思考 = %#v", page.Items[1])
+	}
+	if page.Items[2].Kind != "assistant" || page.Items[2].Text != "回复" {
+		t.Fatalf("回复 = %#v", page.Items[2])
+	}
+	tool := page.Items[3]
+	if tool.Kind != "tool" || tool.Name != "Bash" || tool.Title != "pwd" || tool.Status != "success" || tool.Output != "/tmp" {
+		t.Fatalf("工具 = %#v", tool)
+	}
+}
+
+func TestParseClaudeHistoryMarksInterruptedTool(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	projectFolder := filepath.Join(home, "projects", claudeProjectSlug(directory))
+	path := filepath.Join(projectFolder, "session-1.jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"assistant","message":{"id":"msg-1","role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"/tmp/a.txt"}}]}}`,
+	)
+	items, err := parseClaudeHistory(path)
+	if err != nil {
+		t.Fatalf("parseClaudeHistory() error = %v", err)
+	}
+	if len(items) != 1 || items[0].Status != "error" || items[0].Error != "会话已中断" {
+		t.Fatalf("items = %#v", items)
+	}
+}
+
+func TestListAndParseCodexHistory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a24f65-6eb1-7450-9997-1a9a79742740"
+	path := filepath.Join(home, "sessions", "2026", "12", "07", "rollout-2026-12-07T15-26-17-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"session_meta","timestamp":"2026-12-07T07:26:17.271Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-07T07:26:17.271Z"}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"看一下"}]}}`,
+		`{"type":"response_item","payload":{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"需要查看"}]}}`,
+		`{"type":"response_item","payload":{"type":"function_call","id":"fc1","call_id":"call-1","name":"exec_command","arguments":"{\"cmd\":\"pwd\"}"}}`,
+		`{"type":"response_item","payload":{"type":"function_call_output","id":"fco1","call_id":"call-1","output":"Exit code: 0\n/tmp"}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Agent != AgentCodex || summaries[0].SessionRef != sessionRef || summaries[0].Title != "看一下" {
+		t.Fatalf("summaries = %#v", summaries)
+	}
+
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 3 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	if page.Items[0].Kind != "user" || page.Items[0].Text != "看一下" {
+		t.Fatalf("用户消息 = %#v", page.Items[0])
+	}
+	if page.Items[1].Kind != "reasoning" || page.Items[1].Text != "需要查看" {
+		t.Fatalf("思考 = %#v", page.Items[1])
+	}
+	tool := page.Items[2]
+	if tool.Kind != "tool" || tool.Title != "pwd" || tool.Status != "success" || tool.Output != "Exit code: 0\n/tmp" {
+		t.Fatalf("工具 = %#v", tool)
+	}
+	if tool.ExitCode == nil || *tool.ExitCode != 0 {
+		t.Fatalf("退出码 = %#v", tool.ExitCode)
+	}
+}
+
+func TestReadExternalHistoryPagination(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	sessionRef := "pagination-session"
+	path := filepath.Join(home, "projects", claudeProjectSlug(directory), sessionRef+".jsonl")
+	lines := make([]string, 0, 250)
+	for index := 0; index < 250; index++ {
+		lines = append(lines, `{"type":"user","uuid":"u`+strconv.Itoa(index)+`","message":{"role":"user","content":[{"type":"text","text":"m`+strconv.Itoa(index)+`"}]}}`)
+	}
+	writeHistoryFixture(t, path, lines...)
+
+	page, err := ReadExternalHistory(directory, AgentClaude, sessionRef, "")
+	if err != nil {
+		t.Fatalf("first page error = %v", err)
+	}
+	if len(page.Items) != 100 || !page.HasMore || page.NextCursor == "" {
+		t.Fatalf("第一页 = %#v", page)
+	}
+	if page.Items[0].Text != "m150" || page.Items[99].Text != "m249" {
+		t.Fatalf("第一页内容 = %q .. %q", page.Items[0].Text, page.Items[99].Text)
+	}
+
+	page, err = ReadExternalHistory(directory, AgentClaude, sessionRef, page.NextCursor)
+	if err != nil || len(page.Items) != 100 || !page.HasMore {
+		t.Fatalf("第二页 = %#v, err = %v", page, err)
+	}
+	if page.Items[0].Text != "m50" || page.Items[99].Text != "m149" {
+		t.Fatalf("第二页内容 = %q .. %q", page.Items[0].Text, page.Items[99].Text)
+	}
+
+	page, err = ReadExternalHistory(directory, AgentClaude, sessionRef, page.NextCursor)
+	if err != nil || len(page.Items) != 50 || page.HasMore {
+		t.Fatalf("第三页 = %#v, err = %v", page, err)
+	}
+	if page.Items[0].Text != "m0" || page.Items[49].Text != "m49" {
+		t.Fatalf("第三页内容 = %q .. %q", page.Items[0].Text, page.Items[49].Text)
+	}
+}
+
+func TestHistoryCacheInvalidatesWhenFileChanges(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	sessionRef := "cache-session"
+	path := filepath.Join(home, "projects", claudeProjectSlug(directory), sessionRef+".jsonl")
+	writeHistoryFixture(t, path, `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"one"}]}}`)
+
+	page, err := ReadExternalHistory(directory, AgentClaude, sessionRef, "")
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("首次读取 = %#v, err = %v", page, err)
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"two"}]}}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+
+	page, err = ReadExternalHistory(directory, AgentClaude, sessionRef, "")
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("修改后读取 = %#v, err = %v", page, err)
+	}
+}
+
+func TestReadExternalHistoryRejectsUnsafeSessionRef(t *testing.T) {
+	if _, err := ReadExternalHistory(t.TempDir(), AgentClaude, "../../etc/passwd", ""); err == nil {
+		t.Fatal("不安全会话 ID 应被拒绝")
+	}
+}
+
+func TestCheckAttachmentPaths(t *testing.T) {
+	directory := t.TempDir()
+	filePath := filepath.Join(directory, "file.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checks := CheckAttachmentPaths([]string{filePath, directory, filepath.Join(directory, "missing.txt")})
+	if len(checks) != 3 {
+		t.Fatalf("checks = %#v", checks)
+	}
+	if checks[0].Kind != "file" || checks[0].Size != 5 {
+		t.Fatalf("文件检查 = %#v", checks[0])
+	}
+	if checks[1].Kind != "dir" {
+		t.Fatalf("目录检查 = %#v", checks[1])
+	}
+	if checks[2].Kind != "missing" {
+		t.Fatalf("缺失检查 = %#v", checks[2])
+	}
+}
+
+func TestCanonicalHistoryDirectoryResolvesSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 符号链接需要额外权限")
+	}
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if !sameHistoryDirectory(canonicalHistoryDirectory(link), canonicalHistoryDirectory(target)) {
+		t.Fatalf("符号链接目录未规范化: %q vs %q", canonicalHistoryDirectory(link), canonicalHistoryDirectory(target))
+	}
+}

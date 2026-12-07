@@ -29,6 +29,7 @@ import {
   HasRunningTasks,
 	HasTaskGitWorkspace,
 	ListTasks,
+	ListAgentSessionHistory,
 	ListExtraInfoCatalogues,
 	ListExtraInfos,
 	ListExtraInfoTemplates,
@@ -77,6 +78,7 @@ import {
 	AddAgentAttachmentPaths,
 	AddAgentAttachmentData,
 	AnswerAgentQuestion,
+	CheckAgentAttachmentPaths,
 	CloseAgentChat,
 	CompactAgentChat,
 	GetAgentSession,
@@ -89,6 +91,7 @@ import {
 	SetAgentModel,
 	StartAgentChat,
 	SteerAgentMessage,
+	ReadAgentSessionHistory,
 	ResumeAgentChat,
 } from '../wailsjs/go/main/App'
 import {agent as agentModel} from '../wailsjs/go/models'
@@ -99,7 +102,7 @@ import {gitlab as gitLabModel} from '../wailsjs/go/models'
 import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 
 import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
-import type {AgentAttachment, AgentEvent, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo} from './agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo} from './agent-chat'
 import {normalizeTerminalTheme} from './terminal-theme'
 
 export const api = {
@@ -211,6 +214,9 @@ export const api = {
 	executeTaskMenuCommand: (taskID: string, itemID: string, columns: number, rows: number) => ExecuteTaskMenuCommand(taskID, itemID, columns, rows) as Promise<TaskMenuCommandResult>,
 	startAgentChat: (taskID: string, agent: AgentKind, command = '') => StartAgentChat(taskID, agent, command) as Promise<AgentSessionInfo>,
 	resumeAgentChat: (taskID: string, agent: AgentKind, sessionRef: string, command = '') => ResumeAgentChat(taskID, agent, sessionRef, command) as Promise<AgentSessionInfo>,
+	listAgentSessionHistory: (taskID: string) => ListAgentSessionHistory(taskID) as Promise<AgentHistorySummary[]>,
+	readAgentSessionHistory: (taskID: string, agent: AgentKind, sessionRef: string, cursor = '') => ReadAgentSessionHistory(taskID, agent, sessionRef, cursor) as Promise<AgentHistoryPage>,
+	checkAgentAttachmentPaths: (paths: string[]) => CheckAgentAttachmentPaths(paths) as Promise<AgentAttachmentPathCheck[]>,
 	getAgentSession: (taskID: string, sessionID: string) => GetAgentSession(taskID, sessionID) as Promise<AgentSessionInfo>,
 	sendAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => SendAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part))),
 	steerAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => SteerAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part))),

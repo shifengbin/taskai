@@ -1,9 +1,10 @@
+import {useState} from 'react'
 import {cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {AgentChatView} from './AgentChatView'
-import {createAgentChatState, createAgentSessionRecord, type AgentChatItem, type AgentChatState, type AgentSessionRecord, type QueuedAgentMessage} from '../agent-chat'
+import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type QueuedAgentMessage} from '../agent-chat'
 
 const runtime = vi.hoisted(() => ({
   ClipboardGetText: vi.fn().mockResolvedValue(''),
@@ -53,8 +54,16 @@ function renderView(overrides: {
   onRemoveAttachment?: ReturnType<typeof vi.fn>
   notes?: Array<{original: string; note: string}>
   onSetModel?: ReturnType<typeof vi.fn>
-  histories?: Array<{taskId: string; agent: 'claude' | 'codex'; sessionRef: string; title?: string; mode: 'bypass' | 'approval'; updatedAt: number; items: never[]}>
-  onRestoreHistory?: ReturnType<typeof vi.fn>
+  externalSessions?: AgentHistorySummary[]
+  externalSessionsLoading?: boolean
+  externalSessionsError?: string
+  onLoadExternalSessions?: ReturnType<typeof vi.fn>
+  onRestoreExternalSession?: ReturnType<typeof vi.fn>
+  historyHasMore?: boolean
+  historyLoading?: boolean
+  onLoadOlderHistory?: ReturnType<typeof vi.fn>
+  onRetryRestore?: ReturnType<typeof vi.fn>
+  onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
 } = {}) {
@@ -70,7 +79,10 @@ function renderView(overrides: {
   const onAddAttachmentData = overrides.onAddAttachmentData ?? vi.fn().mockResolvedValue([])
   const onRemoveAttachment = overrides.onRemoveAttachment ?? vi.fn()
   const onSetModel = overrides.onSetModel ?? vi.fn()
-  const onRestoreHistory = overrides.onRestoreHistory ?? vi.fn()
+  const onLoadExternalSessions = overrides.onLoadExternalSessions ?? vi.fn()
+  const onRestoreExternalSession = overrides.onRestoreExternalSession ?? vi.fn()
+  const onLoadOlderHistory = overrides.onLoadOlderHistory ?? vi.fn()
+  const onCheckAttachmentPaths = overrides.onCheckAttachmentPaths ?? vi.fn().mockImplementation(async (paths: string[]) => paths.map((path) => ({path, kind: 'file', size: 1})) as AgentAttachmentPathCheck[])
   const onClearChat = overrides.onClearChat ?? vi.fn()
   const onRetryLastMessage = overrides.onRetryLastMessage ?? vi.fn()
   render(
@@ -95,14 +107,22 @@ function renderView(overrides: {
       onRemoveAttachment={onRemoveAttachment}
       onCompact={vi.fn()}
       onSetModel={onSetModel}
-      histories={overrides.histories ?? []}
-      onRestoreHistory={onRestoreHistory}
+      externalSessions={overrides.externalSessions ?? []}
+      externalSessionsLoading={overrides.externalSessionsLoading ?? false}
+      externalSessionsError={overrides.externalSessionsError}
+      onLoadExternalSessions={onLoadExternalSessions}
+      onRestoreExternalSession={onRestoreExternalSession}
+      historyHasMore={overrides.historyHasMore ?? false}
+      historyLoading={overrides.historyLoading ?? false}
+      onLoadOlderHistory={onLoadOlderHistory}
+      onRetryRestore={overrides.onRetryRestore}
+      onCheckAttachmentPaths={onCheckAttachmentPaths}
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
       notes={overrides.notes ?? []}
     />,
   )
-  return {onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onRestoreHistory, onClearChat, onRetryLastMessage}
+  return {onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
 }
 
 describe('AgentChatView', () => {
@@ -351,6 +371,136 @@ describe('AgentChatView', () => {
     await waitFor(() => expect(input.value).toBe('粘贴的文字'))
   })
 
+  it('pastes a folder path as text without adding an attachment', async () => {
+    const onCheckAttachmentPaths = vi.fn().mockResolvedValue([{path: '/tmp/folder', kind: 'dir', size: 0}])
+    const {onAddAttachmentPaths} = renderView({onCheckAttachmentPaths})
+    const input = screen.getByLabelText('代理聊天输入框') as HTMLTextAreaElement
+    fireEvent.paste(input, {clipboardData: {
+      files: [],
+      items: [],
+      getData: (type: string) => type === 'text/plain' ? '/tmp/folder' : '',
+    }})
+    await waitFor(() => expect(input.value).toBe('/tmp/folder'))
+    expect(onAddAttachmentPaths).not.toHaveBeenCalled()
+  })
+
+  it('pastes a missing path as text', async () => {
+    const onCheckAttachmentPaths = vi.fn().mockResolvedValue([{path: '/tmp/missing', kind: 'missing', size: 0}])
+    renderView({onCheckAttachmentPaths})
+    const input = screen.getByLabelText('代理聊天输入框') as HTMLTextAreaElement
+    fireEvent.paste(input, {clipboardData: {
+      files: [],
+      items: [],
+      getData: (type: string) => type === 'text/plain' ? '/tmp/missing' : '',
+    }})
+    await waitFor(() => expect(input.value).toBe('/tmp/missing'))
+  })
+
+  it('attaches files and keeps folder paths as text in a mixed paste', async () => {
+    const onCheckAttachmentPaths = vi.fn().mockResolvedValue([
+      {path: '/tmp/a.txt', kind: 'file', size: 1},
+      {path: '/tmp/folder', kind: 'dir', size: 0},
+    ])
+    const onAddAttachmentPaths = vi.fn().mockResolvedValue([
+      {id: 'a1', name: 'a.txt', path: '/tmp/a.txt', kind: 'file', size: 1, copied: false},
+    ])
+    renderView({onCheckAttachmentPaths, onAddAttachmentPaths})
+    const input = screen.getByLabelText('代理聊天输入框') as HTMLTextAreaElement
+    fireEvent.paste(input, {clipboardData: {
+      files: [],
+      items: [],
+      getData: (type: string) => type === 'text/uri-list' ? 'file:///tmp/a.txt\nfile:///tmp/folder' : '',
+    }})
+    await waitFor(() => expect(onAddAttachmentPaths).toHaveBeenCalledWith(['/tmp/a.txt']))
+    await waitFor(() => expect(input.value).toBe('file:///tmp/folder'))
+  })
+
+  it('falls back to text when a pasted file cannot be attached', async () => {
+    const onCheckAttachmentPaths = vi.fn().mockResolvedValue([{path: '/tmp/too-big.bin', kind: 'file', size: 999999999}])
+    const onAddAttachmentPaths = vi.fn().mockResolvedValue([])
+    renderView({onCheckAttachmentPaths, onAddAttachmentPaths})
+    const input = screen.getByLabelText('代理聊天输入框') as HTMLTextAreaElement
+    fireEvent.paste(input, {clipboardData: {
+      files: [],
+      items: [],
+      getData: (type: string) => type === 'text/plain' ? '/tmp/too-big.bin' : '',
+    }})
+    await waitFor(() => expect(input.value).toBe('/tmp/too-big.bin'))
+  })
+
+  it('keeps the scroll position when older history is prepended', async () => {
+    const user = userEvent.setup()
+    let height = 1000
+    function HistoryPager() {
+      const [items, setItems] = useState<AgentChatItem[]>([{id: 'n', kind: 'user', text: '新消息'}])
+      return (
+        <AgentChatView
+          session={session()}
+          chat={{...createAgentChatState(), items}}
+          queuedMessages={[]}
+          onSend={vi.fn()}
+          onQueue={vi.fn()}
+          onEditQueued={vi.fn()}
+          onRemoveQueued={vi.fn()}
+          onSteerQueued={vi.fn()}
+          onStop={vi.fn()}
+          onNewSession={vi.fn()}
+          onClose={vi.fn()}
+          onSetMode={vi.fn()}
+          onRespondApproval={vi.fn()}
+          onAnswerQuestion={vi.fn()}
+          onSelectAttachments={vi.fn().mockResolvedValue([])}
+          onAddAttachmentPaths={vi.fn().mockResolvedValue([])}
+          onAddAttachmentData={vi.fn().mockResolvedValue([])}
+          onRemoveAttachment={vi.fn()}
+          onCompact={vi.fn()}
+          onSetModel={vi.fn()}
+          externalSessions={[]}
+          externalSessionsLoading={false}
+          onLoadExternalSessions={vi.fn()}
+          onRestoreExternalSession={vi.fn()}
+          historyHasMore={true}
+          historyLoading={false}
+          onLoadOlderHistory={() => {
+            height = 1500
+            setItems((current) => [{id: 'o', kind: 'user', text: '旧消息'}, ...current])
+          }}
+          onCheckAttachmentPaths={vi.fn().mockResolvedValue([])}
+          onClearChat={vi.fn()}
+          onRetryLastMessage={vi.fn()}
+        />
+      )
+    }
+    render(<HistoryPager/>)
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    Object.defineProperty(timeline, 'scrollHeight', {configurable: true, get: () => height})
+    Object.defineProperty(timeline, 'clientHeight', {configurable: true, get: () => 0})
+    timeline.scrollTop = 100
+    fireEvent.scroll(timeline)
+    await user.click(screen.getByRole('button', {name: '加载更早消息'}))
+    await waitFor(() => expect(timeline.scrollTop).toBe(600))
+  })
+
+  it('loads older history', async () => {
+    const user = userEvent.setup()
+    const onLoadOlderHistory = vi.fn()
+    renderView({historyHasMore: true, onLoadOlderHistory})
+    await user.click(screen.getByRole('button', {name: '加载更早消息'}))
+    expect(onLoadOlderHistory).toHaveBeenCalled()
+  })
+
+  it('shows a read-only history banner and retries restore', async () => {
+    const user = userEvent.setup()
+    const onRetryRestore = vi.fn()
+    renderView({
+      session: session({state: 'exited', status: 'error', readOnly: true, error: '恢复失败'}),
+      onRetryRestore,
+    })
+    expect(screen.getByTestId('agent-read-only-banner')).toHaveTextContent('恢复失败')
+    await user.click(screen.getByRole('button', {name: '重试恢复'}))
+    expect(onRetryRestore).toHaveBeenCalled()
+  })
+
   it('shows a live working status with the running command', () => {
     renderView({
       session: session({state: 'working'}),
@@ -403,17 +553,32 @@ describe('AgentChatView', () => {
     expect(onSetModel).toHaveBeenCalledWith('model-b')
   })
 
-  it('opens the resume picker and restores a history session', async () => {
+  it('opens the resume picker and restores a native history session', async () => {
     const user = userEvent.setup()
-    const onRestoreHistory = vi.fn()
-    const history = {taskId: 'task-1', agent: 'claude' as const, sessionRef: 'ref-2', title: '旧会话', mode: 'bypass' as const, updatedAt: 1, items: []}
-    renderView({histories: [history], onRestoreHistory})
+    const onRestoreExternalSession = vi.fn()
+    const onLoadExternalSessions = vi.fn()
+    const history: AgentHistorySummary = {agent: 'claude', sessionRef: 'ref-2', cwd: '/tmp', title: '旧会话', updatedAt: '2026-12-07T00:00:00Z'}
+    renderView({externalSessions: [history], onRestoreExternalSession, onLoadExternalSessions})
     const input = screen.getByLabelText('代理聊天输入框')
     await user.type(input, '/resume ')
     await user.keyboard('{Enter}')
+    expect(onLoadExternalSessions).toHaveBeenCalled()
     expect(screen.getByText('恢复历史会话')).toBeInTheDocument()
     await user.click(screen.getByText('旧会话'))
-    expect(onRestoreHistory).toHaveBeenCalledWith(history)
+    expect(onRestoreExternalSession).toHaveBeenCalledWith(history)
+  })
+
+  it('shows the native history loading and empty states', async () => {
+    const user = userEvent.setup()
+    renderView({externalSessionsLoading: true})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/resume ')
+    await user.keyboard('{Enter}')
+    expect(screen.getByText('正在读取当前目录的本机会话…')).toBeInTheDocument()
+    cleanup()
+    renderView({externalSessions: []})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/resume ')
+    await user.keyboard('{Enter}')
+    expect(screen.getByText('当前任务目录下暂无 Claude/Codex 本机会话记录。')).toBeInTheDocument()
   })
 
   it('clears the chat when Claude receives /clear', async () => {

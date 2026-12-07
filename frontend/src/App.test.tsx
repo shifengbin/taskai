@@ -82,6 +82,9 @@ const bindings = vi.hoisted(() => ({
   CreateCommandTerminal: vi.fn(),
   ExecuteTaskMenuCommand: vi.fn(),
   ResumeAgentChat: vi.fn(),
+  ListAgentSessionHistory: vi.fn(),
+  ReadAgentSessionHistory: vi.fn(),
+  CheckAgentAttachmentPaths: vi.fn(),
   OpenTaskFolder: vi.fn(),
   OpenUpdateReleasePage: vi.fn(),
   RunTaskCommand: vi.fn(),
@@ -230,11 +233,13 @@ describe('App confirmation flows', () => {
   it('启动时恢复退出前打开的聊天会话和消息', async () => {
     saveAgentHistory({
       taskId: 'task-1', agent: 'claude', sessionRef: 'ref-1', title: '恢复的对话', mode: 'bypass', updatedAt: 1,
-      items: [{id: 'u1', kind: 'user', text: '恢复的消息'}],
     })
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-1', title: '恢复的对话'}],
       selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-1'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '恢复的消息'}], nextCursor: '', hasMore: false,
     })
     bindings.ResumeAgentChat.mockResolvedValue({
       id: 'restored-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-1',
@@ -249,11 +254,13 @@ describe('App confirmation flows', () => {
   it('启动时恢复自建聊天项会话时传入启动命令', async () => {
     saveAgentHistory({
       taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude', mode: 'bypass', updatedAt: 1,
-      items: [{id: 'u1', kind: 'user', text: '自建会话消息'}],
     })
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude'}],
       selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '自建会话消息'}], nextCursor: '', hasMore: false,
     })
     bindings.ResumeAgentChat.mockResolvedValue({
       id: 'restored-custom', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude',
@@ -263,6 +270,115 @@ describe('App confirmation flows', () => {
 
     expect(await screen.findByText('自建会话消息')).toBeInTheDocument()
     expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-custom', '/opt/claude/bin/claude')
+  })
+
+  it('从 /resume 列出并恢复同目录的原生会话', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID, _agent, sessionRef) => ({
+      items: [{id: sessionRef === 'ref-current' ? 'u1' : 'u2', kind: 'user', text: sessionRef === 'ref-current' ? '当前会话历史' : '外部历史'}],
+      nextCursor: '',
+      hasMore: false,
+    }))
+    bindings.ResumeAgentChat.mockImplementation(async (_taskID, _agent, sessionRef) => ({
+      id: sessionRef === 'ref-current' ? 'current-session' : 'external-session',
+      taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef,
+    }))
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-external', alias: '外部别名', mode: 'bypass', updatedAt: 1,
+    })
+    bindings.ListAgentSessionHistory.mockResolvedValue([
+      {agent: 'claude', sessionRef: 'ref-current', cwd: '/tmp', title: '当前会话', updatedAt: '2026-12-07T00:00:00Z'},
+      {agent: 'claude', sessionRef: 'ref-external', cwd: '/tmp', title: '外部会话', updatedAt: '2026-12-07T00:00:00Z'},
+    ])
+
+    render(<App/>)
+
+    expect(await screen.findByText('当前会话历史')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/resume ')
+    await user.keyboard('{Enter}')
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).queryByText('当前会话')).not.toBeInTheDocument()
+    await user.click(within(dialog).getByText('外部别名'))
+
+    expect(await screen.findByText('外部历史')).toBeInTheDocument()
+    expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-external', '')
+    expect(bindings.ListAgentSessionHistory).toHaveBeenCalledWith('task-1')
+  })
+
+  it('加载更早的历史时使用游标并把旧消息插到时间线顶部', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID, _agent, _sessionRef, cursor) => (
+      cursor === '50'
+        ? {items: [{id: 'u0', kind: 'user', text: '更早的消息'}], nextCursor: '', hasMore: false}
+        : {items: [{id: 'u1', kind: 'user', text: '新的消息'}], nextCursor: '50', hasMore: true}
+    ))
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('新的消息')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '加载更早消息'}))
+
+    expect(await screen.findByText('更早的消息')).toBeInTheDocument()
+    expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledWith('task-1', 'claude', 'ref-current', '50')
+  })
+
+  it('恢复原生会话失败时保留只读历史', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID, _agent, sessionRef) => ({
+      items: [{id: sessionRef === 'ref-current' ? 'u1' : 'u2', kind: 'user', text: sessionRef === 'ref-current' ? '当前会话历史' : '打不开的历史'}],
+      nextCursor: '',
+      hasMore: false,
+    }))
+    bindings.ResumeAgentChat.mockImplementation(async (_taskID, _agent, sessionRef) => {
+      if (sessionRef !== 'ref-current') {
+        throw new Error('provider mismatch')
+      }
+      return {id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef}
+    })
+    bindings.ListAgentSessionHistory.mockResolvedValue([
+      {agent: 'codex', sessionRef: 'ref-external', cwd: '/tmp', title: '外部会话', updatedAt: '2026-12-07T00:00:00Z'},
+    ])
+
+    render(<App/>)
+
+    expect(await screen.findByText('当前会话历史')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/resume ')
+    await user.keyboard('{Enter}')
+    await user.click(await screen.findByText('外部会话'))
+
+    expect(await screen.findByTestId('agent-read-only-banner')).toHaveTextContent('provider mismatch')
+    expect(screen.getByText('打不开的历史')).toBeInTheDocument()
+  })
+
+  it('启动时原生记录不存在的会话不再恢复', async () => {
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-missing'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-missing'},
+    })
+    bindings.ReadAgentSessionHistory.mockRejectedValue(new Error('会话记录不存在'))
+
+    render(<App/>)
+
+    expect(await screen.findByRole('tab', {name: /执行中/})).toBeInTheDocument()
+    await waitFor(() => expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledWith('task-1', 'claude', 'ref-missing', ''))
+    expect(bindings.ResumeAgentChat).not.toHaveBeenCalled()
   })
 
 	it('结束任务在确认前不会调用后端，并在确认后执行', async () => {
