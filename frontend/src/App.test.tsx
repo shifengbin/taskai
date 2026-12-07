@@ -3,6 +3,19 @@ import userEvent from '@testing-library/user-event'
 import {readFileSync} from 'node:fs'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
+import {saveAgentHistory} from './agent-history'
+import {saveAgentOpenState} from './agent-session-state'
+
+class MemoryStorage implements Storage {
+  private values = new Map<string, string>()
+  get length() { return this.values.size }
+  clear() { this.values.clear() }
+  getItem(key: string) { return this.values.get(key) ?? null }
+  key(index: number) { return Array.from(this.values.keys())[index] ?? null }
+  removeItem(key: string) { this.values.delete(key) }
+  setItem(key: string, value: string) { this.values.set(key, String(value)) }
+}
+
 const bindings = vi.hoisted(() => ({
   ClearSelectedTerminal: vi.fn(),
   CreateTask: vi.fn(),
@@ -68,6 +81,7 @@ const bindings = vi.hoisted(() => ({
   CreateTerminal: vi.fn(),
   CreateCommandTerminal: vi.fn(),
   ExecuteTaskMenuCommand: vi.fn(),
+  ResumeAgentChat: vi.fn(),
   OpenTaskFolder: vi.fn(),
   OpenUpdateReleasePage: vi.fn(),
   RunTaskCommand: vi.fn(),
@@ -80,7 +94,16 @@ const bindings = vi.hoisted(() => ({
 	StartUpdateDownload: vi.fn(),
 	SelectDirectory: vi.fn(),
 }))
-const runtime = vi.hoisted(() => ({ClipboardSetText: vi.fn(), EventsOn: vi.fn(), EventsOff: vi.fn(), Quit: vi.fn()}))
+const runtime = vi.hoisted(() => ({
+  ClipboardSetText: vi.fn(),
+  ClipboardGetText: vi.fn().mockResolvedValue(''),
+  BrowserOpenURL: vi.fn(),
+  OnFileDrop: vi.fn(),
+  OnFileDropOff: vi.fn(),
+  EventsOn: vi.fn(),
+  EventsOff: vi.fn(),
+  Quit: vi.fn(),
+}))
 const terminalSessionRegistry = vi.hoisted(() => ({
   handleTerminalEvent: vi.fn(),
   disposeAll: vi.fn(),
@@ -159,6 +182,7 @@ describe('App confirmation flows', () => {
   afterEach(cleanup)
 
   beforeEach(() => {
+    Object.defineProperty(window, 'localStorage', {configurable: true, value: new MemoryStorage()})
     Object.values(bindings).forEach((mock) => mock.mockReset())
 		Object.values(runtime).forEach((mock) => mock.mockReset())
     Object.values(terminalSessionRegistry).forEach((mock) => mock.mockReset())
@@ -201,6 +225,25 @@ describe('App confirmation flows', () => {
     bindings.FinishTask.mockResolvedValue({
       id: 'task-1', title: '清理临时文件', description: '', status: 'completed', createdAt: '2026-07-22T00:00:00Z',
     })
+  })
+
+  it('启动时恢复退出前打开的聊天会话和消息', async () => {
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-1', title: '恢复的对话', mode: 'bypass', updatedAt: 1,
+      items: [{id: 'u1', kind: 'user', text: '恢复的消息'}],
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-1', title: '恢复的对话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-1'},
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'restored-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-1',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('恢复的消息')).toBeInTheDocument()
+    expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-1')
   })
 
 	it('结束任务在确认前不会调用后端，并在确认后执行', async () => {

@@ -71,6 +71,7 @@ import {
 	type QueuedAgentMessage,
 } from './agent-chat'
 import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
+import {loadAgentOpenState, saveAgentOpenState, type AgentOpenState} from './agent-session-state'
 import {UpdateControl} from './components/UpdateControl'
 import {TerminalSessionRegistry} from './terminal-session'
 import {
@@ -202,6 +203,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [selectedAgentSessionID, setSelectedAgentSessionID] = useState<string>()
   const [agentChatStates, setAgentChatStates] = useState<Record<string, AgentChatState>>({})
   const [agentMessageQueues, setAgentMessageQueues] = useState<Record<string, QueuedAgentMessage[]>>({})
+  const [agentRestoreComplete, setAgentRestoreComplete] = useState(false)
   const selectedAgentSessionIDRef = useRef<string | undefined>(undefined)
   const agentSessionsRef = useRef<AgentSessionRecord[]>([])
   const agentChatStatesRef = useRef<Record<string, AgentChatState>>({})
@@ -210,6 +212,8 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const sendAgentMessageRef = useRef(sendAgentMessage)
   const steerAgentMessageRef = useRef(steerAgentMessage)
   const autoSteeringSessionIDsRef = useRef<Set<string>>(new Set())
+  const agentRestoreStartedRef = useRef(false)
+  const agentRestoreCompleteRef = useRef(false)
   const [activeTaskStatus, setActiveTaskStatus] = useState<TaskStatus>('pending')
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({})
   const [taskDialogOpen, setTaskDialogOpen] = useState(false)
@@ -337,6 +341,10 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 		setExtraInfos(loadedExtraInfos)
 		setQuickInputs(loadedQuickInputs)
 		setAgentHistories(loadAllAgentHistories())
+        if (!agentRestoreStartedRef.current) {
+          agentRestoreStartedRef.current = true
+          void restoreOpenAgentSessions(loadedTasks)
+        }
         const width = clampTaskTreeWidth(loadedSettings.taskTreeWidth)
         currentTreeWidth.current = width
         setTreeWidth(width)
@@ -421,6 +429,24 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
     lastAgentSessionStatesRef.current = nextStates
   }, [agentSessions])
+
+  // 保存退出前打开的聊天会话和选中的会话，供下次启动恢复。
+  useEffect(() => {
+    if (!initialLoadComplete || !agentRestoreComplete) {
+      return
+    }
+    saveAgentOpenState(currentAgentOpenState())
+  }, [agentSessions, selectedAgentSessionID, initialLoadComplete, agentRestoreComplete])
+
+  useEffect(() => {
+    const save = () => {
+      if (agentRestoreCompleteRef.current) {
+        saveAgentOpenState(currentAgentOpenState())
+      }
+    }
+    window.addEventListener('beforeunload', save)
+    return () => window.removeEventListener('beforeunload', save)
+  }, [])
 
   useEffect(() => {
     const unsubscribe = api.onAgentEvent((event) => {
@@ -1343,6 +1369,78 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     setTerminalNoteClearPreferences((current) => clearTerminalNoteClearPreferences(current, noteKey))
     if (selectedAgentSessionID === session.id) {
       setSelectedAgentSessionID(undefined)
+    }
+  }
+
+  /** 读取当前打开的聊天会话和选中的会话，用于持久化和启动恢复。 */
+  function currentAgentOpenState(): AgentOpenState {
+    const sessions = agentSessionsRef.current.flatMap((session) => session.sessionRef ? [{
+      taskId: session.taskId,
+      agent: session.agent,
+      sessionRef: session.sessionRef,
+      title: session.title,
+      alias: session.alias,
+    }] : [])
+    const selected = agentSessionsRef.current.find((session) => session.id === selectedAgentSessionIDRef.current)
+    return {
+      sessions,
+      selected: selected?.sessionRef ? {taskId: selected.taskId, agent: selected.agent, sessionRef: selected.sessionRef} : undefined,
+    }
+  }
+
+  /** 启动时恢复退出前打开的聊天会话，恢复后可以继续对话。 */
+  async function restoreOpenAgentSessions(loadedTasks: TaskRecord[]) {
+    try {
+      const state = loadAgentOpenState()
+      if (state.sessions.length === 0) {
+        return
+      }
+      const taskIDs = new Set(loadedTasks.filter((task) => task.status !== 'completed').map((task) => task.id))
+      const histories = loadAllAgentHistories()
+      let selected: {sessionID: string; taskID: string} | undefined
+      for (const saved of state.sessions) {
+        if (!taskIDs.has(saved.taskId)) {
+          continue
+        }
+        const selectedMatch = Boolean(state.selected
+          && state.selected.taskId === saved.taskId
+          && state.selected.agent === saved.agent
+          && state.selected.sessionRef === saved.sessionRef)
+        const live = agentSessionsRef.current.find((session) => (
+          session.taskId === saved.taskId && session.agent === saved.agent && session.sessionRef === saved.sessionRef
+        ))
+        if (live) {
+          if (selectedMatch) {
+            selected = {sessionID: live.id, taskID: live.taskId}
+          }
+          continue
+        }
+        try {
+          const info = await api.resumeAgentChat(saved.taskId, saved.agent, saved.sessionRef)
+          const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: saved.title, alias: saved.alias}
+          setAgentSessions((current) => current.some((session) => (
+            session.taskId === record.taskId && session.agent === record.agent && session.sessionRef === record.sessionRef
+          )) ? current : [...current, record])
+          const history = histories.find((item) => item.taskId === saved.taskId && item.agent === saved.agent && item.sessionRef === saved.sessionRef)
+          setAgentChatStates((current) => ({
+            ...current,
+            [record.id]: {...(current[record.id] ?? createAgentChatState()), items: history?.items ?? []},
+          }))
+          if (selectedMatch) {
+            selected = {sessionID: record.id, taskID: record.taskId}
+          }
+        } catch {
+          // 恢复失败的历史仍留在 /resume 中，不阻塞应用启动。
+        }
+      }
+      if (selected) {
+        setSelectedTaskID(selected.taskID)
+        setSelectedTerminalID(undefined)
+        setSelectedAgentSessionID(selected.sessionID)
+      }
+    } finally {
+      agentRestoreCompleteRef.current = true
+      setAgentRestoreComplete(true)
     }
   }
 

@@ -18,7 +18,7 @@ TaskAI 已经能在启动时检测 `codex` 和 `claude` 并自动加入任务菜
 - 新增 `/` 命令与 skill 面板：Claude 展示 CLI 返回的原生命令和 skill；Codex 展示 `skills/list` 的 skill，并提供 `/new`、`/compact`、`/stop` 三个应用级命令。
 - 新增附件：支持图片、文本/代码文件和 PDF，其他文件按路径引用；任务工作目录内的文件直接引用，目录外文件复制到会话临时目录并在会话结束时清理。
 - 新增权限模式：设置中提供全局默认值（跳过权限或需要审批），聊天窗口可按会话临时切换；审批模式提供允许一次、本次会话始终允许、拒绝并继续、拒绝并中断四种操作。
-- 聊天记录不持久化；聊天窗口显示会话 ID，用户需要恢复时可在终端手动执行 `claude --resume` 或 `codex resume`。
+- 聊天记录和打开中的会话保存在本地，退出后重新打开可以恢复聊天记录并继续对话；聊天窗口仍显示会话 ID。
 - 任务结束和应用退出时先关闭 agent 进程，再执行工作目录清理。
 
 ## Capabilities
@@ -36,6 +36,6 @@ TaskAI 已经能在启动时检测 `codex` 和 `claude` 并自动加入任务菜
 
 - 后端：新增 `internal/agent`；修改 `app.go`、`internal/settings`、`internal/storage`、`internal/lifecycle`；新增 Wails 绑定和 agent 事件。
 - 前端：新增 `AgentChatView`、聊天时间线、命令/skill 面板、附件输入；修改 `TaskTree`、`App.tsx`、`types.ts`、`api.ts`；新增 `react-markdown`、`remark-gfm` 依赖。
-- 数据：任务菜单设置新增 `agent-chat` 类型和 `agent` 字段；新增“代理聊天默认权限模式”设置；聊天记录和会话 ID 不落盘。不涉及数据库查询或索引。
+- 数据：任务菜单设置新增 `agent-chat` 类型和 `agent` 字段；新增“代理聊天默认权限模式”设置；聊天记录、打开会话列表和上次选中的会话保存在前端 localStorage，任务和设置不涉及数据库查询或索引。
 - 平台：覆盖 Linux、macOS 和 Windows；Windows 需要隐藏子进程控制台，并处理通过 `.cmd` 安装的 CLI。
 - 不修改其他项目。
