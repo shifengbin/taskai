@@ -164,6 +164,32 @@ func TestValidateGitScanDepth(t *testing.T) {
 	}
 }
 
+func TestValidateNormalizesAgentChatBackground(t *testing.T) {
+	current := Default(t.TempDir())
+	current.AgentChatBackground = "  agent-chat-background-0123456789abcdef.png  "
+	validated, err := Validate(current)
+	if err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	if validated.AgentChatBackground != "agent-chat-background-0123456789abcdef.png" {
+		t.Fatalf("AgentChatBackground = %q", validated.AgentChatBackground)
+	}
+
+	empty := Default(t.TempDir())
+	empty.AgentChatBackground = "   "
+	if validated, err := Validate(empty); err != nil || validated.AgentChatBackground != "" {
+		t.Fatalf("空背景校验 = %q, err = %v", validated.AgentChatBackground, err)
+	}
+
+	for _, name := range []string{"../evil.png", "a/b.png", `a\b.png`, "..", ".", strings.Repeat("a", 129)} {
+		current := Default(t.TempDir())
+		current.AgentChatBackground = name
+		if _, err := Validate(current); err == nil {
+			t.Fatalf("Validate() 接受了非法背景文件名 %q", name)
+		}
+	}
+}
+
 func TestValidateNormalizesTerminalFontFamilyWithoutRequiringInstalledFont(t *testing.T) {
 	current := Default(t.TempDir())
 	current.TerminalFontFamily = "  已移除的终端字体  "

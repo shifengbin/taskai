@@ -54,6 +54,7 @@ interface AgentChatViewProps {
   onLoadOlderHistory?(): void
   onRetryRestore?(): void
   focusRequest?: number
+  backgroundImage?: string
   onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
   onClearChat(): void
   onRetryLastMessage(): void
@@ -96,6 +97,7 @@ export function AgentChatView({
   onLoadOlderHistory = () => {},
   onRetryRestore,
   focusRequest = 0,
+  backgroundImage,
   onCheckAttachmentPaths,
   onClearChat,
   onRetryLastMessage,
@@ -591,7 +593,15 @@ export function AgentChatView({
   }
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-snap-surface text-snap-ink" data-testid="agent-chat-view" style={{'--wails-drop-target': 'drop'} as CSSProperties} onPaste={handlePaste}>
+    <div
+      className={cn('flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-snap-surface text-snap-ink', backgroundImage && 'agent-chat-view-with-background')}
+      data-testid="agent-chat-view"
+      style={{
+        '--wails-drop-target': 'drop',
+        ...(backgroundImage ? {'--agent-chat-background-image': `url("${backgroundImage}")`} : {}),
+      } as CSSProperties}
+      onPaste={handlePaste}
+    >
       <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
         <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
         <div className="min-w-0 flex-1">

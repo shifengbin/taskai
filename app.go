@@ -43,6 +43,7 @@ type updateService interface {
 type App struct {
 	mu               sync.RWMutex
 	ctx              context.Context
+	dataDirectory    string
 	allowClose       bool
 	agentMenuSyncMu  sync.RWMutex
 	lifecycleLockMu  sync.Mutex
@@ -133,6 +134,7 @@ func newApp(dataDirectory string) *App {
 	defaults := settings.Default(dataDirectory)
 	repository := storage.New(filepath.Join(dataDirectory, "tasks.json"), defaults)
 	app := &App{
+		dataDirectory:   dataDirectory,
 		repository:      repository,
 		directoryOpener: openDirectory,
 		directorySelector: func(ctx context.Context) (string, error) {
@@ -193,6 +195,7 @@ func (app *App) startup(ctx context.Context) {
 	}
 	app.agentMenuSyncMu.Unlock()
 	if settingsError == nil {
+		cleanupAgentChatBackgrounds(app.dataDirectory, current.AgentChatBackground)
 		if current.WindowMaximized {
 			app.restoreWindowMaximized(ctx)
 		}

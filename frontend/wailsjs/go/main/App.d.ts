@@ -167,6 +167,8 @@ export function SaveSettings(arg1:settings.Settings):Promise<settings.Settings>;
 
 export function SelectAgentAttachments(arg1:string,arg2:string):Promise<Array<agent.Attachment>>;
 
+export function SelectAgentChatBackground():Promise<string>;
+
 export function SelectDirectory():Promise<string>;
 
 export function SelectTerminal(arg1:string,arg2:string):Promise<void>;

@@ -301,6 +301,7 @@ export interface SettingsRecord {
 	shellPath: string
 	taskMenuItems: TaskMenuItem[]
 	agentChatPermissionMode?: AgentChatPermissionMode
+	agentChatBackground?: string
 	activeTaskStatus: TaskStatus
 	statusManagementMode: StatusManagementMode
 	statusManagementHTTPPort: number

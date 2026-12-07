@@ -109,6 +109,26 @@ func NormalizeAgentChatPermissionMode(mode AgentChatPermissionMode) AgentChatPer
 	}
 }
 
+// NormalizeAgentChatBackground 校验聊天背景文件名，只允许空值或受管理的安全文件名。
+func NormalizeAgentChatBackground(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil
+	}
+	if len(name) > 128 {
+		return "", fmt.Errorf("聊天背景文件名过长")
+	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("聊天背景文件名无效")
+	}
+	for _, char := range name {
+		if char < 0x20 || char == 0x7f {
+			return "", fmt.Errorf("聊天背景文件名无效")
+		}
+	}
+	return name, nil
+}
+
 type TaskScript struct {
 	Script    string   `json:"script,omitempty"`
 	Arguments []string `json:"arguments,omitempty"`
@@ -267,6 +287,7 @@ type Settings struct {
 	ShellPath                    string                   `json:"shellPath"`
 	TaskMenuItems                []TaskMenuItem           `json:"taskMenuItems"`
 	AgentChatPermissionMode      AgentChatPermissionMode  `json:"agentChatPermissionMode"`
+	AgentChatBackground          string                   `json:"agentChatBackground"`
 	ActiveTaskStatus             TaskStatus               `json:"activeTaskStatus"`
 	StatusManagementMode         StatusManagementMode     `json:"statusManagementMode"`
 	StatusManagementHTTPPort     int                      `json:"statusManagementHTTPPort"`
@@ -1006,6 +1027,11 @@ func Validate(next Settings) (Settings, error) {
 	if next.ColorScheme != ColorSchemeLight && next.ColorScheme != ColorSchemeDark {
 		return Settings{}, fmt.Errorf("不支持的颜色模式: %q", next.ColorScheme)
 	}
+	background, err := NormalizeAgentChatBackground(next.AgentChatBackground)
+	if err != nil {
+		return Settings{}, err
+	}
+	next.AgentChatBackground = background
 	next.TerminalFontFamily = strings.TrimSpace(next.TerminalFontFamily)
 	next.TerminalFontSize = NormalizeTerminalFontSize(next.TerminalFontSize)
 	next.TerminalTheme = NormalizeTerminalTheme(next.TerminalTheme)

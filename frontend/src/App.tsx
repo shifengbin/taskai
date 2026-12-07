@@ -255,6 +255,16 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [draftDescription, setDraftDescription] = useState('')
   const [draftColor, setDraftColor] = useState(defaultTaskColor)
   const [settingsDraft, setSettingsDraft] = useState<SettingsRecord>()
+  const [agentChatBackgroundSelecting, setAgentChatBackgroundSelecting] = useState(false)
+  const [agentChatBackgroundError, setAgentChatBackgroundError] = useState<string>()
+  const [agentChatBackgroundPreviewError, setAgentChatBackgroundPreviewError] = useState<string>()
+  useEffect(() => {
+    if (!settingsDialogOpen) {
+      setAgentChatBackgroundSelecting(false)
+      setAgentChatBackgroundError(undefined)
+      setAgentChatBackgroundPreviewError(undefined)
+    }
+  }, [settingsDialogOpen])
 	const [terminalFontCandidates, setTerminalFontCandidates] = useState<TerminalFontCandidate[]>([defaultTerminalFontCandidate])
 	const [terminalFontsLoading, setTerminalFontsLoading] = useState(false)
 	const [terminalFontsError, setTerminalFontsError] = useState(false)
@@ -1916,6 +1926,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
       gitScanDepth: current?.gitScanDepth ?? settings?.gitScanDepth ?? 3,
       taskTreeWidth: current?.taskTreeWidth ?? treeWidth,
 		colorScheme: current?.colorScheme ?? colorScheme,
+		agentChatBackground: current?.agentChatBackground ?? settings?.agentChatBackground,
 		terminalFontFamily: current?.terminalFontFamily ?? settings?.terminalFontFamily ?? '',
 		terminalFontSize: normalizeTerminalFontSize(current?.terminalFontSize ?? settings?.terminalFontSize),
 		terminalTheme: normalizeTerminalTheme(current?.terminalTheme ?? settings?.terminalTheme),
@@ -1931,6 +1942,23 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 		activeTaskTemplateId: current?.activeTaskTemplateId ?? settings?.activeTaskTemplateId,
       ...update,
     }))
+  }
+
+  /** 选择聊天背景图片；后端复制成功后只把文件名写入设置草稿。 */
+  const selectAgentChatBackground = async () => {
+    setAgentChatBackgroundSelecting(true)
+    setAgentChatBackgroundError(undefined)
+    try {
+      const name = await api.selectAgentChatBackground()
+      if (name) {
+        updateSettingsDraft({agentChatBackground: name})
+        setAgentChatBackgroundPreviewError(undefined)
+      }
+    } catch (error) {
+      setAgentChatBackgroundError(errorMessage(error))
+    } finally {
+      setAgentChatBackgroundSelecting(false)
+    }
   }
 
 	const loadTerminalFonts = async () => {
@@ -2193,6 +2221,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onLoadOlderHistory={() => void loadOlderAgentHistory(selectedAgentSession)}
                 onRetryRestore={selectedAgentSession.readOnly ? () => void retryReadOnlyAgentSession(selectedAgentSession) : undefined}
                 focusRequest={agentInputFocusRequest}
+                backgroundImage={agentChatBackgroundURL(settings?.agentChatBackground)}
                 onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
                 onClearChat={() => clearAgentChat(selectedAgentSession)}
                 onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
@@ -2639,6 +2668,38 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <option value="light">亮色</option>
                     <option value="dark">暗色</option>
                   </select>
+                </Field>
+                <Field label="聊天代理背景图" hint="背景会铺满整个代理聊天页面，并叠加主题色遮罩保证文字可读；不限制图片大小。">
+                  <div className="grid gap-2">
+                    {settingsDraft?.agentChatBackground?.trim() ? (
+                      <div className="relative h-28 overflow-hidden rounded-snap border-2 border-snap-outline">
+                        <img
+                          src={agentChatBackgroundURL(settingsDraft.agentChatBackground)}
+                          alt="聊天背景预览"
+                          className="h-full w-full object-cover"
+                          onError={() => setAgentChatBackgroundPreviewError('背景图片文件缺失，请重新选择。')}
+                        />
+                      </div>
+                    ) : <span className="text-sm text-snap-muted">未设置背景图片。</span>}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SnapButton variant="secondary" size="sm" disabled={agentChatBackgroundSelecting} onClick={() => void selectAgentChatBackground()}>
+                        {agentChatBackgroundSelecting ? '正在读取图片…' : '选择图片'}
+                      </SnapButton>
+                      {settingsDraft?.agentChatBackground?.trim() ? (
+                        <SnapButton
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            updateSettingsDraft({agentChatBackground: undefined})
+                            setAgentChatBackgroundError(undefined)
+                            setAgentChatBackgroundPreviewError(undefined)
+                          }}
+                        >清除背景</SnapButton>
+                      ) : null}
+                    </div>
+                    {agentChatBackgroundError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundError}</span>}
+                    {agentChatBackgroundPreviewError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundPreviewError}</span>}
+                  </div>
                 </Field>
 				<Field label="终端字体">
 					<div className="grid gap-2">
@@ -4487,6 +4548,11 @@ function showError(error: unknown, setMessage: Dispatch<SetStateAction<Notificat
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error)
+}
+
+function agentChatBackgroundURL(name?: string): string | undefined {
+	const value = name?.trim()
+	return value ? `/agent-chat-background/${encodeURIComponent(value)}` : undefined
 }
 
 function normalizeTerminalFontCandidates(candidates: TerminalFontCandidate[]): TerminalFontCandidate[] {

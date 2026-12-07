@@ -85,6 +85,7 @@ const bindings = vi.hoisted(() => ({
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
   CheckAgentAttachmentPaths: vi.fn(),
+  SelectAgentChatBackground: vi.fn(),
   OpenTaskFolder: vi.fn(),
   OpenUpdateReleasePage: vi.fn(),
   RunTaskCommand: vi.fn(),
@@ -1181,6 +1182,50 @@ describe('App confirmation flows', () => {
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({terminalFontFamily: 'Fira Code'})))
+  })
+
+  it('选择聊天背景后保存并应用到聊天窗口', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-bg', title: '背景测试'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-bg'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '背景测试历史'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'bg-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-bg',
+    })
+    const name = 'agent-chat-background-0123456789abcdef.png'
+    bindings.SelectAgentChatBackground.mockResolvedValue(name)
+
+    render(<App/>)
+
+    expect(await screen.findByText('背景测试历史')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '设置'}))
+    await user.click(await screen.findByRole('button', {name: '选择图片'}))
+    expect(await screen.findByAltText('聊天背景预览')).toHaveAttribute('src', `/agent-chat-background/${name}`)
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatBackground: name})))
+    const view = screen.getByTestId('agent-chat-view')
+    expect(view).toHaveClass('agent-chat-view-with-background')
+    expect(view.style.getPropertyValue('--agent-chat-background-image')).toBe(`url("/agent-chat-background/${name}")`)
+  })
+
+  it('取消设置不保存背景，背景文件缺失时显示提示', async () => {
+    const user = userEvent.setup()
+    const name = 'agent-chat-background-0123456789abcdef.png'
+    bindings.SelectAgentChatBackground.mockResolvedValue(name)
+
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    await user.click(await screen.findByRole('button', {name: '选择图片'}))
+    fireEvent.error(await screen.findByAltText('聊天背景预览'))
+    expect(await screen.findByText('背景图片文件缺失，请重新选择。')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '取消'}))
+    expect(bindings.SaveSettings).not.toHaveBeenCalled()
   })
 
   it('在设置中显示终端字号，恢复默认并在保存后应用到会话', async () => {

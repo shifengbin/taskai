@@ -310,6 +310,10 @@ export function SelectAgentAttachments(arg1, arg2) {
   return window['go']['main']['App']['SelectAgentAttachments'](arg1, arg2);
 }
 
+export function SelectAgentChatBackground() {
+  return window['go']['main']['App']['SelectAgentChatBackground']();
+}
+
 export function SelectDirectory() {
   return window['go']['main']['App']['SelectDirectory']();
 }
