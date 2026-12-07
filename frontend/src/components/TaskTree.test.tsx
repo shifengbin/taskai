@@ -1390,8 +1390,14 @@ describe('TaskTree', () => {
     expect(onCloseAgentSession).toHaveBeenCalledWith(expect.objectContaining({id: 'agent-codex'}))
 
     await user.click(screen.getByRole('button', {name: '任务操作'}))
-    await user.click(screen.getByRole('menuitem', {name: 'codex'}))
+    const agentChatMenuItem = screen.getByRole('menuitem', {name: 'codex'})
+    expect(agentChatMenuItem.querySelector('svg')).toBeInTheDocument()
+    await user.click(agentChatMenuItem)
     expect(onStartAgentChat).toHaveBeenCalledWith('task-1', 'codex', undefined)
+
+    fireEvent.contextMenu(screen.getByText('整理发布说明'))
+    const contextMenuItem = screen.getByRole('menuitem', {name: 'codex'})
+    expect(contextMenuItem.querySelector('svg')).toBeInTheDocument()
   })
 
   it('双击代理会话标题后可修改名称', async () => {

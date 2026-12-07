@@ -809,6 +809,7 @@ export function TaskTree({
               {item.kind === 'open-folder' && <FolderOpen className="h-4 w-4"/>}
               {item.kind === 'toggle-shelved' && (taskMenuTask?.shelved ? <ArchiveRestore className="h-4 w-4"/> : <Archive className="h-4 w-4"/>)}
               {item.kind === 'command' && (item.showTerminal ? <Terminal className="h-4 w-4"/> : <ExternalLink className="h-4 w-4"/>)}
+              {item.kind === 'agent-chat' && <Bot className="h-4 w-4"/>}
               <span>{item.kind === 'toggle-shelved' && taskMenuTask?.shelved ? item.unshelveName ?? '取消搁置' : item.name}</span>
             </div>
           ))}
