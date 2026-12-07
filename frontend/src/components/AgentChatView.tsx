@@ -614,7 +614,7 @@ export function AgentChatView({
       <div className="relative border-t-2 border-snap-outline p-3">
         {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
           <div
-            className={cn('absolute bottom-full left-0 right-0 z-20 mb-2 flex min-w-0 items-center gap-2 border-y border-snap-outline/40 bg-snap-surface px-3 py-1 text-xs', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
+            className={cn('mb-2 flex min-w-0 items-center gap-2 bg-transparent px-1 py-0.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
             data-testid="agent-working-status"
           >
             {session.status === 'question' ? (

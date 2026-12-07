@@ -15,6 +15,7 @@ var assets embed.FS
 const taskAISingleInstanceID = "com.taskai.desktop"
 
 func main() {
+	ensureUserCommandPath()
 	if err := runApplication(); err != nil {
 		println("Error:", err.Error())
 	}

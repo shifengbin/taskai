@@ -356,7 +356,10 @@ describe('AgentChatView', () => {
       session: session({state: 'working'}),
       chat: chatState([{id: 't-working', kind: 'tool', name: 'Bash', title: 'npm install', status: 'running'}]),
     })
-    expect(screen.getByTestId('agent-working-status')).toHaveTextContent('正在执行：npm install')
+    const status = screen.getByTestId('agent-working-status')
+    expect(status).toHaveTextContent('正在执行：npm install')
+    expect(status).toHaveClass('text-sm')
+    expect(status).not.toHaveClass('absolute', 'border-y', 'bg-snap-surface')
   })
 
   it('shows the session title in the header', () => {
