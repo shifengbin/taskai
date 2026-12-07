@@ -499,6 +499,10 @@ func (session *Session) handleClaudeAssistant(line []byte) {
 				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: itemID, Text: block.Thinking})
 			}
 		case "tool_use":
+			// AskUserQuestion 由问题卡片交互，不生成工具卡片，避免回答后卡片一直停在执行中。
+			if strings.EqualFold(block.Name, "AskUserQuestion") && len(claudeQuestions(block.Input)) > 0 {
+				continue
+			}
 			toolID := block.ID
 			if toolID == "" {
 				toolID = itemID
