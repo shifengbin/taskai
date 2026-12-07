@@ -1,0 +1,168 @@
+import {describe, expect, it} from 'vitest'
+
+import {
+  agentStatusDotStatus,
+  applyAgentEvent,
+  applyAgentSessionEvent,
+  createAgentChatState,
+  createAgentSessionRecord,
+  queuedMessageToSend,
+  queuedMessageToSteer,
+  queuedMessageWithText,
+  resolveAgentApproval,
+  type AgentEvent,
+  type AgentSessionInfo,
+  type QueuedAgentMessage,
+} from './agent-chat'
+
+const baseSession: AgentSessionInfo = {
+  id: 'session-1',
+  taskId: 'task-1',
+  agent: 'claude',
+  state: 'idle',
+  mode: 'bypass',
+}
+
+function event(type: string, data: Record<string, unknown> = {}): AgentEvent {
+  return {taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type, data}
+}
+
+describe('agent chat reducer', () => {
+  it('creates and appends assistant text deltas', () => {
+    const first = applyAgentEvent(createAgentChatState(), event('message.delta', {itemId: 'm1', text: '你'}))
+    const second = applyAgentEvent(first, event('message.delta', {itemId: 'm1', text: '好'}))
+    expect(second.items).toHaveLength(1)
+    expect(second.items[0]).toMatchObject({id: 'm1', kind: 'assistant', text: '你好', streaming: true})
+  })
+
+  it('replaces streamed text with the completed message', () => {
+    const streamed = applyAgentEvent(createAgentChatState(), event('message.delta', {itemId: 'm1', text: '你'}))
+    const completed = applyAgentEvent(streamed, event('message.completed', {itemId: 'm1', text: '你好'}))
+    expect(completed.items[0]).toMatchObject({text: '你好', streaming: false})
+  })
+
+  it('reuses a streamed item when the completed event uses another id', () => {
+    const streamed = applyAgentEvent(createAgentChatState(), event('message.delta', {itemId: 'stream-1', text: '你'}))
+    const completed = applyAgentEvent(streamed, event('message.completed', {itemId: 'final-1', text: '你好'}))
+    expect(completed.items).toHaveLength(1)
+    expect(completed.items[0]).toMatchObject({id: 'stream-1', text: '你好', streaming: false})
+  })
+
+  it('updates tool cards through their lifecycle', () => {
+    const started = applyAgentEvent(createAgentChatState(), event('tool.started', {itemId: 't1', name: 'command', title: 'ls'}))
+    const updated = applyAgentEvent(started, event('tool.updated', {itemId: 't1', outputDelta: 'a\n'}))
+    const completed = applyAgentEvent(updated, event('tool.completed', {itemId: 't1', status: 'completed', output: 'a\nb', exitCode: 0}))
+    expect(completed.items[0]).toMatchObject({kind: 'tool', status: 'success', output: 'a\nb', exitCode: 0})
+  })
+
+  it('marks failed tools as errors', () => {
+    const completed = applyAgentEvent(createAgentChatState(), event('tool.completed', {itemId: 't1', status: 'failed', output: 'boom'}))
+    expect(completed.items[0]).toMatchObject({kind: 'tool', status: 'error', output: 'boom'})
+  })
+
+  it('keeps file diffs on tool cards', () => {
+    const started = applyAgentEvent(createAgentChatState(), event('tool.started', {
+      itemId: 'f1', name: 'file-change', title: 'a.txt', filePath: 'a.txt', additions: 1, deletions: 1,
+      diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new',
+    }))
+    expect(started.items[0]).toMatchObject({kind: 'tool', filePath: 'a.txt', additions: 1, deletions: 1})
+    expect(started.items[0].diff).toContain('+new')
+  })
+
+  it('tracks and resolves approvals', () => {
+    const requested = applyAgentEvent(createAgentChatState(), event('approval.requested', {
+      requestId: 'a1', kind: 'tool', title: 'Bash', options: ['allow-once'],
+    }))
+    expect(requested.pendingApprovals).toEqual(['a1'])
+    const resolved = resolveAgentApproval(requested, 'a1', 'allow-once')
+    expect(resolved.pendingApprovals).toEqual([])
+    expect(resolved.items[0]).toMatchObject({kind: 'approval', decision: 'allow-once'})
+  })
+
+  it('adds errors as timeline items', () => {
+    const state = applyAgentEvent(createAgentChatState(), event('error', {message: '启动失败'}))
+    expect(state.items[0]).toMatchObject({kind: 'error', text: '启动失败'})
+    expect(state.lastError).toBe('启动失败')
+  })
+
+  it('adds a model-switch hint for codex upstream gateway errors', () => {
+    const state = applyAgentEvent(createAgentChatState(), {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'codex', type: 'error',
+      data: {message: 'stream disconnected before completion: sub2: Upstream gateway error (HTTP 500)'},
+    })
+    expect(state.items[0].text).toContain('上游模型网关')
+    expect(state.items[0].text).toContain('/model')
+  })
+})
+
+describe('agent session reducer', () => {
+  it('updates session readiness and mode', () => {
+    const session = createAgentSessionRecord(baseSession)
+    const ready = applyAgentSessionEvent(session, event('session.ready', {mode: 'approval', sessionRef: 'ref-1', commands: [{name: 'compact', kind: 'command'}]}))
+    expect(ready).toMatchObject({state: 'idle', mode: 'approval', sessionRef: 'ref-1'})
+    expect(ready.commands).toEqual([{name: 'compact', kind: 'command'}])
+  })
+
+  it('maps working and exited states to statuses', () => {
+    const session = createAgentSessionRecord(baseSession)
+    expect(applyAgentSessionEvent(session, event('turn.started')).status).toBe('working')
+    expect(applyAgentSessionEvent(session, event('exited', {reason: 'closed'})).status).toBe('error')
+  })
+
+  it('marks a session as waiting for an answer and maps it to the purple dot', () => {
+    const session = createAgentSessionRecord(baseSession)
+    const waiting = applyAgentSessionEvent(session, event('question.requested', {requestId: 'q1', questions: []}))
+    expect(waiting.status).toBe('question')
+    expect(agentStatusDotStatus(waiting.status)).toBe('unread')
+  })
+
+  it('keeps working while a completed turn still has attached messages queued', () => {
+    const session = createAgentSessionRecord({...baseSession, state: 'working'})
+    const completed = applyAgentSessionEvent(session, event('turn.completed', {queued: true}))
+    expect(completed).toMatchObject({state: 'working', status: 'working'})
+    const finished = applyAgentSessionEvent(completed, event('turn.completed'))
+    expect(finished).toMatchObject({state: 'idle', status: 'idle'})
+  })
+})
+
+describe('agent message queue', () => {
+  const baseMessage: QueuedAgentMessage = {
+    id: 'q1', text: '旧文字', attachments: [],
+    parts: [{type: 'skill', name: 'my-skill', path: '/tmp/skill'}, {type: 'text', text: '旧文字'}],
+  }
+
+  it('replaces the text part without moving skill and attachments', () => {
+    const message = {...baseMessage, parts: [...baseMessage.parts, {type: 'attachment' as const, attachmentId: 'a1'}]}
+    const edited = queuedMessageWithText(message, '新文字')
+    expect(edited.text).toBe('新文字')
+    expect(edited.parts).toEqual([
+      {type: 'skill', name: 'my-skill', path: '/tmp/skill'},
+      {type: 'text', text: '新文字'},
+      {type: 'attachment', attachmentId: 'a1'},
+    ])
+  })
+
+  it('adds a text part when the message only had other parts', () => {
+    const edited = queuedMessageWithText({...baseMessage, text: '', parts: [{type: 'attachment', attachmentId: 'a1'}]}, '补充')
+    expect(edited.parts).toEqual([{type: 'attachment', attachmentId: 'a1'}, {type: 'text', text: '补充'}])
+  })
+
+  it('only sends the first queued message when a working turn becomes idle', () => {
+    const queue = [baseMessage]
+    expect(queuedMessageToSend('working', {state: 'idle', status: 'idle'}, queue)).toBe(baseMessage)
+    expect(queuedMessageToSend('working', {state: 'idle', status: 'unread'}, queue)).toBe(baseMessage)
+    expect(queuedMessageToSend('working', {state: 'idle', status: 'question'}, queue)).toBeUndefined()
+    expect(queuedMessageToSend('working', {state: 'working', status: 'working'}, queue)).toBeUndefined()
+    expect(queuedMessageToSend('idle', {state: 'idle', status: 'idle'}, queue)).toBeUndefined()
+    expect(queuedMessageToSend('working', {state: 'idle', status: 'idle'}, [])).toBeUndefined()
+  })
+
+  it('attaches the first queued message after a tool completes while working', () => {
+    const queue = [baseMessage]
+    expect(queuedMessageToSteer({state: 'working', status: 'working'}, queue)).toBe(baseMessage)
+    expect(queuedMessageToSteer({state: 'working', status: 'unread'}, queue)).toBe(baseMessage)
+    expect(queuedMessageToSteer({state: 'working', status: 'question'}, queue)).toBeUndefined()
+    expect(queuedMessageToSteer({state: 'idle', status: 'idle'}, queue)).toBeUndefined()
+    expect(queuedMessageToSteer({state: 'working', status: 'working'}, [])).toBeUndefined()
+  })
+})

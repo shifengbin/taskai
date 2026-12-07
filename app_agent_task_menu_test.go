@@ -10,7 +10,6 @@ import (
 
 	"taskai/internal/settings"
 	"taskai/internal/task"
-	"taskai/internal/terminal"
 )
 
 func TestStartupPersistsDetectedAgentTaskMenusOnce(t *testing.T) {
@@ -38,8 +37,8 @@ func TestStartupPersistsDetectedAgentTaskMenusOnce(t *testing.T) {
 		t.Fatalf("代理菜单设置保存次数 = %d，期望 1", saveCalls)
 	}
 	want := []settings.TaskMenuItem{
-		{ID: settings.TaskMenuItemDetectedCodexID, Kind: settings.TaskMenuItemKindCommand, Name: "codex", Command: "codex", Arguments: []string{"--yolo"}, ShowTerminal: true},
-		{ID: settings.TaskMenuItemDetectedClaudeID, Kind: settings.TaskMenuItemKindCommand, Name: "claude", Command: "claude", Arguments: []string{"--dangerously-skip-permissions"}, ShowTerminal: true},
+		{ID: settings.TaskMenuItemDetectedCodexID, Kind: settings.TaskMenuItemKindAgentChat, Name: "codex", Agent: settings.AgentKindCodex},
+		{ID: settings.TaskMenuItemDetectedClaudeID, Kind: settings.TaskMenuItemKindAgentChat, Name: "claude", Agent: settings.AgentKindClaude},
 	}
 	if got := current.TaskMenuItems[len(current.TaskMenuItems)-2:]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("启动后的代理菜单项 = %#v，期望 %#v", got, want)
@@ -99,14 +98,36 @@ func TestStartupDoesNotSaveUnavailableAgentMenus(t *testing.T) {
 	}
 }
 
-func TestExecuteDetectedAgentTaskMenusUsesVisibleTerminalAndTaskDirectory(t *testing.T) {
+type recordingTaskCloser struct {
+	name  string
+	calls *[]string
+}
+
+func (closer recordingTaskCloser) CloseTask(string) error {
+	*closer.calls = append(*closer.calls, closer.name)
+	return nil
+}
+
+func TestApplicationTaskCloserClosesAgentsBeforeTerminals(t *testing.T) {
+	calls := make([]string, 0, 2)
+	closer := applicationTaskCloser{
+		agents:    recordingTaskCloser{name: "agent", calls: &calls},
+		terminals: recordingTaskCloser{name: "terminal", calls: &calls},
+	}
+	if err := closer.CloseTask("task-1"); err != nil {
+		t.Fatalf("CloseTask() error = %v", err)
+	}
+	if len(calls) != 2 || calls[0] != "agent" || calls[1] != "terminal" {
+		t.Fatalf("关闭顺序 = %#v", calls)
+	}
+}
+
+func TestExecuteDetectedAgentTaskMenuRejectsChatItemsAsTerminalCommands(t *testing.T) {
 	items, changed := settings.MergeDetectedAgentTaskMenuItems(nil, settings.DetectedAgentCommands{Codex: true, Claude: true})
 	if !changed {
 		t.Fatal("测试准备未生成代理菜单项")
 	}
 	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
-	backend := &capturingTerminalBackend{}
-	app.terminals = terminal.NewManager(backend, app.publishTerminalEvent)
 	configured, err := app.GetSettings()
 	if err != nil {
 		t.Fatalf("GetSettings() error = %v", err)
@@ -122,25 +143,9 @@ func TestExecuteDetectedAgentTaskMenusUsesVisibleTerminalAndTaskDirectory(t *tes
 	}
 	started := startTaskAndWait(t, app, created.ID)
 
-	wants := []struct {
-		itemID    string
-		command   string
-		arguments []string
-	}{
-		{itemID: settings.TaskMenuItemDetectedCodexID, command: "codex", arguments: []string{"--yolo"}},
-		{itemID: settings.TaskMenuItemDetectedClaudeID, command: "claude", arguments: []string{"--dangerously-skip-permissions"}},
-	}
-	for _, want := range wants {
-		result, err := app.ExecuteTaskMenuCommand(started.ID, want.itemID, 100, 32)
-		if err != nil {
-			t.Fatalf("ExecuteTaskMenuCommand(%q) error = %v", want.itemID, err)
-		}
-		if result.Terminal == nil {
-			t.Fatalf("ExecuteTaskMenuCommand(%q) 未返回显示终端", want.itemID)
-		}
-		request := backend.request(result.Terminal.ID)
-		if request.Directory != started.WorkspacePath || request.Command != want.command || !reflect.DeepEqual(request.Arguments, want.arguments) {
-			t.Fatalf("%s 启动请求 = %#v，期望目录 %q、命令 %q、参数 %#v", want.itemID, request, started.WorkspacePath, want.command, want.arguments)
+	for _, itemID := range []string{settings.TaskMenuItemDetectedCodexID, settings.TaskMenuItemDetectedClaudeID} {
+		if _, err := app.ExecuteTaskMenuCommand(started.ID, itemID, 100, 32); err == nil {
+			t.Fatalf("ExecuteTaskMenuCommand(%q) 未拒绝聊天菜单项", itemID)
 		}
 	}
 }

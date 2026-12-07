@@ -828,11 +828,11 @@ describe('TaskTree', () => {
     }
     const {rerender} = render(<TaskTree {...props} expandedTasks={{[runningTask.id]: false}}/>)
 
-    expect(screen.getByRole('status', {name: '终端状态：未读'})).toHaveAttribute('data-status', 'unread')
+    expect(screen.getByRole('status', {name: '任务状态：未读'})).toHaveAttribute('data-status', 'unread')
 
     rerender(<TaskTree {...props} expandedTasks={{[runningTask.id]: true}}/>)
 
-    expect(screen.queryByRole('status', {name: '终端状态：未读'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('status', {name: '任务状态：未读'})).not.toBeInTheDocument()
   })
 
   it('终端标题在可收缩容器中单行裁剪而不显示省略号', () => {
@@ -1344,6 +1344,106 @@ describe('TaskTree', () => {
 
     fireEvent.contextMenu(screen.getByText('整理发布说明'))
     expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['收纳任务', 'Codex', '编辑任务'])
+  })
+
+  it('显示代理聊天会话并支持选择和关闭', async () => {
+    const user = userEvent.setup()
+    const onSelectAgentSession = vi.fn()
+    const onCloseAgentSession = vi.fn()
+    const onStartAgentChat = vi.fn()
+    const agentMenuItem: TaskMenuItem = {id: 'auto.agent.codex', kind: 'agent-chat', name: 'codex', agent: 'codex', showTerminal: false}
+    render(
+      <TaskTree
+        tasks={[runningTask]}
+        terminals={[]}
+        agentSessions={[
+          {id: 'agent-claude', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', status: 'idle'},
+          {id: 'agent-codex', taskId: 'task-1', agent: 'codex', state: 'working', mode: 'approval', status: 'working'},
+        ]}
+        selectedAgentSessionId="agent-claude"
+        menuItems={[agentMenuItem]}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onSelectAgentSession={onSelectAgentSession}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onStartAgentChat={onStartAgentChat}
+        onCloseAgentSession={onCloseAgentSession}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Claude')).toBeInTheDocument()
+    expect(screen.getByText('Codex')).toBeInTheDocument()
+    expect(screen.getByText('空闲')).toBeInTheDocument()
+    expect(screen.getByText('正在执行')).toBeInTheDocument()
+
+    await user.click(screen.getByText('Claude'))
+    expect(onSelectAgentSession).toHaveBeenCalledWith(expect.objectContaining({id: 'agent-claude'}))
+
+    const codexActions = screen.getByTestId('task-agent-actions-agent-codex')
+    await user.click(within(codexActions).getByRole('button', {name: '关闭代理会话'}))
+    expect(onCloseAgentSession).toHaveBeenCalledWith(expect.objectContaining({id: 'agent-codex'}))
+
+    await user.click(screen.getByRole('button', {name: '任务操作'}))
+    await user.click(screen.getByRole('menuitem', {name: 'codex'}))
+    expect(onStartAgentChat).toHaveBeenCalledWith('task-1', 'codex')
+  })
+
+  it('双击代理会话标题后可修改名称', async () => {
+    const user = userEvent.setup()
+    const onAgentSessionAliasChange = vi.fn()
+    render(
+      <TaskTree
+        tasks={[runningTask]}
+        terminals={[]}
+        agentSessions={[{id: 'agent-titled', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', status: 'idle', title: '帮我画一张图'}]}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onAgentSessionAliasChange={onAgentSessionAliasChange}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+      />,
+    )
+    await user.dblClick(screen.getByText('帮我画一张图'))
+    const input = screen.getByLabelText('代理会话名称')
+    await user.clear(input)
+    await user.type(input, '设计稿会话')
+    await user.keyboard('{Enter}')
+    expect(onAgentSessionAliasChange).toHaveBeenCalledWith(expect.objectContaining({id: 'agent-titled'}), '设计稿会话')
+  })
+
+
+  it('收起任务时把代理等待回答状态传到任务行', () => {
+    render(
+      <TaskTree
+        tasks={[runningTask]}
+        terminals={[]}
+        agentSessions={[{id: 'agent-question', taskId: 'task-1', agent: 'claude', state: 'working', mode: 'bypass', status: 'question'}]}
+        expandedTasks={{'task-1': false}}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+      />,
+    )
+    const dot = screen.getByRole('status', {name: '任务状态：等待回答'})
+    expect(dot).toHaveAttribute('data-status', 'unread')
+    expect(dot.style.getPropertyValue('--snap-dot')).toBe('var(--snap-violet)')
   })
 
   it('显示失败命令链进度、禁用任务操作并允许从首命令重试', async () => {

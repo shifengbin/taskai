@@ -79,12 +79,10 @@ func TestMergeDetectedAgentTaskMenuItemsAppendsExactDefaults(t *testing.T) {
 	}
 	want := []TaskMenuItem{
 		{
-			ID: TaskMenuItemDetectedCodexID, Kind: TaskMenuItemKindCommand, Name: "codex", Command: "codex",
-			Arguments: []string{"--yolo"}, ShowTerminal: true,
+			ID: TaskMenuItemDetectedCodexID, Kind: TaskMenuItemKindAgentChat, Name: "codex", Agent: AgentKindCodex,
 		},
 		{
-			ID: TaskMenuItemDetectedClaudeID, Kind: TaskMenuItemKindCommand, Name: "claude", Command: "claude",
-			Arguments: []string{"--dangerously-skip-permissions"}, ShowTerminal: true,
+			ID: TaskMenuItemDetectedClaudeID, Kind: TaskMenuItemKindAgentChat, Name: "claude", Agent: AgentKindClaude,
 		},
 	}
 	if got := merged[len(existing):]; !reflect.DeepEqual(got, want) {
@@ -148,7 +146,7 @@ func TestMergeDetectedAgentTaskMenuItemsPreservesSimilarCustomItemsAndUnavailabl
 	}
 }
 
-func TestMergeDetectedAgentTaskMenuItemsSkipsExactExistingCommands(t *testing.T) {
+func TestMergeDetectedAgentTaskMenuItemsAppendsChatItemsAlongsideExactCommands(t *testing.T) {
 	existing := []TaskMenuItem{
 		{ID: "custom.codex", Kind: TaskMenuItemKindCommand, Name: "我的代理", Command: "codex", Arguments: []string{"--custom"}},
 		{ID: "custom.claude", Kind: TaskMenuItemKindCommand, Name: "另一个代理", Command: "claude"},
@@ -156,8 +154,14 @@ func TestMergeDetectedAgentTaskMenuItemsSkipsExactExistingCommands(t *testing.T)
 
 	merged, changed := MergeDetectedAgentTaskMenuItems(existing, DetectedAgentCommands{Codex: true, Claude: true}, nil)
 
-	if changed || !reflect.DeepEqual(merged, existing) {
-		t.Fatalf("已有精确命令时合并结果 = (%#v, %t)，期望保持不变", merged, changed)
+	if !changed {
+		t.Fatal("已有精确命令时 changed = false，期望追加聊天项")
+	}
+	if !reflect.DeepEqual(merged[:len(existing)], existing) {
+		t.Fatalf("已有命令项被修改 = %#v", merged[:len(existing)])
+	}
+	if got := []string{merged[len(merged)-2].ID, merged[len(merged)-1].ID}; !reflect.DeepEqual(got, []string{TaskMenuItemDetectedCodexID, TaskMenuItemDetectedClaudeID}) {
+		t.Fatalf("追加项 ID = %#v", got)
 	}
 }
 
@@ -182,5 +186,83 @@ func TestMergeDetectedAgentTaskMenuItemsSkipsDismissedAutomaticItems(t *testing.
 
 	if !changed || len(merged) != 1 || merged[0].ID != TaskMenuItemDetectedClaudeID {
 		t.Fatalf("删除记录抑制后的合并结果 = (%#v, %t)，期望只追加 Claude", merged, changed)
+	}
+}
+
+func TestNormalizeTaskMenuItemsAcceptsDetectedAgentChatItems(t *testing.T) {
+	normalized, err := NormalizeTaskMenuItems([]TaskMenuItem{
+		{
+			ID: TaskMenuItemDetectedCodexID, Kind: TaskMenuItemKindAgentChat, Name: " codex ",
+			Command: "codex", Arguments: []string{"--yolo"}, ShowTerminal: true,
+			BeforeScript: &TaskScript{Script: "ignored"},
+		},
+		{
+			ID: TaskMenuItemDetectedClaudeID, Kind: TaskMenuItemKindAgentChat, Name: "claude",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeTaskMenuItems() error = %v", err)
+	}
+	for _, item := range normalized {
+		switch item.ID {
+		case TaskMenuItemDetectedCodexID:
+			if item.Kind != TaskMenuItemKindAgentChat || item.Agent != AgentKindCodex || item.Name != "codex" || item.Command != "" || len(item.Arguments) != 0 || item.ShowTerminal || item.BeforeScript != nil {
+				t.Fatalf("Codex 聊天项规范化结果 = %#v", item)
+			}
+		case TaskMenuItemDetectedClaudeID:
+			if item.Kind != TaskMenuItemKindAgentChat || item.Agent != AgentKindClaude || item.Name != "claude" {
+				t.Fatalf("Claude 聊天项规范化结果 = %#v", item)
+			}
+		}
+	}
+}
+
+func TestNormalizeTaskMenuItemsRejectsAgentChatForCustomID(t *testing.T) {
+	_, err := NormalizeTaskMenuItems([]TaskMenuItem{{
+		ID: "custom.agent", Kind: TaskMenuItemKindAgentChat, Name: "自定义聊天", Agent: AgentKindClaude,
+	}})
+	if err == nil {
+		t.Fatal("自定义 ID 使用聊天类型时未返回错误")
+	}
+}
+
+func TestMigrateDetectedAgentCommandMenuItems(t *testing.T) {
+	defaultItems := []TaskMenuItem{
+		{ID: TaskMenuItemDetectedCodexID, Kind: TaskMenuItemKindCommand, Name: "我的 Codex", Command: AgentKindCodex, Arguments: []string{"--yolo"}, ShowTerminal: true},
+		{ID: TaskMenuItemDetectedClaudeID, Kind: TaskMenuItemKindCommand, Name: "claude", Command: AgentKindClaude, Arguments: []string{"--dangerously-skip-permissions"}, ShowTerminal: true},
+	}
+	migrated, changed := MigrateDetectedAgentCommandMenuItems(defaultItems)
+	if !changed {
+		t.Fatal("默认旧项未迁移")
+	}
+	if migrated[0].Kind != TaskMenuItemKindAgentChat || migrated[0].Agent != AgentKindCodex || migrated[0].Name != "我的 Codex" || migrated[0].Command != "" || migrated[0].Arguments != nil || migrated[0].ShowTerminal {
+		t.Fatalf("Codex 迁移结果 = %#v", migrated[0])
+	}
+	if migrated[1].Kind != TaskMenuItemKindAgentChat || migrated[1].Agent != AgentKindClaude {
+		t.Fatalf("Claude 迁移结果 = %#v", migrated[1])
+	}
+
+	modifiedItems := []TaskMenuItem{
+		{ID: TaskMenuItemDetectedCodexID, Kind: TaskMenuItemKindCommand, Name: "codex", Command: "codex-wrapper", Arguments: []string{"--yolo"}, ShowTerminal: true},
+		{ID: TaskMenuItemDetectedClaudeID, Kind: TaskMenuItemKindCommand, Name: "claude", Command: AgentKindClaude, Arguments: []string{"--dangerously-skip-permissions"}, ShowTerminal: false},
+		{ID: "custom.codex", Kind: TaskMenuItemKindCommand, Name: "自定义", Command: AgentKindCodex, Arguments: []string{"--yolo"}, ShowTerminal: true},
+	}
+	unchanged, changed := MigrateDetectedAgentCommandMenuItems(modifiedItems)
+	if changed || !reflect.DeepEqual(unchanged, modifiedItems) {
+		t.Fatalf("修改过的旧项被迁移 = (%#v, %t)", unchanged, changed)
+	}
+}
+
+func TestNormalizeAgentChatPermissionMode(t *testing.T) {
+	cases := map[AgentChatPermissionMode]AgentChatPermissionMode{
+		"":                              AgentChatPermissionModeBypass,
+		"unknown":                       AgentChatPermissionModeBypass,
+		AgentChatPermissionModeBypass:   AgentChatPermissionModeBypass,
+		AgentChatPermissionModeApproval: AgentChatPermissionModeApproval,
+	}
+	for input, want := range cases {
+		if got := NormalizeAgentChatPermissionMode(input); got != want {
+			t.Errorf("NormalizeAgentChatPermissionMode(%q) = %q, want %q", input, got, want)
+		}
 	}
 }

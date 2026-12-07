@@ -1,0 +1,817 @@
+package agent
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"taskai/internal/settings"
+)
+
+const (
+	handshakeTimeout = 20 * time.Second
+	closeTimeout     = 3 * time.Second
+	maxBadLines      = 100
+	maxBadLineStreak = 10
+	maxStderrLines   = 50
+)
+
+var (
+	ErrSessionExited = errors.New("代理会话已退出")
+	ErrTurnRunning   = errors.New("代理回合仍在执行")
+	ErrTaskClosing   = errors.New("任务正在结束，不能新增代理会话")
+)
+
+type Manager struct {
+	publish func(Event)
+
+	mu       sync.Mutex
+	sessions map[string]*Session
+	closing  map[string]bool
+}
+
+func NewManager(publish func(Event)) *Manager {
+	if publish == nil {
+		publish = func(Event) {}
+	}
+	return &Manager{
+		publish:  publish,
+		sessions: make(map[string]*Session),
+		closing:  make(map[string]bool),
+	}
+}
+
+func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode) (SessionInfo, error) {
+	return manager.startSession(taskID, directory, agentKind, mode, "")
+}
+
+func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef string) (SessionInfo, error) {
+	sessionRef = strings.TrimSpace(sessionRef)
+	if sessionRef == "" {
+		return SessionInfo{}, errors.New("恢复会话的 ID 不能为空")
+	}
+	return manager.startSession(taskID, directory, agentKind, mode, sessionRef)
+}
+
+func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, resumeRef string) (SessionInfo, error) {
+	if strings.TrimSpace(taskID) == "" {
+		return SessionInfo{}, errors.New("任务 ID 不能为空")
+	}
+	if strings.TrimSpace(directory) == "" {
+		return SessionInfo{}, errors.New("代理工作目录不能为空")
+	}
+	if agentKind != AgentClaude && agentKind != AgentCodex {
+		return SessionInfo{}, fmt.Errorf("不支持的代理类型: %q", agentKind)
+	}
+	mode = settings.NormalizeAgentChatPermissionMode(mode)
+
+	manager.mu.Lock()
+	if manager.closing[taskID] {
+		manager.mu.Unlock()
+		return SessionInfo{}, ErrTaskClosing
+	}
+	session := &Session{
+		ID:                  newSessionID(),
+		TaskID:              taskID,
+		Agent:               agentKind,
+		Directory:           directory,
+		Mode:                mode,
+		resumeRef:           resumeRef,
+		publish:             manager.publish,
+		state:               StateStarting,
+		suppressAgentEvents: resumeRef != "",
+		done:                make(chan struct{}),
+		pendingRPC:          make(map[string]chan rpcResponse),
+		pendingApprovals:    make(map[string]pendingApproval),
+		allowedTools:        make(map[string]bool),
+		questionToolUses:    make(map[string]bool),
+		pendingSteerUUIDs:   make(map[string]bool),
+		attachments:         make(map[string]Attachment),
+	}
+	attachmentDir, err := os.MkdirTemp("", "taskai-agent-"+session.ID+"-")
+	if err != nil {
+		manager.mu.Unlock()
+		return SessionInfo{}, fmt.Errorf("创建附件临时目录失败: %w", err)
+	}
+	session.attachmentDir = attachmentDir
+	manager.sessions[session.ID] = session
+	manager.mu.Unlock()
+
+	session.emit(EventSessionState, SessionStateData{State: StateStarting, Mode: string(mode)})
+	if err := session.start(); err != nil {
+		manager.remove(session.ID)
+		session.cleanupAttachments()
+		session.emit(EventError, ErrorEventData{Message: err.Error()})
+		session.emit(EventExited, ExitedEventData{Reason: "start-failed"})
+		return SessionInfo{}, err
+	}
+	return session.Info(), nil
+}
+
+func (manager *Manager) Get(taskID, sessionID string) (SessionInfo, bool) {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return SessionInfo{}, false
+	}
+	return session.Info(), true
+}
+
+func (manager *Manager) Send(taskID, sessionID string, parts []InputPart) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.Send(parts)
+}
+
+// Steer 把消息直接附加到正在执行的回合；会话空闲时等同于普通发送。
+func (manager *Manager) Steer(taskID, sessionID string, parts []InputPart) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.Steer(parts)
+}
+
+func (manager *Manager) Interrupt(taskID, sessionID string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.Interrupt()
+}
+
+func (manager *Manager) SetMode(taskID, sessionID string, mode settings.AgentChatPermissionMode) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.SetMode(mode)
+}
+
+func (manager *Manager) SetModel(taskID, sessionID, model string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.SetModel(model)
+}
+
+func (manager *Manager) RespondApproval(taskID, sessionID, requestID string, decision ApprovalDecision) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.RespondApproval(requestID, decision)
+}
+
+func (manager *Manager) AnswerQuestion(taskID, sessionID, requestID string, answers []QuestionAnswer) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.AnswerQuestion(requestID, answers)
+}
+
+func (manager *Manager) Close(taskID, sessionID string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return nil
+	}
+	manager.remove(sessionID)
+	return session.Close("closed")
+}
+
+func (manager *Manager) AddAttachments(taskID, sessionID string, paths []string) ([]Attachment, error) {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return nil, errors.New("代理会话不存在")
+	}
+	added, err := session.addAttachments(paths)
+	if err != nil {
+		// Individual files are rejected without discarding the accepted ones.
+		session.emit(EventError, ErrorEventData{Message: err.Error()})
+	}
+	return added, nil
+}
+
+func (manager *Manager) RemoveAttachment(taskID, sessionID, attachmentID string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.removeAttachment(attachmentID)
+}
+
+func (manager *Manager) Compact(taskID, sessionID string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.Compact()
+}
+
+func (manager *Manager) CloseTask(taskID string) error {
+	manager.mu.Lock()
+	manager.closing[taskID] = true
+	sessions := make([]*Session, 0, len(manager.sessions))
+	for _, session := range manager.sessions {
+		if session.TaskID == taskID {
+			sessions = append(sessions, session)
+		}
+	}
+	manager.mu.Unlock()
+
+	var result error
+	for _, session := range sessions {
+		if err := session.Close("task-ended"); err != nil {
+			result = errors.Join(result, err)
+		}
+		manager.remove(session.ID)
+	}
+	if result != nil {
+		manager.ReopenTask(taskID)
+	}
+	return result
+}
+
+// ReopenTask allows a failed task finish to start agent sessions again.
+func (manager *Manager) ReopenTask(taskID string) {
+	manager.mu.Lock()
+	delete(manager.closing, taskID)
+	manager.mu.Unlock()
+}
+
+func (manager *Manager) CloseAll() error {
+	manager.mu.Lock()
+	sessions := make([]*Session, 0, len(manager.sessions))
+	for _, session := range manager.sessions {
+		sessions = append(sessions, session)
+	}
+	manager.mu.Unlock()
+
+	var result error
+	for _, session := range sessions {
+		if err := session.Close("application-shutdown"); err != nil {
+			result = errors.Join(result, err)
+		}
+		manager.remove(session.ID)
+	}
+	return result
+}
+
+func (manager *Manager) session(taskID, sessionID string) *Session {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	session := manager.sessions[sessionID]
+	if session == nil || session.TaskID != taskID {
+		return nil
+	}
+	return session
+}
+
+func (manager *Manager) remove(sessionID string) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	delete(manager.sessions, sessionID)
+}
+
+type Session struct {
+	ID        string
+	TaskID    string
+	Agent     string
+	Directory string
+	Mode      settings.AgentChatPermissionMode
+	publish   func(Event)
+	resumeRef string
+
+	mu                  sync.Mutex
+	state               State
+	sessionRef          string
+	model               string
+	commands            []Command
+	skills              []Skill
+	models              []ModelInfo
+	working             bool
+	closed              bool
+	closeReason         string
+	currentTurnID       string
+	currentMessageID    string
+	badLines            int
+	badLineStreak       int
+	suppressAgentEvents bool
+	stderrLines         []string
+	allowedTools        map[string]bool
+	pendingApprovals    map[string]pendingApproval
+	questionToolUses    map[string]bool
+	pendingSteers       int
+	pendingSteerUUIDs   map[string]bool
+	interruptRequested  bool
+
+	writeMu    sync.Mutex
+	process    *process
+	done       chan struct{}
+	rpcMu      sync.Mutex
+	pendingRPC map[string]chan rpcResponse
+	nextRPCID  int64
+
+	attachmentDir string
+	attachments   map[string]Attachment
+}
+
+type pendingApproval struct {
+	RequestID string
+	Agent     string
+	Kind      string
+	Method    string
+	ToolName  string
+	Input     json.RawMessage
+	Params    json.RawMessage
+	RPCID     json.RawMessage
+}
+
+type rpcResponse struct {
+	Result json.RawMessage
+	Error  string
+}
+
+func (session *Session) Info() SessionInfo {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return SessionInfo{
+		ID:         session.ID,
+		TaskID:     session.TaskID,
+		Agent:      session.Agent,
+		State:      session.state,
+		Mode:       session.Mode,
+		SessionRef: session.sessionRef,
+		Model:      session.model,
+		Models:     append([]ModelInfo(nil), session.models...),
+		Commands:   append([]Command(nil), session.commands...),
+		Skills:     append([]Skill(nil), session.skills...),
+	}
+}
+
+func (session *Session) start() error {
+	switch session.Agent {
+	case AgentClaude:
+		return session.startClaude()
+	case AgentCodex:
+		return session.startCodex()
+	default:
+		return fmt.Errorf("不支持的代理类型: %q", session.Agent)
+	}
+}
+
+func (session *Session) startPumps() {
+	go session.readStdout()
+	go session.readStderr()
+	go session.waitProcess()
+}
+
+func (session *Session) readStdout() {
+	for {
+		line, err := session.process.stdout.ReadBytes('\n')
+		line = bytes.TrimSpace(line)
+		if len(line) > 0 {
+			session.handleLine(line)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (session *Session) readStderr() {
+	for {
+		line, err := session.process.stderr.ReadBytes('\n')
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			session.mu.Lock()
+			session.stderrLines = append(session.stderrLines, trimmed)
+			if len(session.stderrLines) > maxStderrLines {
+				session.stderrLines = session.stderrLines[len(session.stderrLines)-maxStderrLines:]
+			}
+			session.mu.Unlock()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (session *Session) waitProcess() {
+	waitErr := session.process.cmd.Wait()
+	exitCode := session.process.cmd.ProcessState.ExitCode()
+
+	session.mu.Lock()
+	session.state = StateExited
+	session.working = false
+	session.closed = true
+	reason := session.closeReason
+	stderr := append([]string(nil), session.stderrLines...)
+	session.mu.Unlock()
+
+	close(session.done)
+	exit := ExitedEventData{ExitCode: &exitCode, Reason: reason}
+	session.emit(EventExited, exit)
+	if reason == "" && (waitErr != nil || exitCode != 0) {
+		message := strings.TrimSpace(strings.Join(stderr, "\n"))
+		if message == "" && waitErr != nil {
+			message = waitErr.Error()
+		}
+		if message == "" {
+			message = fmt.Sprintf("代理进程退出，退出码 %d", exitCode)
+		}
+		session.emit(EventError, ErrorEventData{Message: message})
+	}
+	session.cleanupAttachments()
+}
+
+func (session *Session) Send(parts []InputPart) error {
+	session.mu.Lock()
+	if session.state == StateExited || session.closed {
+		session.mu.Unlock()
+		return ErrSessionExited
+	}
+	if session.working {
+		session.mu.Unlock()
+		return ErrTurnRunning
+	}
+	session.working = true
+	session.state = StateWorking
+	session.suppressAgentEvents = false
+	mode := string(session.Mode)
+	session.mu.Unlock()
+	session.emit(EventSessionState, SessionStateData{State: StateWorking, Mode: mode})
+
+	var err error
+	if session.Agent == AgentClaude {
+		err = session.sendClaude(parts)
+	} else {
+		err = session.sendCodex(parts)
+	}
+	if err != nil {
+		session.finishTurn(StateIdle, "", err)
+		return err
+	}
+	return nil
+}
+
+// Steer 把消息附加到正在执行的回合；会话空闲时按普通消息发送。
+func (session *Session) Steer(parts []InputPart) error {
+	session.mu.Lock()
+	if session.state == StateExited || session.closed {
+		session.mu.Unlock()
+		return ErrSessionExited
+	}
+	working := session.working
+	agent := session.Agent
+	session.mu.Unlock()
+	if !working {
+		return session.Send(parts)
+	}
+	if agent == AgentCodex {
+		return session.steerCodex(parts)
+	}
+	return session.steerClaude(parts)
+}
+
+func (session *Session) Interrupt() error {
+	session.mu.Lock()
+	if session.state == StateExited || session.closed {
+		session.mu.Unlock()
+		return ErrSessionExited
+	}
+	agent := session.Agent
+	turnID := session.currentTurnID
+	if agent == AgentClaude {
+		// 中断会放弃尚未开始的排队消息，避免会话一直停在执行中。
+		session.pendingSteers = 0
+		session.pendingSteerUUIDs = make(map[string]bool)
+		if session.working {
+			// 记录用户主动停止，CLI 随后返回的 error_during_execution 不应显示为错误。
+			session.interruptRequested = true
+		}
+	}
+	session.mu.Unlock()
+
+	if agent == AgentClaude {
+		if err := session.sendClaudeInterrupt(); err != nil {
+			session.mu.Lock()
+			session.interruptRequested = false
+			session.mu.Unlock()
+			return err
+		}
+		return nil
+	}
+	return session.sendCodexInterrupt(turnID)
+}
+
+func (session *Session) SetMode(mode settings.AgentChatPermissionMode) error {
+	mode = settings.NormalizeAgentChatPermissionMode(mode)
+	session.mu.Lock()
+	if session.state == StateExited || session.closed {
+		session.mu.Unlock()
+		return ErrSessionExited
+	}
+	agent := session.Agent
+	session.mu.Unlock()
+
+	var err error
+	if agent == AgentClaude {
+		err = session.sendClaudePermissionMode(mode)
+	} else {
+		err = session.sendCodexPermissionMode(mode)
+	}
+	if err != nil {
+		return err
+	}
+	session.mu.Lock()
+	session.Mode = mode
+	session.mu.Unlock()
+	session.emit(EventSessionState, SessionStateData{State: session.currentState(), Mode: string(mode)})
+	return nil
+}
+
+func (session *Session) SetModel(model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return errors.New("模型不能为空")
+	}
+	session.mu.Lock()
+	if session.state == StateExited || session.closed {
+		session.mu.Unlock()
+		return ErrSessionExited
+	}
+	agent := session.Agent
+	threadID := session.sessionRef
+	session.mu.Unlock()
+
+	var err error
+	if agent == AgentClaude {
+		err = session.sendClaudeControl("set_model", map[string]any{"model": model})
+	} else {
+		if threadID == "" {
+			return errors.New("codex 线程尚未就绪")
+		}
+		_, err = session.rpcRequest("thread/settings/update", map[string]any{"threadId": threadID, "model": model}, 5*time.Second)
+	}
+	if err != nil {
+		return err
+	}
+	session.mu.Lock()
+	session.model = model
+	commands := append([]Command(nil), session.commands...)
+	skills := append([]Skill(nil), session.skills...)
+	models := append([]ModelInfo(nil), session.models...)
+	session.mu.Unlock()
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model})
+	return nil
+}
+
+func (session *Session) RespondApproval(requestID string, decision ApprovalDecision) error {
+	session.mu.Lock()
+	pending, found := session.pendingApprovals[requestID]
+	if !found {
+		session.mu.Unlock()
+		return errors.New("审批请求不存在或已处理")
+	}
+	delete(session.pendingApprovals, requestID)
+	if decision == DecisionAllowSession && pending.ToolName != "" {
+		session.allowedTools[pending.ToolName] = true
+	}
+	session.mu.Unlock()
+
+	if pending.Agent == AgentClaude {
+		return session.respondClaudeApproval(requestID, pending, decision)
+	}
+	return session.respondCodexApproval(requestID, pending, decision)
+}
+
+func (session *Session) AnswerQuestion(requestID string, answers []QuestionAnswer) error {
+	session.mu.Lock()
+	pending, found := session.pendingApprovals[requestID]
+	if !found {
+		session.mu.Unlock()
+		return errors.New("问题请求不存在或已处理")
+	}
+	delete(session.pendingApprovals, requestID)
+	session.mu.Unlock()
+	if pending.Agent == AgentClaude {
+		return session.respondClaudeQuestion(pending, answers)
+	}
+	return session.respondCodexQuestion(requestID, pending, answers)
+}
+
+func (session *Session) Compact() error {
+	if session.Agent == AgentClaude {
+		return session.Send([]InputPart{{Type: "text", Text: "/compact"}})
+	}
+	session.mu.Lock()
+	threadID := session.sessionRef
+	session.mu.Unlock()
+	if threadID == "" {
+		return errors.New("codex 线程尚未就绪")
+	}
+	_, err := session.rpcRequest("thread/compact/start", map[string]any{"threadId": threadID}, handshakeTimeout)
+	return err
+}
+
+func (session *Session) Close(reason string) error {
+	session.mu.Lock()
+	if session.closed {
+		session.mu.Unlock()
+		return nil
+	}
+	session.closeReason = reason
+	pending := make([]pendingApproval, 0, len(session.pendingApprovals))
+	for _, approval := range session.pendingApprovals {
+		pending = append(pending, approval)
+	}
+	session.pendingApprovals = make(map[string]pendingApproval)
+	session.mu.Unlock()
+
+	for _, approval := range pending {
+		if approval.Agent == AgentClaude {
+			_ = session.respondClaudeApproval(approval.RequestID, approval, DecisionDenyInterrupt)
+			continue
+		}
+		if approval.Method == "item/tool/requestUserInput" {
+			_ = session.respondCodexQuestion(approval.RequestID, approval, nil)
+			continue
+		}
+		_ = session.respondCodexApproval(approval.RequestID, approval, DecisionDenyInterrupt)
+	}
+
+	if session.Agent == AgentClaude {
+		_ = session.sendClaudeInterrupt()
+	} else if turnID := session.currentTurnIDValue(); turnID != "" {
+		_ = session.sendCodexInterruptNoWait(turnID)
+	}
+	if session.process != nil {
+		_ = session.process.closeStdin()
+		select {
+		case <-session.done:
+		case <-time.After(closeTimeout):
+			_ = session.process.kill()
+		}
+	}
+	session.mu.Lock()
+	session.closed = true
+	session.state = StateExited
+	session.working = false
+	session.mu.Unlock()
+	session.cleanupAttachments()
+	return nil
+}
+
+func (session *Session) currentTurnIDValue() string {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.currentTurnID
+}
+
+func (session *Session) currentState() State {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.state
+}
+
+func (session *Session) finishTurn(state State, turnID string, err error) {
+	session.mu.Lock()
+	session.working = false
+	session.state = state
+	mode := string(session.Mode)
+	session.mu.Unlock()
+	data := TurnEventData{TurnID: turnID, Status: string(state)}
+	if err != nil {
+		data.Status = "failed"
+		data.Error = err.Error()
+	}
+	session.emit(EventTurnCompleted, data)
+	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+}
+
+func (session *Session) writeJSON(value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	if session.process == nil || session.process.stdin == nil {
+		return ErrSessionExited
+	}
+	_, err = session.process.stdin.Write(payload)
+	return err
+}
+
+func (session *Session) emit(eventType string, payload any) {
+	session.mu.Lock()
+	suppress := session.suppressAgentEvents && suppressesResumedEvent(eventType)
+	session.mu.Unlock()
+	if suppress {
+		return
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	session.publish(Event{
+		TaskID:    session.TaskID,
+		SessionID: session.ID,
+		Agent:     session.Agent,
+		Type:      eventType,
+		Data:      data,
+	})
+}
+
+// suppressesResumedEvent drops conversation events replayed by a resumed CLI
+// before the first user message. The frontend already restored that history.
+func suppressesResumedEvent(eventType string) bool {
+	switch eventType {
+	case EventMessageDelta, EventMessageCompleted, EventReasoningDelta, EventReasoningComplete,
+		EventToolStarted, EventToolUpdated, EventToolCompleted, EventTurnStarted, EventTurnCompleted,
+		EventApprovalRequested, EventQuestionRequested, EventError:
+		return true
+	default:
+		return false
+	}
+}
+
+func (session *Session) emitTextDelta(eventType, itemID, text string) {
+	for _, chunk := range chunkText(text, 60*1024) {
+		session.emit(eventType, MessageDeltaData{ItemID: itemID, Text: chunk})
+	}
+}
+
+func (session *Session) noteBadLine(err error) {
+	session.mu.Lock()
+	session.badLines++
+	session.badLineStreak++
+	exceeded := session.badLines >= maxBadLines || session.badLineStreak >= maxBadLineStreak
+	session.mu.Unlock()
+	if exceeded {
+		session.emit(EventError, ErrorEventData{Message: "代理协议输出无法解析: " + err.Error()})
+		go func() { _ = session.Close("protocol-error") }()
+	}
+}
+
+func (session *Session) noteGoodLine() {
+	session.mu.Lock()
+	session.badLineStreak = 0
+	session.mu.Unlock()
+}
+
+func chunkText(text string, limit int) []string {
+	if len(text) <= limit {
+		return []string{text}
+	}
+	chunks := make([]string, 0, len(text)/limit+1)
+	for len(text) > limit {
+		cut := limit
+		for cut > 0 && !isUTF8Start(text[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			cut = limit
+		}
+		chunks = append(chunks, text[:cut])
+		text = text[cut:]
+	}
+	if text != "" {
+		chunks = append(chunks, text)
+	}
+	return chunks
+}
+
+func isUTF8Start(value byte) bool {
+	return value&0xC0 != 0x80
+}
+
+func newSessionID() string {
+	return "agent-" + randomHex(8)
+}
+
+func newSessionRef() string {
+	value := make([]byte, 16)
+	_, _ = rand.Read(value)
+	value[6] = (value[6] & 0x0f) | 0x40
+	value[8] = (value[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
+}
+
+func randomHex(length int) string {
+	value := make([]byte, length)
+	_, _ = rand.Read(value)
+	return hex.EncodeToString(value)
+}

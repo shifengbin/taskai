@@ -1,0 +1,41 @@
+# Proposal
+
+## Why
+
+TaskAI 已经能在启动时检测 `codex` 和 `claude` 并自动加入任务菜单，但点击后只能打开内嵌终端运行 TUI。用户希望在应用内直接与 agent 对话，使用斜杠命令和 skill、附带文件、查看工具执行过程并控制权限，而不必在终端里阅读 TUI。
+
+## What Changes
+
+- 新增任务菜单项类型 `agent-chat`，带 `agent` 字段（`claude` 或 `codex`）。自动检测项从命令项迁移为聊天项；用户自建的命令项保持原行为。
+- **BREAKING**：旧版本 TaskAI 不认识 `agent-chat` 类型，降级到旧版本后可能无法加载任务菜单设置。
+- 新增后端 agent 会话管理：
+  - Claude 使用常驻子进程和 stdin/stdout 的 stream-json 协议。
+  - Codex 使用 `codex app-server` 子进程和 JSON-RPC 协议。
+  - 每个任务、每个 agent 最多一个会话；重复点击菜单切回已有会话。
+  - 两种协议归一化为统一事件，通过 Wails 事件推送给前端。
+- 新增前端聊天窗口：Markdown 渲染、工具调用卡片、思考过程折叠、文件修改摘要、自动滚动、中文输入法处理和会话状态。
+- 新增输入消息队列：回合执行中可继续输入并排队，会话空闲时自动按顺序发送；发送前可以编辑文字或删除。
+- 新增 `/` 命令与 skill 面板：Claude 展示 CLI 返回的原生命令和 skill；Codex 展示 `skills/list` 的 skill，并提供 `/new`、`/compact`、`/stop` 三个应用级命令。
+- 新增附件：支持图片、文本/代码文件和 PDF，其他文件按路径引用；任务工作目录内的文件直接引用，目录外文件复制到会话临时目录并在会话结束时清理。
+- 新增权限模式：设置中提供全局默认值（跳过权限或需要审批），聊天窗口可按会话临时切换；审批模式提供允许一次、本次会话始终允许、拒绝并继续、拒绝并中断四种操作。
+- 聊天记录不持久化；聊天窗口显示会话 ID，用户需要恢复时可在终端手动执行 `claude --resume` 或 `codex resume`。
+- 任务结束和应用退出时先关闭 agent 进程，再执行工作目录清理。
+
+## Capabilities
+
+### New Capabilities
+
+- `agent-chat-sessions`: 定义 agent 聊天会话的创建与复用、Claude 和 Codex 协议适配、统一事件、权限模式切换、审批请求、进程生命周期和错误处理。
+- `agent-chat-window`: 定义聊天窗口的消息展示、Markdown 渲染、工具卡片、命令与 skill 面板、附件输入、滚动和会话状态显示。
+
+### Modified Capabilities
+
+- `detected-agent-task-menus`: 自动检测项从“显示终端的命令项”改为“代理聊天项”，并定义旧自动项迁移、删除记录、用户自定义命令保留以及点击执行行为。
+
+## Impact
+
+- 后端：新增 `internal/agent`；修改 `app.go`、`internal/settings`、`internal/storage`、`internal/lifecycle`；新增 Wails 绑定和 agent 事件。
+- 前端：新增 `AgentChatView`、聊天时间线、命令/skill 面板、附件输入；修改 `TaskTree`、`App.tsx`、`types.ts`、`api.ts`；新增 `react-markdown`、`remark-gfm` 依赖。
+- 数据：任务菜单设置新增 `agent-chat` 类型和 `agent` 字段；新增“代理聊天默认权限模式”设置；聊天记录和会话 ID 不落盘。不涉及数据库查询或索引。
+- 平台：覆盖 Linux、macOS 和 Windows；Windows 需要隐藏子进程控制台，并处理通过 `.cmd` 安装的 CLI。
+- 不修改其他项目。

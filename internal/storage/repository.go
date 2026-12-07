@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"taskai/internal/gitlab"
 	"taskai/internal/quickinput"
@@ -67,6 +68,11 @@ func (repository *Repository) Load() (Data, error) {
 	var data Data
 	if err := json.Unmarshal(contents, &data); err != nil {
 		return Data{}, fmt.Errorf("decode data file: %w", err)
+	}
+	if settings.NeedsDetectedAgentCommandMenuMigration(data.Settings.TaskMenuItems) {
+		if err := repository.backupBeforeAgentChatMigration(contents); err != nil {
+			return Data{}, err
+		}
 	}
 	var rawData map[string]json.RawMessage
 	if err := json.Unmarshal(contents, &rawData); err == nil {
@@ -152,6 +158,16 @@ func normalizeData(data Data, recoverInterruptedLifecycle bool) (Data, bool, err
 		changed = true
 	}
 	data.Settings.TerminalShortcuts = normalizedTerminalShortcuts
+	normalizedAgentChatPermissionMode := settings.NormalizeAgentChatPermissionMode(data.Settings.AgentChatPermissionMode)
+	if data.Settings.AgentChatPermissionMode != normalizedAgentChatPermissionMode {
+		data.Settings.AgentChatPermissionMode = normalizedAgentChatPermissionMode
+		changed = true
+	}
+	migratedMenuItems, menuItemsMigrated := settings.MigrateDetectedAgentCommandMenuItems(data.Settings.TaskMenuItems)
+	if menuItemsMigrated {
+		data.Settings.TaskMenuItems = migratedMenuItems
+		changed = true
+	}
 	menuItems, err := settings.NormalizeTaskMenuItems(data.Settings.TaskMenuItems)
 	if err != nil {
 		return Data{}, false, fmt.Errorf("normalize task menu settings: %w", err)
@@ -627,6 +643,14 @@ func (repository *Repository) DeleteTasksIfUnchanged(expected map[string]task.Ta
 		return nil, err
 	}
 	return remaining, nil
+}
+
+func (repository *Repository) backupBeforeAgentChatMigration(contents []byte) error {
+	backupPath := repository.path + ".pre-agent-chat-" + time.Now().Format("20060102-150405") + ".bak"
+	if err := os.WriteFile(backupPath, contents, 0o600); err != nil {
+		return fmt.Errorf("backup data file before agent chat migration: %w", err)
+	}
+	return nil
 }
 
 func normalizeDataForSave(data Data) (Data, bool, error) {

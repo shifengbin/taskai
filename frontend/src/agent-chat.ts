@@ -1,0 +1,496 @@
+import type {AgentChatPermissionMode, AgentKind, RealtimeStatus} from './types'
+
+export type AgentSessionState = 'starting' | 'idle' | 'working' | 'exited'
+export type AgentSessionStatus = 'idle' | 'working' | 'unread' | 'error' | 'question'
+
+export interface AgentCommand {
+  name: string
+  description?: string
+  argumentHint?: string
+  builtin?: boolean
+  kind: 'command' | 'skill'
+}
+
+export interface AgentSkill {
+  name: string
+  description?: string
+  path?: string
+}
+
+export interface AgentModel {
+  value: string
+  displayName: string
+  description?: string
+  resolvedModel?: string
+}
+
+export interface AgentSessionInfo {
+  id: string
+  taskId: string
+  agent: AgentKind
+  state: AgentSessionState
+  mode: AgentChatPermissionMode
+  sessionRef?: string
+  model?: string
+  models?: AgentModel[]
+  commands?: AgentCommand[]
+  skills?: AgentSkill[]
+}
+
+export interface AgentSessionRecord extends AgentSessionInfo {
+  status: AgentSessionStatus
+  title?: string
+  alias?: string
+}
+
+export interface AgentAttachment {
+  id: string
+  name: string
+  path: string
+  kind: string
+  size: number
+  previewDataUrl?: string
+  copied: boolean
+}
+
+export interface AgentInputPart {
+  type: 'text' | 'skill' | 'attachment'
+  text?: string
+  name?: string
+  path?: string
+  attachmentId?: string
+}
+
+export interface QueuedAgentMessage {
+  id: string
+  text: string
+  parts: AgentInputPart[]
+  attachments: AgentAttachment[]
+}
+
+/** 替换排队消息的文字，保留 skill 和附件的原有顺序；文字为空时移除文字部分。 */
+export function queuedMessageWithText(message: QueuedAgentMessage, text: string): QueuedAgentMessage {
+  const value = text.trim()
+  const parts: AgentInputPart[] = []
+  let replaced = false
+  for (const part of message.parts) {
+    if (part.type !== 'text') {
+      parts.push(part)
+      continue
+    }
+    if (!replaced) {
+      if (value) {
+        parts.push({type: 'text', text})
+      }
+      replaced = true
+    }
+  }
+  if (!replaced && value) {
+    parts.push({type: 'text', text})
+  }
+  return {...message, text, parts}
+}
+
+/** 判断一轮结束后是否应该自动发送队首的排队消息。 */
+export function queuedMessageToSend(
+  previousState: AgentSessionState | undefined,
+  session: Pick<AgentSessionRecord, 'state' | 'status'>,
+  queue: QueuedAgentMessage[],
+): QueuedAgentMessage | undefined {
+  if (previousState !== 'working' || session.state !== 'idle' || session.status === 'question') {
+    return undefined
+  }
+  return queue[0]
+}
+
+/** 判断工具调用完成后是否应该把队首消息附加到当前回合。 */
+export function queuedMessageToSteer(
+  session: Pick<AgentSessionRecord, 'state' | 'status'>,
+  queue: QueuedAgentMessage[],
+): QueuedAgentMessage | undefined {
+  if (session.state !== 'working' || session.status === 'question') {
+    return undefined
+  }
+  return queue[0]
+}
+
+export interface AgentApproval {
+  requestId: string
+  kind: string
+  title: string
+  description?: string
+  toolName?: string
+  input?: unknown
+  options: string[]
+}
+
+export interface AgentQuestion {
+  id: string
+  header?: string
+  question: string
+  options?: string[]
+  optionDescriptions?: string[]
+  multiSelect?: boolean
+  secret?: boolean
+}
+
+export interface AgentQuestionAnswer {
+  questionId: string
+  answers: string[]
+}
+
+export interface AgentChatItem {
+  id: string
+  kind: 'user' | 'assistant' | 'reasoning' | 'tool' | 'error' | 'approval' | 'question'
+  text?: string
+  streaming?: boolean
+  name?: string
+  title?: string
+  status?: string
+  input?: unknown
+  output?: string
+  error?: string
+  exitCode?: number
+  durationMs?: number
+  filePath?: string
+  additions?: number
+  deletions?: number
+  diff?: string
+  request?: AgentApproval
+  questions?: AgentQuestion[]
+  decision?: string
+  submitted?: boolean
+  attachments?: AgentAttachment[]
+}
+
+export interface AgentChatState {
+  items: AgentChatItem[]
+  pendingApprovals: string[]
+  lastError?: string
+}
+
+export interface AgentEvent {
+  taskId: string
+  sessionId: string
+  agent: AgentKind
+  type: string
+  data?: any
+}
+
+export interface AgentSessionReadyData {
+  model?: string
+  sessionRef?: string
+  mode?: AgentChatPermissionMode
+  commands?: AgentCommand[]
+  skills?: AgentSkill[]
+}
+
+export interface AgentSessionStateData {
+  state?: AgentSessionState
+  mode?: AgentChatPermissionMode
+}
+
+export interface AgentMessageData {
+  itemId: string
+  text: string
+}
+
+export interface AgentToolData {
+  itemId: string
+  name?: string
+  title?: string
+  status?: string
+  input?: unknown
+  output?: string
+  outputDelta?: string
+  diff?: string
+  error?: string
+  exitCode?: number
+  durationMs?: number
+  filePath?: string
+  additions?: number
+  deletions?: number
+}
+
+export interface AgentTurnData {
+  turnId?: string
+  status?: string
+  error?: string
+  queued?: boolean
+}
+
+export interface AgentApprovalData {
+  requestId: string
+  kind: string
+  title: string
+  description?: string
+  toolName?: string
+  input?: unknown
+  options: string[]
+}
+
+export interface AgentQuestionData {
+  requestId: string
+  questions: AgentQuestion[]
+}
+
+export interface AgentErrorData {
+  message: string
+  code?: string
+}
+
+export interface AgentExitedData {
+  exitCode?: number
+  reason?: string
+}
+
+export function createAgentChatState(): AgentChatState {
+  return {items: [], pendingApprovals: []}
+}
+
+export function createAgentSessionRecord(info: AgentSessionInfo): AgentSessionRecord {
+  const status: AgentSessionStatus = info.state === 'working' ? 'working' : info.state === 'exited' ? 'error' : 'idle'
+  return {...info, status}
+}
+
+export function applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): AgentSessionRecord {
+  const data = event.data ?? {}
+  switch (event.type) {
+    case 'session.ready':
+      return {
+        ...session,
+        state: 'idle',
+        mode: normalizeMode(data.mode ?? session.mode),
+        sessionRef: data.sessionRef ?? session.sessionRef,
+        model: data.model ?? session.model,
+        models: data.models ?? session.models,
+        commands: data.commands ?? session.commands,
+        skills: data.skills ?? session.skills,
+        status: session.status === 'question' || session.status === 'unread' ? session.status : 'idle',
+      }
+    case 'session.state':
+      return {
+        ...session,
+        state: data.state ?? session.state,
+        mode: normalizeMode(data.mode ?? session.mode),
+        status: data.state === 'exited'
+          ? 'error'
+          : session.status === 'question'
+            ? 'question'
+            : data.state === 'working'
+              ? 'working'
+              : session.status === 'unread'
+                ? 'unread'
+                : 'idle',
+      }
+    case 'commands.updated':
+      return {
+        ...session,
+        commands: data.commands ?? session.commands,
+        skills: data.skills ?? session.skills,
+        models: data.models ?? session.models,
+        model: data.model ?? session.model,
+      }
+    case 'turn.started':
+      return {...session, state: 'working', status: 'working'}
+    case 'turn.completed':
+      if (data.queued) {
+        // 附加到当前回合的消息还没处理完，继续保持执行中，避免队列提前自动发送。
+        return {...session, state: 'working', status: 'working'}
+      }
+      return {...session, state: 'idle', status: data.error ? 'error' : 'idle'}
+    case 'approval.requested':
+    case 'question.requested':
+      return {...session, status: 'question'}
+    case 'error':
+      return {...session, status: 'error'}
+    case 'exited':
+      return {...session, state: 'exited', status: 'error'}
+    default:
+      return session
+  }
+}
+
+export function agentStatusDotStatus(status: AgentSessionStatus): RealtimeStatus {
+  return status === 'question' ? 'unread' : status
+}
+
+export function applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
+  const data = event.data ?? {}
+  switch (event.type) {
+    case 'message.delta':
+      return appendToItem(state, data.itemId, 'assistant', data.text ?? '', {streaming: true})
+    case 'message.completed':
+      return completeItem(state, data.itemId, 'assistant', data.text ?? '')
+    case 'reasoning.delta':
+      return appendToItem(state, data.itemId, 'reasoning', data.text ?? '', {streaming: true})
+    case 'reasoning.completed':
+      return completeItem(state, data.itemId, 'reasoning', data.text ?? '')
+    case 'tool.started':
+      return upsertItem(state, {
+        id: data.itemId, kind: 'tool', name: data.name, title: data.title,
+        status: data.status ?? 'running', input: data.input, output: '',
+        filePath: data.filePath, additions: data.additions, deletions: data.deletions, diff: data.diff,
+      })
+    case 'tool.updated':
+      return updateTool(state, data)
+    case 'tool.completed':
+      return completeTool(state, data)
+    case 'approval.requested': {
+      const approval: AgentApproval = {
+        requestId: data.requestId, kind: data.kind, title: data.title,
+        description: data.description, toolName: data.toolName, input: data.input, options: data.options ?? [],
+      }
+      const next = upsertItem(state, {id: data.requestId, kind: 'approval', request: approval})
+      return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, data.requestId]))}
+    }
+    case 'question.requested': {
+      const next = upsertItem(state, {id: data.requestId, kind: 'question', questions: data.questions ?? []})
+      return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, data.requestId]))}
+    }
+    case 'error': {
+      const message = agentErrorMessage(event.agent, data.message ?? '代理发生错误')
+      return appendItem(state, {
+        id: `error-${state.items.length}`, kind: 'error', text: message,
+      }, {lastError: message})
+    }
+    case 'exited':
+      if (event.data?.reason === 'closed') {
+        return state
+      }
+      return {...state}
+    default:
+      return state
+  }
+}
+
+export function appendUserMessage(state: AgentChatState, id: string, text: string, attachments: AgentAttachment[] = []): AgentChatState {
+  return appendItem(state, {id, kind: 'user', text, attachments})
+}
+
+export function resolveAgentApproval(state: AgentChatState | undefined, requestId: string, decision: string): AgentChatState {
+  const current = state ?? createAgentChatState()
+  return {
+    ...current,
+    pendingApprovals: current.pendingApprovals.filter((id) => id !== requestId),
+    items: current.items.map((item) => item.id === requestId && item.kind === 'approval' ? {...item, decision} : item),
+  }
+}
+
+export function resolveAgentQuestion(state: AgentChatState | undefined, requestId: string): AgentChatState {
+  const current = state ?? createAgentChatState()
+  return {
+    ...current,
+    pendingApprovals: current.pendingApprovals.filter((id) => id !== requestId),
+    items: current.items.map((item) => item.id === requestId && item.kind === 'question' ? {...item, submitted: true} : item),
+  }
+}
+
+function appendToItem(state: AgentChatState, id: string, kind: AgentChatItem['kind'], text: string, extra: Partial<AgentChatItem> = {}): AgentChatState {
+  const index = state.items.findIndex((item) => item.id === id)
+  if (index < 0) {
+    return appendItem(state, {id, kind, text, ...extra})
+  }
+  const items = state.items.slice()
+  const item = items[index]
+  items[index] = {...item, text: (item.text ?? '') + text, ...extra}
+  return {...state, items}
+}
+
+function completeItem(state: AgentChatState, id: string, kind: AgentChatItem['kind'], text: string): AgentChatState {
+  let index = state.items.findIndex((item) => item.id === id)
+  if (index < 0 && text) {
+    // A resumed CLI can complete a message under a different item id than the
+    // streamed deltas. Reuse the last streaming item when the text matches.
+    for (let current = state.items.length - 1; current >= 0; current -= 1) {
+      const item = state.items[current]
+      if (item.kind !== kind || !item.streaming) {
+        continue
+      }
+      const streamed = item.text ?? ''
+      if (!streamed || text.startsWith(streamed) || streamed.startsWith(text)) {
+        index = current
+        break
+      }
+    }
+  }
+  if (index < 0) {
+    return appendItem(state, {id, kind, text, streaming: false})
+  }
+  const items = state.items.slice()
+  items[index] = {...items[index], text, streaming: false}
+  return {...state, items}
+}
+
+function updateTool(state: AgentChatState, data: AgentToolData): AgentChatState {
+  const index = state.items.findIndex((item) => item.id === data.itemId && item.kind === 'tool')
+  if (index < 0) {
+    return appendItem(state, {
+      id: data.itemId, kind: 'tool', name: data.name, title: data.title,
+      status: data.status ?? 'running', input: data.input, output: data.outputDelta ?? '',
+    })
+  }
+  const items = state.items.slice()
+  const item = items[index]
+  items[index] = {
+    ...item,
+    name: data.name ?? item.name,
+    title: data.title ?? item.title,
+    status: data.status ?? item.status,
+    input: data.input ?? item.input,
+    output: (item.output ?? '') + (data.outputDelta ?? ''),
+    filePath: data.filePath ?? item.filePath,
+    additions: data.additions ?? item.additions,
+    deletions: data.deletions ?? item.deletions,
+    diff: data.diff ?? item.diff,
+  }
+  return {...state, items}
+}
+
+function completeTool(state: AgentChatState, data: AgentToolData): AgentChatState {
+  const status = data.status === 'failed' || data.status === 'declined' ? 'error' : data.status === 'inProgress' ? 'running' : 'success'
+  const index = state.items.findIndex((item) => item.id === data.itemId && item.kind === 'tool')
+  if (index < 0) {
+    return appendItem(state, {
+      id: data.itemId, kind: 'tool', name: data.name, title: data.title, status,
+      input: data.input, output: data.output, error: data.error, exitCode: data.exitCode,
+      durationMs: data.durationMs, filePath: data.filePath, additions: data.additions, deletions: data.deletions,
+    })
+  }
+  const items = state.items.slice()
+  items[index] = {
+    ...items[index], name: data.name ?? items[index].name, title: data.title ?? items[index].title,
+    status, input: data.input ?? items[index].input, output: data.output ?? items[index].output,
+    error: data.error, exitCode: data.exitCode, durationMs: data.durationMs,
+    filePath: data.filePath ?? items[index].filePath,
+    additions: data.additions ?? items[index].additions,
+    deletions: data.deletions ?? items[index].deletions,
+    diff: data.diff ?? items[index].diff,
+  }
+  return {...state, items}
+}
+
+function upsertItem(state: AgentChatState, item: AgentChatItem): AgentChatState {
+  const index = state.items.findIndex((current) => current.id === item.id)
+  if (index < 0) {
+    return appendItem(state, item)
+  }
+  const items = state.items.slice()
+  items[index] = {...items[index], ...item}
+  return {...state, items}
+}
+
+function appendItem(state: AgentChatState, item: AgentChatItem, extra: Partial<AgentChatState> = {}): AgentChatState {
+  return {...state, ...extra, items: [...state.items, item]}
+}
+
+function normalizeMode(mode: unknown): AgentChatPermissionMode {
+  return mode === 'approval' ? 'approval' : 'bypass'
+}
+
+export function agentErrorMessage(agent: AgentKind, message: string): string {
+  if (agent === 'codex' && /Upstream gateway error|stream disconnected before completion/i.test(message)) {
+    return `${message}\n\n提示：这是 Codex 上游模型网关返回的错误，不是聊天记录加载失败。可以重新发送，或用 /model 切换到其他模型后再试。`
+  }
+  return message
+}

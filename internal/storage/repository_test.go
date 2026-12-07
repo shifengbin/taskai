@@ -2184,11 +2184,12 @@ func TestRepositoryAtomicallyPersistsTasksAndSettings(t *testing.T) {
 			ExtraInfo:   []task.TaskExtraInfo{},
 		}},
 		Settings: settings.Settings{
-			WorkspaceRoot:    filepath.Join(t.TempDir(), "workspaces"),
-			GitScanDepth:     settings.DefaultGitScanDepth,
-			TaskTreeWidth:    420,
-			TerminalFontSize: settings.DefaultTerminalFontSize,
-			TerminalTheme:    settings.DefaultTerminalTheme(),
+			WorkspaceRoot:           filepath.Join(t.TempDir(), "workspaces"),
+			GitScanDepth:            settings.DefaultGitScanDepth,
+			TaskTreeWidth:           420,
+			TerminalFontSize:        settings.DefaultTerminalFontSize,
+			TerminalTheme:           settings.DefaultTerminalTheme(),
+			AgentChatPermissionMode: settings.DefaultAgentChatPermissionMode,
 		},
 	}
 
@@ -2289,11 +2290,12 @@ func TestRepositorySaveSettingsKeepsTaskWorkspaceSnapshot(t *testing.T) {
 		t.Fatalf("Save() error = %v", err)
 	}
 	nextSettings := settings.Settings{
-		WorkspaceRoot:    filepath.Join(t.TempDir(), "next-root"),
-		GitScanDepth:     settings.DefaultGitScanDepth,
-		TaskTreeWidth:    440,
-		TerminalFontSize: settings.DefaultTerminalFontSize,
-		TerminalTheme:    settings.DefaultTerminalTheme(),
+		WorkspaceRoot:           filepath.Join(t.TempDir(), "next-root"),
+		GitScanDepth:            settings.DefaultGitScanDepth,
+		TaskTreeWidth:           440,
+		TerminalFontSize:        settings.DefaultTerminalFontSize,
+		TerminalTheme:           settings.DefaultTerminalTheme(),
+		AgentChatPermissionMode: settings.DefaultAgentChatPermissionMode,
 	}
 
 	if _, err := repository.SaveSettings(nextSettings); err != nil {
@@ -2328,5 +2330,90 @@ func TestRepositorySaveSettingsKeepsTaskWorkspaceSnapshot(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.Settings, expectedSettings) {
 		t.Errorf("SaveSettings() Settings = %#v, want %#v", got.Settings, expectedSettings)
+	}
+}
+
+func TestRepositoryMigratesDetectedAgentCommandMenuItemsAndBacksUp(t *testing.T) {
+	dataPath := filepath.Join(t.TempDir(), "state.json")
+	defaultSettings := settings.Default(t.TempDir())
+	data := Data{Tasks: []task.Task{}, Settings: defaultSettings}
+	data.Settings.TaskMenuItems = append(data.Settings.TaskMenuItems,
+		settings.TaskMenuItem{
+			ID: settings.TaskMenuItemDetectedCodexID, Kind: settings.TaskMenuItemKindCommand,
+			Name: "codex", Command: settings.AgentKindCodex, Arguments: []string{"--yolo"}, ShowTerminal: true,
+		},
+		settings.TaskMenuItem{
+			ID: settings.TaskMenuItemDetectedClaudeID, Kind: settings.TaskMenuItemKindCommand,
+			Name: "claude", Command: settings.AgentKindClaude, Arguments: []string{"--dangerously-skip-permissions"}, ShowTerminal: true,
+		},
+	)
+	contents, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent() error = %v", err)
+	}
+	if err := os.WriteFile(dataPath, contents, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	loaded, err := New(dataPath, defaultSettings).Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	for _, item := range loaded.Settings.TaskMenuItems {
+		switch item.ID {
+		case settings.TaskMenuItemDetectedCodexID:
+			if item.Kind != settings.TaskMenuItemKindAgentChat || item.Agent != settings.AgentKindCodex || item.Command != "" || item.ShowTerminal {
+				t.Fatalf("Codex 迁移后的菜单项 = %#v", item)
+			}
+		case settings.TaskMenuItemDetectedClaudeID:
+			if item.Kind != settings.TaskMenuItemKindAgentChat || item.Agent != settings.AgentKindClaude {
+				t.Fatalf("Claude 迁移后的菜单项 = %#v", item)
+			}
+		}
+	}
+	backups, err := filepath.Glob(dataPath + ".pre-agent-chat-*.bak")
+	if err != nil {
+		t.Fatalf("Glob() error = %v", err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("迁移备份文件 = %#v，期望 1 个", backups)
+	}
+	backupContents, err := os.ReadFile(backups[0])
+	if err != nil {
+		t.Fatalf("ReadFile(backup) error = %v", err)
+	}
+	if !strings.Contains(string(backupContents), `"--yolo"`) {
+		t.Fatalf("备份文件不包含迁移前内容")
+	}
+}
+
+func TestRepositoryNormalizesAgentChatPermissionMode(t *testing.T) {
+	dataPath := filepath.Join(t.TempDir(), "state.json")
+	defaults := settings.Default(t.TempDir())
+	defaults.AgentChatPermissionMode = "invalid"
+	repository := New(dataPath, defaults)
+
+	loaded, err := repository.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if loaded.Settings.AgentChatPermissionMode != settings.AgentChatPermissionModeBypass {
+		t.Fatalf("非法权限模式 = %q，期望 bypass", loaded.Settings.AgentChatPermissionMode)
+	}
+
+	loaded.Settings.AgentChatPermissionMode = settings.AgentChatPermissionModeApproval
+	saved, err := repository.SaveSettings(loaded.Settings)
+	if err != nil {
+		t.Fatalf("SaveSettings() error = %v", err)
+	}
+	if saved.AgentChatPermissionMode != settings.AgentChatPermissionModeApproval {
+		t.Fatalf("保存后的权限模式 = %q", saved.AgentChatPermissionMode)
+	}
+	reloaded, err := repository.Load()
+	if err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+	if reloaded.Settings.AgentChatPermissionMode != settings.AgentChatPermissionModeApproval {
+		t.Fatalf("重载后的权限模式 = %q", reloaded.Settings.AgentChatPermissionMode)
 	}
 }

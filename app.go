@@ -16,6 +16,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"taskai/internal/agent"
 	"taskai/internal/appdata"
 	"taskai/internal/application"
 	"taskai/internal/backgroundprocess"
@@ -49,35 +50,57 @@ type App struct {
 	startupReady     chan struct{}
 	startupReadyOnce sync.Once
 
-	repository             *storage.Repository
-	tasks                  *lifecycle.Service
-	terminals              *terminal.Manager
-	realtime               *realtime.Service
-	statusHTTP             *realtime.HTTPServer
-	directoryOpener        func(string) error
-	directorySelector      func(context.Context) (string, error)
-	homeDirectory          func() (string, error)
-	commandRunner          func(string, string, string, []string, []string) error
-	commandStarter         func(string, string, string, []string, []string) (commandWaiter, error)
-	scriptRunner           func(string, string, string, []string, []byte, []string) error
-	scriptStarter          func(string, string, string, []string, []byte, []string) (commandWaiter, error)
-	scriptErrorPublisher   func(string, string)
-	lifecycleCommandRunner *lifecycle.CommandChainRunner
-	repositoryGitService   *repositorygit.Service
-	windowMaximise         func(context.Context)
-	windowIsMaximised      func(context.Context) bool
-	agentCommandDetector   func() settings.DetectedAgentCommands
-	agentMenuSynchronizer  func(settings.DetectedAgentCommands) (settings.Settings, bool, error)
-	startupErrorPublisher  func(string)
-	updaterService         updateService
-	updateLauncher         updater.Launcher
-	updateStatePublisher   func(updater.State)
-	gitLabDefaultsSaver    func(gitlab.ConnectionDefaults) (gitlab.ConnectionDefaults, error)
-	endingTasks            map[string]bool
+	repository              *storage.Repository
+	tasks                   *lifecycle.Service
+	terminals               *terminal.Manager
+	agents                  *agent.Manager
+	realtime                *realtime.Service
+	statusHTTP              *realtime.HTTPServer
+	directoryOpener         func(string) error
+	directorySelector       func(context.Context) (string, error)
+	agentAttachmentSelector func(context.Context) ([]string, error)
+	homeDirectory           func() (string, error)
+	commandRunner           func(string, string, string, []string, []string) error
+	commandStarter          func(string, string, string, []string, []string) (commandWaiter, error)
+	scriptRunner            func(string, string, string, []string, []byte, []string) error
+	scriptStarter           func(string, string, string, []string, []byte, []string) (commandWaiter, error)
+	scriptErrorPublisher    func(string, string)
+	lifecycleCommandRunner  *lifecycle.CommandChainRunner
+	repositoryGitService    *repositorygit.Service
+	windowMaximise          func(context.Context)
+	windowIsMaximised       func(context.Context) bool
+	agentCommandDetector    func() settings.DetectedAgentCommands
+	agentMenuSynchronizer   func(settings.DetectedAgentCommands) (settings.Settings, bool, error)
+	startupErrorPublisher   func(string)
+	updaterService          updateService
+	updateLauncher          updater.Launcher
+	updateStatePublisher    func(updater.State)
+	gitLabDefaultsSaver     func(gitlab.ConnectionDefaults) (gitlab.ConnectionDefaults, error)
+	endingTasks             map[string]bool
 }
 
 type commandWaiter interface {
 	Wait() error
+}
+
+// applicationTaskCloser closes both agent sessions and terminals before the
+// lifecycle service removes the task workspace.
+type taskSessionCloser interface {
+	CloseTask(taskID string) error
+}
+
+type applicationTaskCloser struct {
+	agents    taskSessionCloser
+	terminals taskSessionCloser
+}
+
+func (closer applicationTaskCloser) CloseTask(taskID string) error {
+	if closer.agents != nil {
+		if err := closer.agents.CloseTask(taskID); err != nil {
+			return fmt.Errorf("关闭代理会话失败: %w", err)
+		}
+	}
+	return closer.terminals.CloseTask(taskID)
 }
 
 type taskCommandInvocation struct {
@@ -115,6 +138,9 @@ func newApp(dataDirectory string) *App {
 		directorySelector: func(ctx context.Context) (string, error) {
 			return runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{Title: "选择任务目录"})
 		},
+		agentAttachmentSelector: func(ctx context.Context) ([]string, error) {
+			return runtime.OpenMultipleFilesDialog(ctx, runtime.OpenDialogOptions{Title: "选择代理聊天附件"})
+		},
 		homeDirectory:     os.UserHomeDir,
 		commandRunner:     runTaskCommand,
 		commandStarter:    startTaskCommand,
@@ -135,7 +161,8 @@ func newApp(dataDirectory string) *App {
 		},
 	})
 	app.terminals = terminal.NewManager(terminal.NewBackend(), app.publishTerminalEvent)
-	app.tasks = lifecycle.New(repository, app.terminals, time.Now)
+	app.agents = agent.NewManager(app.publishAgentEvent)
+	app.tasks = lifecycle.New(repository, applicationTaskCloser{agents: app.agents, terminals: app.terminals}, time.Now)
 	app.lifecycleCommandRunner = lifecycle.NewCommandChainRunner(lifecycle.NewShellCommandExecutor())
 	app.repositoryGitService = repositorygit.NewService()
 	app.scriptErrorPublisher = app.publishTaskScriptError
@@ -154,6 +181,7 @@ func defaultDataDirectory() string {
 
 func (app *App) startup(ctx context.Context) {
 	defer app.signalStartupReady()
+	agent.CleanupStaleAttachmentDirectories()
 	app.mu.Lock()
 	app.ctx = ctx
 	app.mu.Unlock()
@@ -195,6 +223,7 @@ func (app *App) shutdown(context.Context) {
 		app.updaterService.Stop()
 	}
 	_ = app.statusHTTP.Close()
+	_ = app.agents.CloseAll()
 	_ = app.terminals.CloseAll()
 }
 
@@ -1221,6 +1250,104 @@ func (app *App) ExecuteTaskMenuCommand(taskID, itemID string, columns, rows uint
 	return application.TaskMenuCommandResult{}, nil
 }
 
+func (app *App) StartAgentChat(taskID, agentKind string) (agent.SessionInfo, error) {
+	_, directory, _, err := app.taskOperationContext(taskID)
+	if err != nil {
+		return agent.SessionInfo{}, err
+	}
+	current, err := app.GetSettings()
+	if err != nil {
+		return agent.SessionInfo{}, err
+	}
+	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode)
+}
+
+func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef string) (agent.SessionInfo, error) {
+	_, directory, _, err := app.taskOperationContext(taskID)
+	if err != nil {
+		return agent.SessionInfo{}, err
+	}
+	current, err := app.GetSettings()
+	if err != nil {
+		return agent.SessionInfo{}, err
+	}
+	return app.agents.Resume(taskID, directory, agentKind, current.AgentChatPermissionMode, sessionRef)
+}
+
+func (app *App) GetAgentSession(taskID, sessionID string) (agent.SessionInfo, error) {
+	info, found := app.agents.Get(taskID, sessionID)
+	if !found {
+		return agent.SessionInfo{}, fmt.Errorf("代理会话不存在")
+	}
+	return info, nil
+}
+
+func (app *App) SendAgentMessage(taskID, sessionID string, parts []agent.InputPart) error {
+	return app.agents.Send(taskID, sessionID, parts)
+}
+
+// SteerAgentMessage 把消息直接附加到正在执行的回合；会话空闲时按普通消息发送。
+func (app *App) SteerAgentMessage(taskID, sessionID string, parts []agent.InputPart) error {
+	return app.agents.Steer(taskID, sessionID, parts)
+}
+
+func (app *App) InterruptAgentTurn(taskID, sessionID string) error {
+	return app.agents.Interrupt(taskID, sessionID)
+}
+
+func (app *App) SetAgentPermissionMode(taskID, sessionID, mode string) error {
+	parsed := settings.AgentChatPermissionMode(mode)
+	switch parsed {
+	case settings.AgentChatPermissionModeBypass, settings.AgentChatPermissionModeApproval:
+	default:
+		return fmt.Errorf("不支持的代理权限模式: %q", mode)
+	}
+	return app.agents.SetMode(taskID, sessionID, parsed)
+}
+
+func (app *App) SetAgentModel(taskID, sessionID, model string) error {
+	return app.agents.SetModel(taskID, sessionID, model)
+}
+
+func (app *App) RespondAgentApproval(taskID, sessionID, requestID, decision string) error {
+	return app.agents.RespondApproval(taskID, sessionID, requestID, agent.ApprovalDecision(decision))
+}
+
+func (app *App) AnswerAgentQuestion(taskID, sessionID, requestID string, answers []agent.QuestionAnswer) error {
+	return app.agents.AnswerQuestion(taskID, sessionID, requestID, answers)
+}
+
+func (app *App) CloseAgentChat(taskID, sessionID string) error {
+	return app.agents.Close(taskID, sessionID)
+}
+
+func (app *App) SelectAgentAttachments(taskID, sessionID string) ([]agent.Attachment, error) {
+	paths, err := app.agentAttachmentSelector(app.applicationContext())
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return []agent.Attachment{}, nil
+	}
+	return app.agents.AddAttachments(taskID, sessionID, paths)
+}
+
+func (app *App) AddAgentAttachmentPaths(taskID, sessionID string, paths []string) ([]agent.Attachment, error) {
+	return app.agents.AddAttachments(taskID, sessionID, paths)
+}
+
+func (app *App) AddAgentAttachmentData(taskID, sessionID, name, mediaType, data string) ([]agent.Attachment, error) {
+	return app.agents.AddAttachmentData(taskID, sessionID, name, mediaType, data)
+}
+
+func (app *App) RemoveAgentAttachment(taskID, sessionID, attachmentID string) error {
+	return app.agents.RemoveAttachment(taskID, sessionID, attachmentID)
+}
+
+func (app *App) CompactAgentChat(taskID, sessionID string) error {
+	return app.agents.Compact(taskID, sessionID)
+}
+
 func (app *App) OpenTaskFolder(taskID string) error {
 	_, directory, _, err := app.taskOperationContext(taskID)
 	if err != nil {
@@ -1325,6 +1452,9 @@ func (app *App) HasRunningTasks() bool {
 
 // PrepareQuit closes only live PTY sessions. It intentionally preserves task status and workspaces.
 func (app *App) PrepareQuit() error {
+	if err := app.agents.CloseAll(); err != nil {
+		return err
+	}
 	if err := app.terminals.CloseAll(); err != nil {
 		return err
 	}
@@ -1538,6 +1668,15 @@ func (app *App) publishTerminalEvent(event terminal.Event) {
 	app.mu.RUnlock()
 	if ctx != nil {
 		runtime.EventsEmit(ctx, "task-terminal:event", event)
+	}
+}
+
+func (app *App) publishAgentEvent(event agent.Event) {
+	app.mu.RLock()
+	ctx := app.ctx
+	app.mu.RUnlock()
+	if ctx != nil {
+		runtime.EventsEmit(ctx, "task-agent:event", event)
 	}
 }
 

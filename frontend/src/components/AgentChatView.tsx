@@ -1,0 +1,1281 @@
+import {useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import {AlertCircle, Bot, Check, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
+import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
+
+import type {AgentAttachment, AgentChatItem, AgentChatState, AgentCommand, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
+import type {AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
+import type {AgentHistoryRecord} from '../agent-history'
+import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
+import {
+  Button as SnapButton,
+  Checkbox as SnapCheckbox,
+  Dialog as SnapDialog,
+  DialogContent as SnapDialogContent,
+  DialogFooter as SnapDialogFooter,
+  DialogHeader as SnapDialogHeader,
+  DialogTitle as SnapDialogTitle,
+  IconButton,
+  Popover as SnapPopover,
+  PopoverContent as SnapPopoverContent,
+  PopoverTrigger as SnapPopoverTrigger,
+  Textarea as SnapTextarea,
+  cn,
+} from './ui'
+
+interface AgentChatViewProps {
+  session: AgentSessionRecord
+  chat: AgentChatState
+  queuedMessages: QueuedAgentMessage[]
+  onSend(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
+  onQueue(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
+  onEditQueued(messageID: string, text: string): void
+  onRemoveQueued(messageID: string): void
+  onSteerQueued(messageID: string): void
+  onStop(): void
+  onNewSession(): void
+  onClose(): void
+  onSetMode(mode: AgentChatPermissionMode): void
+  onRespondApproval(requestId: string, decision: string): void
+  onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
+  onSelectAttachments(): Promise<AgentAttachment[]>
+  onAddAttachmentPaths(paths: string[]): Promise<AgentAttachment[]>
+  onAddAttachmentData(name: string, mediaType: string, data: string): Promise<AgentAttachment[]>
+  onRemoveAttachment(attachmentId: string): void
+  onCompact(): void
+  onSetModel(model: string): void
+  histories: AgentHistoryRecord[]
+  onRestoreHistory(history: AgentHistoryRecord): void
+  onClearChat(): void
+  onRetryLastMessage(): void
+  notes?: TerminalNote[]
+  noteTemplate?: TerminalNoteTemplate
+  clearNotesAfterAction?: boolean
+  onAddNote?(note: TerminalNote): void
+  onClearNotes?(): void
+  onClearNotesAfterActionChange?(clearAfterAction: boolean): void
+}
+
+export function AgentChatView({
+  session,
+  chat,
+  queuedMessages,
+  onSend,
+  onQueue,
+  onEditQueued,
+  onRemoveQueued,
+  onSteerQueued,
+  onStop,
+  onNewSession,
+  onClose,
+  onSetMode,
+  onRespondApproval,
+  onAnswerQuestion,
+  onSelectAttachments,
+  onAddAttachmentPaths,
+  onAddAttachmentData,
+  onRemoveAttachment,
+  onCompact,
+  onSetModel,
+  histories,
+  onRestoreHistory,
+  onClearChat,
+  onRetryLastMessage,
+  notes = [],
+  noteTemplate = defaultTerminalNoteTemplate,
+  clearNotesAfterAction = true,
+  onAddNote = () => {},
+  onClearNotes = () => {},
+  onClearNotesAfterActionChange = () => {},
+}: AgentChatViewProps) {
+  const [input, setInput] = useState('')
+  const [attachments, setAttachments] = useState<AgentAttachment[]>([])
+  const [paletteIndex, setPaletteIndex] = useState(0)
+  const [paletteDismissed, setPaletteDismissed] = useState(false)
+  const [showJump, setShowJump] = useState(false)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const composingRef = useRef(false)
+  const atBottomRef = useRef(true)
+  const addPathsRef = useRef(onAddAttachmentPaths)
+  const [notesPanelOpen, setNotesPanelOpen] = useState(false)
+  const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
+  const [noteDialogOpen, setNoteDialogOpen] = useState(false)
+  const [noteText, setNoteText] = useState('')
+  const [modelDialogOpen, setModelDialogOpen] = useState(false)
+  const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
+
+  useEffect(() => {
+    addPathsRef.current = onAddAttachmentPaths
+  }, [onAddAttachmentPaths])
+
+  useEffect(() => {
+    if (typeof OnFileDrop !== 'function') {
+      return
+    }
+    OnFileDrop((_x, _y, paths) => {
+      if (!paths || paths.length === 0) {
+        return
+      }
+      void addPathsRef.current(paths)
+        .then((added) => setAttachments((current) => [...current, ...added]))
+        .catch(() => {})
+    }, true)
+    return () => OnFileDropOff()
+  }, [])
+
+  useEffect(() => {
+    setPaletteIndex(0)
+    setPaletteDismissed(false)
+  }, [input])
+
+  // 输入框随内容自动增高，最多显示 10 行，超过后在框内滚动。
+  useEffect(() => {
+    const textarea = inputRef.current
+    if (!textarea) {
+      return
+    }
+    textarea.style.height = 'auto'
+    const computed = window.getComputedStyle(textarea)
+    const lineHeight = parseFloat(computed.lineHeight) || 20
+    const padding = (parseFloat(computed.paddingTop) || 0) + (parseFloat(computed.paddingBottom) || 0)
+    const border = (parseFloat(computed.borderTopWidth) || 0) + (parseFloat(computed.borderBottomWidth) || 0)
+    const maxHeight = lineHeight * 10 + padding + border
+    textarea.style.height = `${Math.min(textarea.scrollHeight + border, maxHeight)}px`
+    textarea.style.overflowY = textarea.scrollHeight + border > maxHeight ? 'auto' : 'hidden'
+  }, [input])
+
+  useEffect(() => {
+    if (atBottomRef.current) {
+      scrollToBottom()
+    }
+  }, [chat.items])
+
+  const paletteItems = useMemo(() => {
+    const appCommands: AgentCommand[] = [
+      {name: 'resume', description: '恢复历史会话', kind: 'command'},
+      {name: 'clear', description: '清空当前对话', kind: 'command'},
+    ]
+    if ((session.models?.length ?? 0) > 0) {
+      appCommands.push({name: 'model', description: '切换模型', kind: 'command'})
+    }
+    return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
+  }, [session.commands, session.skills, session.models])
+  const sessionTitle = session.alias?.trim() || session.title?.trim() || (session.agent === 'codex' ? 'Codex 聊天' : 'Claude 聊天')
+  const activity = workingActivity(session, chat)
+  const slashToken = slashQuery(input)
+  const paletteOpen = slashToken !== undefined && !paletteDismissed
+  const filteredPalette = slashToken !== undefined && paletteOpen
+    ? paletteItems.filter((item) => item.name.toLocaleLowerCase().includes(slashToken.toLocaleLowerCase()))
+    : []
+
+  const scrollToBottom = () => {
+    const element = scrollRef.current
+    if (element) {
+      element.scrollTop = element.scrollHeight
+    }
+  }
+
+  const handleScroll = () => {
+    const element = scrollRef.current
+    if (!element) {
+      return
+    }
+    const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 48
+    atBottomRef.current = atBottom
+    setShowJump(!atBottom)
+    setSelectionNote(undefined)
+  }
+
+  const captureSelection = () => {
+    const element = scrollRef.current
+    const selection = window.getSelection()
+    const original = selection?.toString().trim() ?? ''
+    if (!element || !selection || selection.rangeCount === 0 || !original) {
+      setSelectionNote(undefined)
+      return
+    }
+    const rect = selection.getRangeAt(0).getBoundingClientRect()
+    if (rect.width === 0 && rect.height === 0) {
+      setSelectionNote(undefined)
+      return
+    }
+    setSelectionNote({
+      original,
+      left: Math.min(Math.max(rect.left + 8, 8), Math.max(8, window.innerWidth - 48)),
+      top: Math.min(Math.max(rect.bottom + 8, 8), Math.max(8, window.innerHeight - 48)),
+    })
+  }
+
+  const closeNoteDialog = () => {
+    setNoteDialogOpen(false)
+    setNoteText('')
+    setSelectionNote(undefined)
+    window.getSelection()?.removeAllRanges()
+  }
+
+  const saveNote = () => {
+    if (!selectionNote || !noteText.trim()) {
+      return
+    }
+    onAddNote({original: selectionNote.original, note: noteText})
+    closeNoteDialog()
+  }
+
+  const completeNotesAction = () => {
+    if (clearNotesAfterAction) {
+      onClearNotes()
+    }
+    setNotesPanelOpen(false)
+  }
+
+  const copyNotes = async () => {
+    try {
+      await ClipboardSetText(formatTerminalNotes(notes, noteTemplate))
+    } finally {
+      completeNotesAction()
+    }
+  }
+
+  const insertNotesToInput = () => {
+    if (notes.length === 0 || session.state === 'starting' || session.state === 'exited') {
+      return
+    }
+    insertTextAtCursor(formatTerminalNotes(notes, noteTemplate).trim())
+    completeNotesAction()
+  }
+
+  const selectPaletteItem = (item: AgentCommand) => {
+    const token = slashToken ?? ''
+    const rest = input.slice(1 + token.length)
+    setInput(`/${item.name} ${rest.trimStart()}`)
+    setPaletteDismissed(true)
+  }
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || composingRef.current) {
+      return
+    }
+    if (paletteOpen && filteredPalette.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        setPaletteIndex((current) => (current + 1) % filteredPalette.length)
+        return
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        setPaletteIndex((current) => (current - 1 + filteredPalette.length) % filteredPalette.length)
+        return
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault()
+        selectPaletteItem(filteredPalette[Math.min(paletteIndex, filteredPalette.length - 1)])
+        return
+      }
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        selectPaletteItem(filteredPalette[Math.min(paletteIndex, filteredPalette.length - 1)])
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setPaletteDismissed(true)
+        return
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      sendMessage()
+    }
+  }
+
+  /** 按当前输入构造发送给代理的内容部分。 */
+  const composeParts = (text: string, commandMatch: RegExpExecArray | null): AgentInputPart[] => {
+    const parts: AgentInputPart[] = []
+    if (commandMatch && session.agent === 'codex') {
+      const skill = (session.skills ?? []).find((item) => item.name === commandMatch[1])
+      if (skill) {
+        parts.push({type: 'skill', name: skill.name, path: skill.path})
+        const rest = (commandMatch[2] ?? '').trim()
+        if (rest) {
+          parts.push({type: 'text', text: rest})
+        }
+        for (const attachment of attachments) {
+          parts.push({type: 'attachment', attachmentId: attachment.id})
+        }
+        return parts
+      }
+    }
+    if (text) {
+      parts.push({type: 'text', text})
+    }
+    for (const attachment of attachments) {
+      parts.push({type: 'attachment', attachmentId: attachment.id})
+    }
+    return parts
+  }
+
+  const sendMessage = () => {
+    if (session.state === 'starting' || session.state === 'exited') {
+      return
+    }
+    const text = input.trim()
+    if (!text && attachments.length === 0) {
+      return
+    }
+    const commandMatch = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text)
+    if (commandMatch && isAppLevelCommand(session.agent, commandMatch[1])) {
+      // 应用级命令只在空闲时执行，执行中不进入队列。
+      if (session.state !== 'idle') {
+        return
+      }
+      const name = commandMatch[1]
+      if (name === 'resume') {
+        setResumeDialogOpen(true)
+        setInput('')
+        return
+      }
+      if (name === 'model') {
+        setModelDialogOpen(true)
+        setInput('')
+        return
+      }
+      if (name === 'clear') {
+        if (session.agent === 'claude') {
+          onSend([{type: 'text', text: '/clear'}], '/clear', [])
+          onClearChat()
+        } else {
+          onNewSession()
+        }
+        setInput('')
+        setAttachments([])
+        return
+      }
+      if (name === 'new') {
+        onNewSession()
+        setInput('')
+        setAttachments([])
+        return
+      }
+      if (name === 'compact') {
+        onCompact()
+        setInput('')
+        return
+      }
+      if (name === 'stop') {
+        onStop()
+        setInput('')
+        return
+      }
+    }
+    const parts = composeParts(text, commandMatch)
+    if (session.state === 'working') {
+      onQueue(parts, text, attachments)
+    } else {
+      onSend(parts, text || '（附件）', attachments)
+    }
+    setInput('')
+    setAttachments([])
+  }
+
+  const selectAttachments = () => {
+    void onSelectAttachments()
+      .then((added) => setAttachments((current) => [...current, ...added]))
+      .catch(() => {})
+  }
+
+  const removeAttachment = (attachment: AgentAttachment) => {
+    onRemoveAttachment(attachment.id)
+    setAttachments((current) => current.filter((item) => item.id !== attachment.id))
+  }
+
+  const addFiles = async (files: File[]) => {
+    const added: AgentAttachment[] = []
+    for (const file of files) {
+      const path = (file as File & {path?: string}).path
+      if (path) {
+        try {
+          added.push(...await onAddAttachmentPaths([path]))
+        } catch {
+          // The backend reports rejected attachments through the agent event stream.
+        }
+        continue
+      }
+      try {
+        const dataURL = await readFileAsDataURL(file)
+        const comma = dataURL.indexOf(',')
+        if (comma < 0) {
+          continue
+        }
+        added.push(...await onAddAttachmentData(file.name || '粘贴的附件', file.type || 'application/octet-stream', dataURL.slice(comma + 1)))
+      } catch {
+        // The backend reports rejected attachments through the agent event stream.
+      }
+    }
+    if (added.length > 0) {
+      setAttachments((current) => [...current, ...added])
+    }
+  }
+
+  const addPaths = async (paths: string[]) => {
+    if (paths.length === 0) {
+      return
+    }
+    try {
+      const added = await onAddAttachmentPaths(paths)
+      if (added.length > 0) {
+        setAttachments((current) => [...current, ...added])
+      }
+    } catch {
+      // The backend reports rejected attachments through the agent event stream.
+    }
+  }
+
+  const insertTextAtCursor = (text: string) => {
+    const textarea = inputRef.current
+    if (!textarea) {
+      setInput((current) => current + text)
+      return
+    }
+    const start = textarea.selectionStart ?? textarea.value.length
+    const end = textarea.selectionEnd ?? start
+    setInput((current) => current.slice(0, start) + text + current.slice(end))
+    requestAnimationFrame(() => {
+      textarea.focus()
+      const position = start + text.length
+      textarea.setSelectionRange(position, position)
+    })
+  }
+
+  const handlePaste = (event: React.ClipboardEvent<HTMLElement>) => {
+    const target = event.target
+    if ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) && target !== inputRef.current) {
+      return
+    }
+    const files = Array.from(event.clipboardData?.files ?? [])
+    if (files.length === 0) {
+      for (const item of Array.from(event.clipboardData?.items ?? [])) {
+        if (item.kind !== 'file') {
+          continue
+        }
+        const file = item.getAsFile()
+        if (file) {
+          files.push(file)
+        }
+      }
+    }
+    if (files.length > 0) {
+      event.preventDefault()
+      void addFiles(files)
+      return
+    }
+
+    const eventURI = event.clipboardData?.getData('text/uri-list') ?? ''
+    const eventText = event.clipboardData?.getData('text/plain') ?? ''
+    event.preventDefault()
+    void (async () => {
+      let nativeText = ''
+      try {
+        nativeText = await ClipboardGetText()
+      } catch {
+        // Native clipboard is unavailable in browser development.
+      }
+      for (const candidate of [eventURI, eventText, nativeText]) {
+        const paths = pathsFromClipboardText(candidate)
+        if (paths.length > 0) {
+          await addPaths(paths)
+          return
+        }
+      }
+      const inserted = eventText || nativeText
+      if (inserted) {
+        insertTextAtCursor(inserted)
+      }
+    })()
+  }
+
+  return (
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-snap-surface text-snap-ink" data-testid="agent-chat-view" style={{'--wails-drop-target': 'drop'} as CSSProperties} onPaste={handlePaste}>
+      <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
+        <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
+        <div className="min-w-0 flex-1">
+          <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
+          <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}{session.model ? ` · ${session.model}` : ''}</span>
+        </div>
+        <select
+          aria-label="代理权限模式"
+          className="rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink"
+          value={session.mode}
+          onChange={(event) => onSetMode(event.target.value === 'approval' ? 'approval' : 'bypass')}
+        >
+          <option value="bypass">跳过权限</option>
+          <option value="approval">需要审批</option>
+        </select>
+        <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
+          <SnapPopoverTrigger asChild>
+            <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
+              <MessageSquarePlus className="h-4 w-4"/>
+              {notes.length > 0 && <span aria-hidden className="absolute -right-1 -top-1 min-w-4 rounded-full bg-snap-cobalt px-1 text-[10px] font-bold leading-4 text-snap-surface">{notes.length}</span>}
+            </IconButton>
+          </SnapPopoverTrigger>
+          <SnapPopoverContent align="end" className="w-96 p-3">
+            <div className="grid gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-display text-sm font-bold text-snap-ink">对话备注</span>
+                <span className="text-xs text-snap-muted">{notes.length} 条</span>
+              </div>
+              {notes.length === 0 ? <p className="py-3 text-sm text-snap-muted">还没有备注。选中聊天内容后点出现的备注按钮。</p> : <div className="grid max-h-64 gap-2 overflow-y-auto pr-1">
+                {notes.map((note, index) => <div key={`${note.original}-${note.note}-${index}`} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm">
+                  <p className="whitespace-pre-wrap break-words text-snap-ink">原文：{note.original}</p>
+                  <p className="whitespace-pre-wrap break-words text-snap-muted">备注：{note.note}</p>
+                </div>)}
+              </div>}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs font-bold text-snap-ink">
+                  <SnapCheckbox id={`agent-note-clear-${session.id}`} checked={clearNotesAfterAction} onCheckedChange={(checked) => onClearNotesAfterActionChange(checked === true)}/>
+                  <span>操作后清空</span>
+                </label>
+                <SnapButton variant="secondary" size="sm" disabled={notes.length === 0} onClick={() => void copyNotes()}><ClipboardCopy className="h-4 w-4"/>复制</SnapButton>
+                <SnapButton variant="primary" size="sm" disabled={notes.length === 0 || session.state === 'starting' || session.state === 'exited'} onClick={insertNotesToInput}><TextCursorInput className="h-4 w-4"/>填入输入框</SnapButton>
+              </div>
+            </div>
+          </SnapPopoverContent>
+        </SnapPopover>
+        {session.sessionRef && (
+          <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void ClipboardSetText(session.sessionRef ?? '')}>
+            <Copy className="h-4 w-4"/>
+          </IconButton>
+        )}
+        <IconButton title="关闭会话" aria-label="关闭会话" size="sm" onClick={onClose}>
+          <X className="h-4 w-4"/>
+        </IconButton>
+      </div>
+      {session.agent === 'codex' && session.mode === 'approval' && (
+        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
+      )}
+      {(session.agent === 'codex' && session.mode === 'approval') && (
+        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
+      )}
+
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onMouseDown={() => setSelectionNote(undefined)}
+        onMouseUp={() => requestAnimationFrame(captureSelection)}
+        onKeyUp={() => requestAnimationFrame(captureSelection)}
+        className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
+        data-testid="agent-chat-timeline"
+      >
+        {chat.items.length === 0 && (
+          <div className="flex h-full items-center justify-center text-sm text-snap-muted">
+            输入消息开始与 {session.agent === 'codex' ? 'Codex' : 'Claude'} 对话
+          </div>
+        )}
+        <div className="grid min-w-0 gap-3">
+          {chat.items.map((item) => (
+            <ChatItemView
+              key={item.id}
+              item={item}
+              onRespondApproval={onRespondApproval}
+              onAnswerQuestion={onAnswerQuestion}
+              onRetryLastMessage={onRetryLastMessage}
+            />
+          ))}
+        </div>
+        {showJump && (
+          <button
+            type="button"
+            onClick={() => {
+              atBottomRef.current = true
+              scrollToBottom()
+              setShowJump(false)
+            }}
+            className="sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap"
+          >
+            回到底部
+          </button>
+        )}
+      </div>
+
+      {selectionNote && (
+        <IconButton
+          aria-label="添加备注"
+          title="添加备注"
+          className="fixed z-40 h-8 w-8 border-snap-cobalt bg-snap-overlay text-snap-cobalt shadow-snap"
+          style={{left: selectionNote.left, top: selectionNote.top}}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => setNoteDialogOpen(true)}
+        >
+          <MessageSquarePlus className="h-4 w-4"/>
+        </IconButton>
+      )}
+
+      <div className="relative border-t-2 border-snap-outline p-3">
+        {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
+          <div
+            className={cn('absolute bottom-full left-0 right-0 z-20 mb-2 flex min-w-0 items-center gap-2 border-y border-snap-outline/40 bg-snap-surface px-3 py-1 text-xs', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
+            data-testid="agent-working-status"
+          >
+            {session.status === 'question' ? (
+              <span className="shrink-0 font-bold">
+                {chat.items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
+              </span>
+            ) : (
+              <>
+                <span className="agent-thinking-dots" aria-hidden><span/><span/><span/></span>
+                <span className="min-w-0 truncate">{activity}</span>
+              </>
+            )}
+          </div>
+        )}
+        {attachments.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-2">
+            {attachments.map((attachment) => (
+              <div key={attachment.id} data-testid={`agent-attachment-${attachment.id}`} className="flex max-w-full items-center gap-2 rounded-snap border border-snap-outline px-2 py-1 text-xs">
+                {attachment.previewDataUrl ? (
+                  <img src={attachment.previewDataUrl} alt={attachment.name} className="h-8 w-8 rounded object-cover"/>
+                ) : (
+                  <FileText className="h-4 w-4 text-snap-muted"/>
+                )}
+                <span className="max-w-[180px] truncate">{attachment.name}</span>
+                <button type="button" aria-label={`移除附件 ${attachment.name}`} className="text-snap-muted hover:text-snap-ink" onClick={() => removeAttachment(attachment)}>
+                  <X className="h-3.5 w-3.5"/>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {queuedMessages.length > 0 && (
+          <div className="mb-2 grid gap-1" data-testid="agent-message-queue">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-snap-muted">
+              <span>待发送队列（{queuedMessages.length}）</span>
+              <span className="font-normal">回合结束后自动发送</span>
+            </div>
+            {queuedMessages.map((message) => (
+              <QueuedMessageRow key={message.id} message={message} onEdit={onEditQueued} onRemove={onRemoveQueued} onSteer={onSteerQueued}/>
+            ))}
+          </div>
+        )}
+
+        {paletteOpen && filteredPalette.length > 0 && (
+          <div className="absolute bottom-full left-3 right-3 z-30 mb-2 max-h-48 overflow-y-auto rounded-snap border-2 border-snap-outline bg-snap-surface shadow-snap" data-testid="agent-command-palette">
+            {filteredPalette.map((item, index) => (
+              <button
+                key={`${item.kind}-${item.name}`}
+                type="button"
+                aria-selected={index === paletteIndex}
+                onMouseEnter={() => setPaletteIndex(index)}
+                onMouseDown={(event) => {
+                  event.preventDefault()
+                  selectPaletteItem(item)
+                }}
+                className={cn(
+                  'flex w-full items-center gap-2 border-l-4 px-3 py-2 text-left text-sm',
+                  index === paletteIndex ? 'border-snap-cobalt bg-snap-cobalt/15' : 'border-transparent hover:bg-snap-surface-2',
+                )}
+              >
+                <span className="font-mono font-bold">/{item.name}</span>
+                <span className="min-w-0 flex-1 truncate text-xs text-snap-muted">{item.description || item.argumentHint || ''}</span>
+                <span className="text-[10px] uppercase text-snap-muted">{item.kind === 'skill' ? 'skill' : '命令'}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-end gap-2">
+          <IconButton title="添加附件" aria-label="添加附件" size="sm" onClick={selectAttachments} disabled={session.state === 'exited'}>
+            <Paperclip className="h-4 w-4"/>
+          </IconButton>
+          <textarea
+            ref={inputRef}
+            aria-label="代理聊天输入框"
+            className="min-h-[40px] flex-1 resize-none rounded-snap border-2 border-snap-outline bg-snap-surface px-3 py-2 text-sm text-snap-ink outline-none focus:border-snap-cobalt"
+            rows={1}
+            value={input}
+            placeholder={session.state === 'starting' ? '会话正在启动…' : session.state === 'working' ? '代理执行中，回车加入队列' : '输入消息，/ 打开命令面板'}
+            disabled={session.state === 'starting' || session.state === 'exited'}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={handleKeyDown}
+            onCompositionStart={() => { composingRef.current = true }}
+            onCompositionEnd={() => { composingRef.current = false }}
+          />
+          {session.state === 'working' ? (
+            <>
+              <button type="button" aria-label="加入队列" title="加入队列，回合结束后自动发送" className="flex h-10 w-10 items-center justify-center rounded-snap border-2 border-snap-outline bg-snap-cobalt text-white disabled:opacity-40" disabled={!input.trim() && attachments.length === 0} onClick={sendMessage}>
+                <ListPlus className="h-4 w-4"/>
+              </button>
+              <button type="button" aria-label="停止代理回合" title="停止代理回合" className="flex h-10 w-10 items-center justify-center rounded-snap border-2 border-snap-outline bg-snap-surface text-snap-ink" onClick={onStop}>
+                <Square className="h-4 w-4"/>
+              </button>
+            </>
+          ) : (
+            <button type="button" aria-label="发送代理消息" title="发送代理消息" className="flex h-10 w-10 items-center justify-center rounded-snap border-2 border-snap-outline bg-snap-cobalt text-white disabled:opacity-40" disabled={session.state !== 'idle'} onClick={sendMessage}>
+              <Send className="h-4 w-4"/>
+            </button>
+          )}
+        </div>
+        {session.state === 'exited' && (
+          <div className="mt-2 flex items-center justify-between gap-2 text-xs text-snap-error">
+            <span>会话已退出。</span>
+            <button type="button" className="font-bold underline" onClick={onNewSession}>重新启动</button>
+          </div>
+        )}
+      </div>
+
+      <SnapDialog open={modelDialogOpen} onOpenChange={setModelDialogOpen}>
+        <SnapDialogContent>
+          <SnapDialogHeader>
+            <SnapDialogTitle>切换模型</SnapDialogTitle>
+          </SnapDialogHeader>
+          <div className="grid max-h-80 gap-1 overflow-y-auto">
+            {(session.models ?? []).length === 0 ? <p className="py-3 text-sm text-snap-muted">当前代理没有返回模型列表。</p> : (session.models ?? []).map((model) => {
+              const selected = model.value === session.model || model.resolvedModel === session.model
+              return (
+                <button
+                  key={model.value}
+                  type="button"
+                  onClick={() => {
+                    onSetModel(model.value)
+                    setModelDialogOpen(false)
+                  }}
+                  className={cn('flex items-center gap-2 rounded-snap border px-3 py-2 text-left text-sm', selected ? 'border-snap-cobalt bg-snap-cobalt/10' : 'border-snap-outline hover:bg-snap-surface-2')}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-bold text-snap-ink">{model.displayName || model.value}</span>
+                    {model.description && <span className="block truncate text-xs text-snap-muted">{model.description}</span>}
+                  </span>
+                  {selected && <Check className="h-4 w-4 shrink-0 text-snap-cobalt"/>}
+                </button>
+              )
+            })}
+          </div>
+        </SnapDialogContent>
+      </SnapDialog>
+
+      <SnapDialog open={resumeDialogOpen} onOpenChange={setResumeDialogOpen}>
+        <SnapDialogContent>
+          <SnapDialogHeader>
+            <SnapDialogTitle>恢复历史会话</SnapDialogTitle>
+          </SnapDialogHeader>
+          <div className="grid max-h-80 gap-1 overflow-y-auto">
+            {histories.length === 0 ? <p className="py-3 text-sm text-snap-muted">暂无历史会话。</p> : histories.map((history) => (
+              <button
+                key={`${history.taskId}-${history.sessionRef}`}
+                type="button"
+                onClick={() => {
+                  onRestoreHistory(history)
+                  setResumeDialogOpen(false)
+                }}
+                className="flex items-center gap-2 rounded-snap border border-snap-outline px-3 py-2 text-left text-sm hover:bg-snap-surface-2"
+              >
+                <History className="h-4 w-4 shrink-0 text-snap-violet"/>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-bold text-snap-ink">{history.alias?.trim() || history.title?.trim() || agentLabel(history.agent)}</span>
+                  <span className="block truncate text-xs text-snap-muted">{agentLabel(history.agent)} · {history.updatedAt ? new Date(history.updatedAt).toLocaleString() : '历史会话'}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        </SnapDialogContent>
+      </SnapDialog>
+
+      <SnapDialog open={noteDialogOpen} onOpenChange={(open) => { if (!open) closeNoteDialog() }}>
+        <SnapDialogContent onPointerDown={(event) => event.stopPropagation()}>
+          <SnapDialogHeader>
+            <SnapDialogTitle>添加对话备注</SnapDialogTitle>
+          </SnapDialogHeader>
+          <div className="grid gap-2">
+            <span className="text-xs font-bold uppercase tracking-wide text-snap-muted">原文</span>
+            <pre className="max-h-40 max-w-full overflow-auto whitespace-pre-wrap rounded-snap border border-snap-outline bg-snap-surface p-3 font-mono text-sm text-snap-ink">{selectionNote?.original}</pre>
+            <SnapTextarea aria-label="备注内容" rows={4} placeholder="输入备注…" value={noteText} onChange={(event) => setNoteText(event.target.value)}/>
+          </div>
+          <SnapDialogFooter>
+            <SnapButton variant="secondary" onClick={closeNoteDialog}>取消</SnapButton>
+            <SnapButton variant="primary" disabled={!noteText.trim()} onClick={saveNote}>保存备注</SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
+    </div>
+  )
+}
+
+function QueuedMessageRow({message, onEdit, onRemove, onSteer}: {
+  message: QueuedAgentMessage
+  onEdit(messageID: string, text: string): void
+  onRemove(messageID: string): void
+  onSteer(messageID: string): void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(message.text)
+  useEffect(() => {
+    if (!editing) {
+      setDraft(message.text)
+    }
+  }, [message.text, editing])
+  const displayText = message.text || '（附件）'
+  return (
+    <div className="rounded-snap border border-snap-outline bg-snap-surface-2 px-2 py-1.5 text-xs" data-testid={`agent-queued-${message.id}`}>
+      {editing ? (
+        <div className="grid gap-1">
+          <SnapTextarea aria-label="编辑排队消息" rows={2} value={draft} onChange={(event) => setDraft(event.target.value)}/>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="font-bold text-snap-muted" onClick={() => { setDraft(message.text); setEditing(false) }}>取消</button>
+            <button type="button" className="font-bold text-snap-cobalt disabled:opacity-40" disabled={!draft.trim()} onClick={() => { onEdit(message.id, draft.trim()); setEditing(false) }}>保存</button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex min-w-0 items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="whitespace-pre-wrap break-words text-snap-ink">{displayText}</div>
+            {message.attachments.length > 0 && (
+              <div className="mt-1 truncate text-snap-muted">附件：{message.attachments.map((attachment) => attachment.name).join('、')}</div>
+            )}
+          </div>
+          <button type="button" aria-label={`立即发送排队消息 ${displayText}`} className="shrink-0 font-bold text-snap-violet" onClick={() => onSteer(message.id)}>立即发送</button>
+          <button type="button" aria-label={`编辑排队消息 ${displayText}`} className="shrink-0 font-bold text-snap-cobalt" onClick={() => { setDraft(message.text); setEditing(true) }}>编辑</button>
+          <button type="button" aria-label={`删除排队消息 ${displayText}`} className="shrink-0 text-snap-muted hover:text-snap-error" onClick={() => onRemove(message.id)}><X className="h-3.5 w-3.5"/></button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ChatItemView({
+  item,
+  onRespondApproval,
+  onAnswerQuestion,
+  onRetryLastMessage,
+}: {
+  item: AgentChatItem
+  onRespondApproval(requestId: string, decision: string): void
+  onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
+  onRetryLastMessage(): void
+}) {
+  if (item.kind === 'user') {
+    return (
+      <div className="flex justify-end" data-testid={`agent-message-${item.id}`}>
+        <div className="min-w-0 max-w-[85%] rounded-snap border-2 border-snap-outline bg-snap-surface-2 px-3 py-2 text-sm text-snap-ink">
+          <div className="whitespace-pre-wrap break-words">{item.text}</div>
+          {item.attachments && item.attachments.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {item.attachments.map((attachment) => (
+                <span key={attachment.id} className="rounded border border-snap-outline px-1 text-[10px] text-snap-muted">{attachment.name}</span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+  if (item.kind === 'assistant') {
+    return (
+      <div className="min-w-0 w-full text-sm" data-testid={`agent-message-${item.id}`}>
+        <Markdown text={item.text ?? ''}/>
+      </div>
+    )
+  }
+  if (item.kind === 'reasoning') {
+    return (
+      <details className="min-w-0 rounded-snap border border-snap-outline/50 px-3 py-2 text-xs text-snap-muted">
+        <summary className="flex min-w-0 cursor-pointer items-center gap-2 font-bold">
+          <span className="shrink-0">思考过程</span>
+          <span className="min-w-0 flex-1 truncate font-normal">{oneLine(item.text ?? '', 80)}</span>
+        </summary>
+        <div className="mt-2 whitespace-pre-wrap break-words">{item.text}</div>
+      </details>
+    )
+  }
+  if (item.kind === 'tool') {
+    return item.diff ? <DiffCard item={item}/> : <ToolCard item={item}/>
+  }
+  if (item.kind === 'error') {
+    return (
+      <div className="flex min-w-0 items-start gap-2 rounded-snap border-2 border-snap-error/50 bg-snap-error/5 px-3 py-2 text-sm text-snap-error">
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0"/>
+        <div className="min-w-0 flex-1">
+          <span className="whitespace-pre-wrap break-words">{item.text}</span>
+          <button type="button" className="mt-2 block text-xs font-bold underline" onClick={onRetryLastMessage}>重试上一条消息</button>
+        </div>
+      </div>
+    )
+  }
+  if (item.kind === 'approval' && item.request) {
+    return <ApprovalCard item={item} onRespond={onRespondApproval}/>
+  }
+  if (item.kind === 'question') {
+    return <QuestionCard item={item} onAnswer={onAnswerQuestion}/>
+  }
+  return null
+}
+
+function ToolCard({item}: {item: AgentChatItem}) {
+  const [open, setOpen] = useState(item.status === 'error')
+  useEffect(() => {
+    if (item.status === 'error') {
+      setOpen(true)
+    }
+  }, [item.status])
+  const input = item.input ? (typeof item.input === 'string' ? item.input : JSON.stringify(item.input, null, 2)) : ''
+  const status = item.status === 'error' ? '失败' : item.status === 'running' ? '执行中' : '完成'
+  const label = item.name === 'skill' ? '技能' : item.name === 'file-change' ? '文件修改' : item.name === 'plan' ? '计划' : '工具'
+  const title = oneLine(item.title ?? '', 120)
+  return (
+    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline" data-testid={`agent-tool-${item.id}`}>
+      <button type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm" onClick={() => setOpen((current) => !current)}>
+        {open ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
+        <span className="shrink-0 font-bold">{title ? `${label}：` : label}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={item.title}>{title}</span>
+        <span className={cn('shrink-0 text-xs', item.status === 'error' ? 'text-snap-error' : item.status === 'running' ? 'text-snap-amber' : 'text-snap-muted')}>{status}</span>
+      </button>
+      {open && (
+        <div className="grid min-w-0 gap-2 border-t border-snap-outline/40 px-3 py-2 text-xs">
+          {input && <pre className="max-h-48 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 font-mono">{input}</pre>}
+          {item.filePath && <div className="min-w-0 break-all font-mono">{item.filePath} {item.additions !== undefined && <span className="text-snap-cobalt">+{item.additions}</span>} {item.deletions !== undefined && <span className="text-snap-error">-{item.deletions}</span>}</div>}
+          {item.output && <pre className="max-h-64 max-w-full overflow-auto whitespace-pre-wrap rounded bg-snap-surface-2 p-2 font-mono">{item.output}</pre>}
+          <div className="flex gap-3 text-snap-muted">
+            {item.exitCode !== undefined && <span>退出码 {item.exitCode}</span>}
+            {item.durationMs ? <span>{Math.round(item.durationMs / 100) / 10}s</span> : null}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DiffCard({item}: {item: AgentChatItem}) {
+  const lines = diffLines(item.diff ?? '')
+  const status = item.status === 'error' ? '失败' : item.status === 'running' ? '执行中' : '完成'
+  return (
+    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline" data-testid={`agent-diff-${item.id}`}>
+      <div className="flex min-w-0 items-center gap-2 border-b border-snap-outline/40 px-3 py-2 text-sm">
+        <FileText className="h-4 w-4 shrink-0 text-snap-cobalt"/>
+        <span className="shrink-0 font-bold">文件修改</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={item.title}>{item.title || item.filePath || ''}</span>
+        {item.additions !== undefined && <span className="shrink-0 text-xs font-bold" style={{color: 'var(--snap-diff-add-text)'}}>+{item.additions}</span>}
+        {item.deletions !== undefined && <span className="shrink-0 text-xs font-bold" style={{color: 'var(--snap-diff-del-text)'}}>-{item.deletions}</span>}
+        <span className={cn('shrink-0 text-xs', item.status === 'error' ? 'text-snap-error' : 'text-snap-muted')}>{status}</span>
+      </div>
+      <div className="agent-diff max-h-[28rem] overflow-auto py-1 font-mono text-xs">
+        {lines.map((line, index) => (
+          <div key={index} className={cn('agent-diff-line', `agent-diff-line--${line.kind}`)}>{line.text || ' '}</div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+type DiffLineKind = 'add' | 'del' | 'hunk' | 'header' | 'context'
+
+function diffLines(diff: string): Array<{kind: DiffLineKind; text: string}> {
+  return diff.split('\n').map((text) => {
+    if (text.startsWith('+++') || text.startsWith('---')) {
+      return {kind: 'header', text}
+    }
+    if (text.startsWith('@@')) {
+      return {kind: 'hunk', text}
+    }
+    if (text.startsWith('+')) {
+      return {kind: 'add', text}
+    }
+    if (text.startsWith('-')) {
+      return {kind: 'del', text}
+    }
+    return {kind: 'context', text}
+  })
+}
+
+function ApprovalCard({item, onRespond}: {item: AgentChatItem; onRespond(requestId: string, decision: string): void}) {  const request = item.request!
+  const [decision, setDecision] = useState(item.decision)
+  useEffect(() => setDecision(item.decision), [item.decision])
+  const actions: Array<{label: string; value: string; variant: 'primary' | 'secondary' | 'danger'}> = [
+    {label: '允许一次', value: 'allow-once', variant: 'primary'},
+    {label: '本次会话始终允许', value: 'allow-session', variant: 'secondary'},
+    {label: '拒绝并继续', value: 'deny', variant: 'secondary'},
+    {label: '拒绝并中断', value: 'deny-interrupt', variant: 'danger'},
+  ]
+  return (
+    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-amber/60 bg-snap-amber/5 p-3 text-sm" data-testid={`agent-approval-${request.requestId}`}>
+      <div className="font-display text-sm font-bold text-snap-ink">{request.title}</div>
+      {request.description && <div className="mt-1 whitespace-pre-wrap break-words text-xs text-snap-muted">{request.description}</div>}
+      {request.input !== undefined && <pre className="mt-2 max-h-32 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 text-xs">{typeof request.input === 'string' ? request.input : JSON.stringify(request.input, null, 2)}</pre>}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {actions.map((action) => (
+          <button
+            key={action.value}
+            type="button"
+            disabled={Boolean(decision)}
+            onClick={() => {
+              setDecision(action.value)
+              onRespond(request.requestId, action.value)
+            }}
+            className={cn(
+              'rounded-snap border-2 px-2 py-1 text-xs font-bold disabled:opacity-40',
+              action.variant === 'primary' ? 'border-snap-cobalt bg-snap-cobalt text-white' : action.variant === 'danger' ? 'border-snap-error text-snap-error' : 'border-snap-outline text-snap-ink',
+            )}
+          >
+            {action.label}
+          </button>
+        ))}
+      </div>
+      {decision && <div className="mt-2 text-xs text-snap-muted">已处理：{decisionLabel(decision)}</div>}
+    </div>
+  )
+}
+
+function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId: string, answers: AgentQuestionAnswer[]): void}) {
+  const questions = item.questions ?? []
+  const [values, setValues] = useState<Record<string, string>>({})
+  const submitted = item.submitted
+  return (
+    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-violet/50 bg-snap-violet/5 p-3 text-sm" data-testid={`agent-question-${item.id}`}>
+      <div className="font-display text-sm font-bold">需要你的回答</div>
+      <div className="mt-2 grid min-w-0 gap-3">
+        {questions.map((question) => {
+          const selected = (values[question.id] ?? '').split(',').map((value) => value.trim()).filter(Boolean)
+          return (
+            <div key={question.id} className="grid gap-1">
+              {question.header && <span className="text-xs font-bold text-snap-muted">{question.header}</span>}
+              <span className="break-words text-sm font-bold">{question.question}</span>
+              {question.options && question.options.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {question.options.map((option, index) => {
+                    const isSelected = selected.includes(option)
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        disabled={submitted}
+                        title={question.optionDescriptions?.[index]}
+                        aria-pressed={isSelected}
+                        className={cn('max-w-full break-words rounded border px-2 py-1 text-xs disabled:opacity-40', isSelected ? 'border-snap-cobalt bg-snap-cobalt/10 font-bold text-snap-cobalt' : 'border-snap-outline')}
+                        onClick={() => {
+                          if (question.multiSelect) {
+                            const next = isSelected ? selected.filter((value) => value !== option) : [...selected, option]
+                            setValues((current) => ({...current, [question.id]: next.join(', ')}))
+                          } else {
+                            setValues((current) => ({...current, [question.id]: option}))
+                          }
+                        }}
+                      >
+                        {option}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              <input
+                aria-label={`回答 ${question.question}`}
+                className="rounded border-2 border-snap-outline bg-snap-surface px-2 py-1 text-sm"
+                type={question.secret ? 'password' : 'text'}
+                value={values[question.id] ?? ''}
+                disabled={submitted}
+                onChange={(event) => setValues((current) => ({...current, [question.id]: event.target.value}))}
+              />
+            </div>
+          )
+        })}
+      </div>
+      <button
+        type="button"
+        disabled={submitted}
+        className="mt-2 rounded-snap border-2 border-snap-cobalt bg-snap-cobalt px-2 py-1 text-xs font-bold text-white disabled:opacity-40"
+        onClick={() => {
+          const answers = questions.map((question) => ({questionId: question.id, answers: values[question.id] ? [values[question.id]] : []}))
+          onAnswer(item.id, answers)
+        }}
+      >
+        提交回答
+      </button>
+      {submitted && <div className="mt-2 text-xs text-snap-muted">已提交</div>}
+    </div>
+  )
+}
+
+function Markdown({text}: {text: string}) {
+  return (
+    <div className="agent-markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a: ({href, children}) => (
+            <a href={href} onClick={(event) => { event.preventDefault(); if (href) BrowserOpenURL(href) }}>{children}</a>
+          ),
+          pre: ({children}) => <CodeBlock>{children}</CodeBlock>,
+          table: ({children}) => <div className="agent-table-wrap"><table>{children}</table></div>,
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
+function CodeBlock({children}: {children: ReactNode}) {
+  const ref = useRef<HTMLPreElement | null>(null)
+  return (
+    <div className="agent-code-block">
+      <button type="button" onClick={() => void ClipboardSetText(ref.current?.innerText ?? '')}>复制</button>
+      <pre ref={ref}>{children}</pre>
+    </div>
+  )
+}
+
+function buildPalette(appCommands: AgentCommand[], commands: AgentCommand[], skills: AgentSkill[]): AgentCommand[] {
+  const result: AgentCommand[] = []
+  const seen = new Set<string>()
+  for (const command of [...appCommands, ...commands]) {
+    if (!command.name || seen.has(command.name)) {
+      continue
+    }
+    seen.add(command.name)
+    result.push({...command, kind: command.kind === 'skill' ? 'skill' : 'command'})
+  }
+  for (const skill of skills) {
+    if (!skill.name || seen.has(skill.name)) {
+      continue
+    }
+    seen.add(skill.name)
+    result.push({name: skill.name, description: skill.description, kind: 'skill'})
+  }
+  return result
+}
+
+function slashQuery(value: string): string | undefined {
+  if (!value.startsWith('/')) {
+    return undefined
+  }
+  const match = /^\/([^\s/]*)(\s|$)/.exec(value)
+  if (!match || match[2]) {
+    return undefined
+  }
+  return match[1]
+}
+
+/** 判断斜杠命令是否由聊天窗口自己处理，而不是作为消息发给代理。 */
+function isAppLevelCommand(agent: AgentSessionRecord['agent'], name: string): boolean {
+  if (name === 'resume' || name === 'model' || name === 'clear') {
+    return true
+  }
+  return agent === 'codex' && (name === 'new' || name === 'compact' || name === 'stop')
+}
+
+function sessionStatusLabel(session: AgentSessionRecord): string {
+  if (session.state === 'starting') {
+    return '正在启动'
+  }
+  if (session.state === 'exited') {
+    return '已退出'
+  }
+  if (session.state === 'working') {
+    return '正在执行'
+  }
+  return session.sessionRef ? `会话 ${session.sessionRef.slice(0, 8)}…` : '空闲'
+}
+
+function decisionLabel(decision: string): string {
+  switch (decision) {
+    case 'allow-once':
+      return '允许一次'
+    case 'allow-session':
+      return '本次会话始终允许'
+    case 'deny':
+      return '拒绝并继续'
+    case 'deny-interrupt':
+      return '拒绝并中断'
+    default:
+      return decision
+  }
+}
+
+function readFileAsDataURL(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+// File managers put copied files on the clipboard as file:// URIs or as a
+// plain absolute path, not always as a File object. Parse both forms so
+// Ctrl+V can attach the file instead of pasting its path as text.
+function pathsFromClipboardText(text: string): string[] {
+  const paths: string[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const value = unquoteClipboardText(line.trim())
+    if (!value || value.startsWith('#')) {
+      continue
+    }
+    const path = fileURIPath(value)
+    if (path) {
+      paths.push(path)
+    }
+  }
+  if (paths.length > 0) {
+    return paths
+  }
+  const single = unquoteClipboardText(text.trim())
+  if (!single || single.includes('\n')) {
+    return []
+  }
+  const uriPath = fileURIPath(single)
+  if (uriPath) {
+    return [uriPath]
+  }
+  return isAbsolutePath(single) ? [single] : []
+}
+
+function unquoteClipboardText(value: string): string {
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    return value.slice(1, -1)
+  }
+  return value
+}
+
+function fileURIPath(value: string): string | undefined {
+  if (!value.startsWith('file://')) {
+    return undefined
+  }
+  try {
+    const url = new URL(value)
+    let path = decodeURIComponent(url.pathname)
+    if (/^\/[A-Za-z]:/.test(path)) {
+      path = path.slice(1)
+    }
+    return path
+  } catch {
+    return undefined
+  }
+}
+
+function isAbsolutePath(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+}
+
+function oneLine(value: string, limit: number): string {
+  const single = value.replace(/\s+/g, ' ').trim()
+  return single.length > limit ? `${single.slice(0, limit)}…` : single
+}
+
+function agentLabel(agent: AgentSessionRecord['agent']): string {
+  return agent === 'codex' ? 'Codex' : 'Claude'
+}
+
+function workingActivity(session: AgentSessionRecord, chat: AgentChatState): string {  if (session.state === 'starting') {
+    return '正在启动代理…'
+  }
+  const runningTool = [...chat.items].reverse().find((item) => item.kind === 'tool' && item.status === 'running')
+  if (runningTool) {
+    return `正在执行：${oneLine(runningTool.title || runningTool.name || '工具', 60)}`
+  }
+  const last = chat.items[chat.items.length - 1]
+  if (last?.kind === 'assistant' && last.streaming) {
+    return '正在回复…'
+  }
+  if (last?.kind === 'reasoning') {
+    return '正在思考…'
+  }
+  return '正在思考…'
+}

@@ -8,7 +8,9 @@ export type RealtimeStatus = 'idle' | 'working' | 'unread' | 'error'
 export type StatusManagementMode = 'title-change' | 'output-change' | 'http'
 export type ColorScheme = 'light' | 'dark'
 export type UpdateStatus = 'idle' | 'available' | 'downloading' | 'downloaded' | 'download_failed'
-export type TaskMenuItemKind = 'edit-task' | 'create-terminal' | 'open-folder' | 'toggle-shelved' | 'command'
+export type TaskMenuItemKind = 'edit-task' | 'create-terminal' | 'open-folder' | 'toggle-shelved' | 'command' | 'agent-chat'
+export type AgentKind = 'claude' | 'codex'
+export type AgentChatPermissionMode = 'bypass' | 'approval'
 export type LifecycleHook = 'beforeStart' | 'postStart' | 'beforeEnd' | 'postEnd' | 'updateTask'
 export type LifecycleExecutionState = 'running' | 'failed'
 export type LifecycleWorkspaceOwnership = 'unknown' | 'not-created' | 'created'
@@ -298,6 +300,7 @@ export interface SettingsRecord {
 	windowMaximized?: boolean
 	shellPath: string
 	taskMenuItems: TaskMenuItem[]
+	agentChatPermissionMode?: AgentChatPermissionMode
 	activeTaskStatus: TaskStatus
 	statusManagementMode: StatusManagementMode
 	statusManagementHTTPPort: number
@@ -323,6 +326,7 @@ export interface TaskMenuItem {
   command?: string
   arguments?: string[]
   showTerminal: boolean
+  agent?: AgentKind
   beforeScript?: TaskScript
   afterScript?: TaskScript
 }

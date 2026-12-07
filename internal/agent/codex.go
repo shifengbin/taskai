@@ -1,0 +1,846 @@
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"taskai/internal/settings"
+)
+
+type codexRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type codexMessage struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *codexRPCError  `json:"error"`
+}
+
+func (session *Session) startCodex() error {
+	started, err := startAgentProcess(AgentCodex, session.Directory, []string{"app-server"}, []string{"TASKAI_TASK_ID=" + session.TaskID})
+	if err != nil {
+		return err
+	}
+	session.process = started
+	session.startPumps()
+
+	if _, err := session.rpcRequest("initialize", codexInitializeParams(), handshakeTimeout); err != nil {
+		return fmt.Errorf("初始化 codex app-server: %w", err)
+	}
+	if err := session.rpcNotify("initialized", nil); err != nil {
+		return err
+	}
+	var threadResult json.RawMessage
+	if session.resumeRef != "" {
+		threadResult, err = session.rpcRequest("thread/resume", map[string]any{"threadId": session.resumeRef}, handshakeTimeout)
+		if err != nil {
+			return fmt.Errorf("恢复 codex 线程: %w", err)
+		}
+	} else {
+		threadResult, err = session.rpcRequest("thread/start", map[string]any{
+			"cwd":            session.Directory,
+			"approvalPolicy": codexApprovalPolicy(session.Mode),
+			"sandbox":        codexSandboxMode(session.Mode),
+		}, handshakeTimeout)
+		if err != nil {
+			return fmt.Errorf("创建 codex 线程: %w", err)
+		}
+	}
+	var thread struct {
+		Thread struct {
+			ID    string `json:"id"`
+			Model string `json:"model"`
+		} `json:"thread"`
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(threadResult, &thread); err != nil {
+		return fmt.Errorf("解析 codex 线程: %w", err)
+	}
+	if thread.Thread.ID == "" {
+		return errors.New("codex app-server 未返回线程 ID")
+	}
+	session.mu.Lock()
+	session.sessionRef = thread.Thread.ID
+	if thread.Thread.Model != "" {
+		session.model = thread.Thread.Model
+	} else if thread.Model != "" {
+		session.model = thread.Model
+	}
+	session.mu.Unlock()
+
+	commands := codexAppCommands()
+	skills := session.fetchCodexSkills()
+	session.mu.Lock()
+	session.commands = commands
+	session.skills = skills
+	session.state = StateIdle
+	model := session.model
+	session.mu.Unlock()
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Model: model})
+	session.markReady()
+	go session.refreshCodexModels()
+	return nil
+}
+
+func (session *Session) refreshCodexModels() {
+	models := session.fetchCodexModels()
+	if len(models) == 0 {
+		return
+	}
+	session.mu.Lock()
+	session.models = models
+	commands := append([]Command(nil), session.commands...)
+	skills := append([]Skill(nil), session.skills...)
+	model := session.model
+	session.mu.Unlock()
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model})
+}
+
+func codexInitializeParams() map[string]any {
+	return map[string]any{
+		"clientInfo":   map[string]any{"name": "taskai", "title": "TaskAI", "version": "dev"},
+		"capabilities": map[string]any{"experimentalApi": true},
+	}
+}
+
+func codexApprovalPolicy(mode settings.AgentChatPermissionMode) string {
+	if mode == settings.AgentChatPermissionModeApproval {
+		return "on-request"
+	}
+	return "never"
+}
+
+func codexSandboxMode(mode settings.AgentChatPermissionMode) string {
+	if mode == settings.AgentChatPermissionModeApproval {
+		return "workspace-write"
+	}
+	return "danger-full-access"
+}
+
+func codexSandboxPolicy(mode settings.AgentChatPermissionMode) map[string]any {
+	if mode == settings.AgentChatPermissionModeApproval {
+		return map[string]any{"type": "workspaceWrite"}
+	}
+	return map[string]any{"type": "dangerFullAccess"}
+}
+
+func codexAppCommands() []Command {
+	return []Command{
+		{Name: "new", Description: "新建会话", Kind: "command", Builtin: true},
+		{Name: "compact", Description: "压缩上下文", Kind: "command", Builtin: true},
+		{Name: "stop", Description: "中断当前回合", Kind: "command", Builtin: true},
+	}
+}
+
+func (session *Session) fetchCodexSkills() []Skill {
+	result, err := session.rpcRequest("skills/list", map[string]any{"cwds": []string{session.Directory}}, handshakeTimeout)
+	if err != nil {
+		return nil
+	}
+	var response struct {
+		Data []struct {
+			Skills []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+				Path        string `json:"path"`
+				Enabled     bool   `json:"enabled"`
+			} `json:"skills"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return nil
+	}
+	skills := make([]Skill, 0)
+	for _, entry := range response.Data {
+		for _, skill := range entry.Skills {
+			if !skill.Enabled {
+				continue
+			}
+			skills = append(skills, Skill{Name: skill.Name, Description: skill.Description, Path: skill.Path})
+		}
+	}
+	return skills
+}
+
+func (session *Session) fetchCodexModels() []ModelInfo {
+	result, err := session.rpcRequest("model/list", map[string]any{"limit": 100}, handshakeTimeout)
+	if err != nil {
+		return nil
+	}
+	var response struct {
+		Data []struct {
+			ID          string `json:"id"`
+			Model       string `json:"model"`
+			DisplayName string `json:"displayName"`
+			Description string `json:"description"`
+			Hidden      bool   `json:"hidden"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return nil
+	}
+	models := make([]ModelInfo, 0, len(response.Data))
+	for _, model := range response.Data {
+		if model.Hidden {
+			continue
+		}
+		value := model.Model
+		if value == "" {
+			value = model.ID
+		}
+		if value == "" {
+			continue
+		}
+		models = append(models, ModelInfo{Value: value, DisplayName: model.DisplayName, Description: model.Description})
+	}
+	return models
+}
+
+// codexInput 把统一输入部分转换为 Codex app-server 的 turn 输入项。
+func (session *Session) codexInput(parts []InputPart) ([]map[string]any, error) {
+	input := make([]map[string]any, 0, len(parts))
+	for _, part := range parts {
+		switch part.Type {
+		case "skill":
+			if part.Name == "" {
+				continue
+			}
+			if part.Path != "" {
+				input = append(input, map[string]any{"type": "skill", "name": part.Name, "path": part.Path})
+			} else {
+				input = append(input, map[string]any{"type": "text", "text": "/" + part.Name})
+			}
+		case "image":
+			if part.Path != "" {
+				input = append(input, map[string]any{"type": "localImage", "path": part.Path})
+			}
+		case "text":
+			if part.Text != "" {
+				input = append(input, map[string]any{"type": "text", "text": part.Text})
+			}
+		case "attachment":
+			attachment, err := session.attachmentContent(part.AttachmentID)
+			if err != nil {
+				return nil, err
+			}
+			switch attachment.Kind {
+			case AttachmentKindImage:
+				input = append(input, map[string]any{"type": "localImage", "path": attachment.Path})
+			case AttachmentKindText:
+				data, err := os.ReadFile(attachment.Path)
+				if err != nil {
+					return nil, err
+				}
+				if int64(len(data)) <= maxInlineTextSize {
+					input = append(input, map[string]any{"type": "text", "text": string(data) + "\n\n附件路径：" + attachment.Path})
+				} else {
+					input = append(input, map[string]any{"type": "text", "text": "附件：" + attachment.Path})
+				}
+			default:
+				input = append(input, map[string]any{"type": "text", "text": "附件：" + attachment.Path})
+			}
+		default:
+			if part.Path != "" {
+				input = append(input, map[string]any{"type": "text", "text": "附件：" + part.Path})
+			}
+		}
+	}
+	if len(input) == 0 {
+		return nil, errors.New("消息内容不能为空")
+	}
+	return input, nil
+}
+
+func (session *Session) sendCodex(parts []InputPart) error {
+	session.mu.Lock()
+	threadID := session.sessionRef
+	session.mu.Unlock()
+	if threadID == "" {
+		return errors.New("codex 线程尚未就绪")
+	}
+	input, err := session.codexInput(parts)
+	if err != nil {
+		return err
+	}
+	result, err := session.rpcRequest("turn/start", map[string]any{"threadId": threadID, "input": input}, handshakeTimeout)
+	if err != nil {
+		return err
+	}
+	var response struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if err := json.Unmarshal(result, &response); err == nil && response.Turn.ID != "" {
+		session.mu.Lock()
+		session.currentTurnID = response.Turn.ID
+		session.mu.Unlock()
+	}
+	return nil
+}
+
+// steerCodex 把消息插入 Codex 正在执行的回合。
+func (session *Session) steerCodex(parts []InputPart) error {
+	session.mu.Lock()
+	threadID := session.sessionRef
+	turnID := session.currentTurnID
+	session.mu.Unlock()
+	if threadID == "" || turnID == "" {
+		return errors.New("当前没有可附加的 codex 回合")
+	}
+	input, err := session.codexInput(parts)
+	if err != nil {
+		return err
+	}
+	_, err = session.rpcRequest("turn/steer", map[string]any{
+		"threadId":       threadID,
+		"expectedTurnId": turnID,
+		"input":          input,
+	}, handshakeTimeout)
+	return err
+}
+
+func (session *Session) sendCodexInterrupt(turnID string) error {
+	session.mu.Lock()
+	threadID := session.sessionRef
+	session.mu.Unlock()
+	if threadID == "" || turnID == "" {
+		return errors.New("当前没有可中断的 codex 回合")
+	}
+	_, err := session.rpcRequest("turn/interrupt", map[string]any{"threadId": threadID, "turnId": turnID}, 5*time.Second)
+	return err
+}
+
+// sendCodexInterruptNoWait requests an interrupt without waiting for the
+// response. Closing the session should not block on a busy app-server.
+func (session *Session) sendCodexInterruptNoWait(turnID string) error {
+	session.mu.Lock()
+	threadID := session.sessionRef
+	session.mu.Unlock()
+	if threadID == "" || turnID == "" {
+		return nil
+	}
+	session.rpcMu.Lock()
+	session.nextRPCID++
+	id := session.nextRPCID
+	session.rpcMu.Unlock()
+	return session.writeJSON(map[string]any{
+		"jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
+		"params": map[string]any{"threadId": threadID, "turnId": turnID},
+	})
+}
+
+func (session *Session) sendCodexPermissionMode(mode settings.AgentChatPermissionMode) error {
+	session.mu.Lock()
+	threadID := session.sessionRef
+	session.mu.Unlock()
+	if threadID == "" {
+		return errors.New("codex 线程尚未就绪")
+	}
+	_, err := session.rpcRequest("thread/settings/update", map[string]any{
+		"threadId":       threadID,
+		"approvalPolicy": codexApprovalPolicy(mode),
+		"sandboxPolicy":  codexSandboxPolicy(mode),
+	}, 5*time.Second)
+	return err
+}
+
+func (session *Session) respondCodexApproval(requestID string, pending pendingApproval, decision ApprovalDecision) error {
+	switch pending.Method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		nativeDecision := "decline"
+		switch decision {
+		case DecisionAllowOnce:
+			nativeDecision = "accept"
+		case DecisionAllowSession:
+			nativeDecision = "acceptForSession"
+		case DecisionDeny:
+			nativeDecision = "decline"
+		case DecisionDenyInterrupt:
+			nativeDecision = "cancel"
+		default:
+			return fmt.Errorf("不支持的审批决定: %q", decision)
+		}
+		return session.rpcRespond(pending.RPCID, map[string]any{"decision": nativeDecision})
+	case "item/permissions/requestApproval":
+		var params struct {
+			Permissions json.RawMessage `json:"permissions"`
+		}
+		_ = json.Unmarshal(pending.Params, &params)
+		result := map[string]any{"permissions": json.RawMessage(`{}`), "scope": "turn"}
+		if decision == DecisionAllowOnce || decision == DecisionAllowSession {
+			if len(params.Permissions) > 0 {
+				result["permissions"] = params.Permissions
+			}
+			if decision == DecisionAllowSession {
+				result["scope"] = "session"
+			}
+		}
+		return session.rpcRespond(pending.RPCID, result)
+	default:
+		return fmt.Errorf("不支持的 codex 审批类型: %q", pending.Method)
+	}
+}
+
+func (session *Session) respondCodexQuestion(requestID string, pending pendingApproval, answers []QuestionAnswer) error {
+	answerMap := make(map[string]any, len(answers))
+	for _, answer := range answers {
+		if answer.QuestionID == "" {
+			continue
+		}
+		answerMap[answer.QuestionID] = map[string]any{"answers": append([]string(nil), answer.Answers...)}
+	}
+	return session.rpcRespond(pending.RPCID, map[string]any{"answers": answerMap})
+}
+
+func (session *Session) rpcRequest(method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	session.rpcMu.Lock()
+	session.nextRPCID++
+	id := session.nextRPCID
+	key := strconv.FormatInt(id, 10)
+	response := make(chan rpcResponse, 1)
+	session.pendingRPC[key] = response
+	session.rpcMu.Unlock()
+	defer func() {
+		session.rpcMu.Lock()
+		delete(session.pendingRPC, key)
+		session.rpcMu.Unlock()
+	}()
+
+	payload := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+	if params != nil {
+		payload["params"] = params
+	}
+	if err := session.writeJSON(payload); err != nil {
+		return nil, err
+	}
+	select {
+	case result := <-response:
+		if result.Error != "" {
+			return nil, errors.New(result.Error)
+		}
+		return result.Result, nil
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("代理请求超时: %s", method)
+	case <-session.done:
+		return nil, ErrSessionExited
+	}
+}
+
+func (session *Session) rpcNotify(method string, params any) error {
+	payload := map[string]any{"jsonrpc": "2.0", "method": method}
+	if params != nil {
+		payload["params"] = params
+	}
+	return session.writeJSON(payload)
+}
+
+func (session *Session) rpcRespond(id json.RawMessage, result any) error {
+	if len(id) == 0 {
+		return errors.New("JSON-RPC 请求 ID 为空")
+	}
+	return session.writeJSON(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "result": result})
+}
+
+func (session *Session) handleLine(line []byte) {
+	if session.Agent == AgentClaude {
+		session.handleClaudeLine(line)
+		return
+	}
+	session.handleCodexLine(line)
+}
+
+func (session *Session) handleCodexLine(line []byte) {
+	var message codexMessage
+	if err := json.Unmarshal(line, &message); err != nil {
+		session.noteBadLine(err)
+		return
+	}
+	session.noteGoodLine()
+	if message.Method != "" {
+		if len(message.ID) > 0 {
+			session.handleCodexServerRequest(message)
+			return
+		}
+		session.handleCodexNotification(message)
+		return
+	}
+	if len(message.ID) > 0 {
+		session.handleCodexResponse(message)
+	}
+}
+
+func (session *Session) handleCodexResponse(message codexMessage) {
+	key := string(message.ID)
+	session.rpcMu.Lock()
+	response := session.pendingRPC[key]
+	session.rpcMu.Unlock()
+	if response == nil {
+		return
+	}
+	result := rpcResponse{Result: message.Result}
+	if message.Error != nil {
+		result.Error = message.Error.Message
+	}
+	select {
+	case response <- result:
+	default:
+	}
+}
+
+func (session *Session) handleCodexNotification(message codexMessage) {
+	switch message.Method {
+	case "turn/started":
+		var params struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil {
+			session.mu.Lock()
+			session.currentTurnID = params.Turn.ID
+			session.mu.Unlock()
+			session.emit(EventTurnStarted, TurnEventData{TurnID: params.Turn.ID})
+		}
+	case "turn/completed":
+		session.handleCodexTurnCompleted(message.Params)
+	case "item/started":
+		session.handleCodexItem(message.Params, false)
+	case "item/completed":
+		session.handleCodexItem(message.Params, true)
+	case "item/agentMessage/delta":
+		var params struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil {
+			session.emitTextDelta(EventMessageDelta, params.ItemID, params.Delta)
+		}
+	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+		var params struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil {
+			session.emitTextDelta(EventReasoningDelta, params.ItemID, params.Delta)
+		}
+	case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+		var params struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil {
+			session.emit(EventToolUpdated, ToolEventData{ItemID: params.ItemID, OutputDelta: params.Delta})
+		}
+	case "item/mcpToolCall/progress":
+		var params struct {
+			ItemID  string `json:"itemId"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil {
+			session.emit(EventToolUpdated, ToolEventData{ItemID: params.ItemID, OutputDelta: params.Message})
+		}
+	case "error":
+		var params struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil && params.Message != "" {
+			session.emit(EventError, ErrorEventData{Message: params.Message})
+		}
+	}
+}
+
+func (session *Session) handleCodexTurnCompleted(params json.RawMessage) {
+	var message struct {
+		Turn struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Error  *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"turn"`
+	}
+	if err := json.Unmarshal(params, &message); err != nil {
+		session.noteBadLine(err)
+		return
+	}
+	errorMessage := ""
+	if message.Turn.Error != nil {
+		errorMessage = message.Turn.Error.Message
+	}
+	state := StateIdle
+	if message.Turn.Status == "failed" {
+		state = StateIdle
+	}
+	session.mu.Lock()
+	session.working = false
+	session.state = state
+	session.currentTurnID = ""
+	mode := string(session.Mode)
+	session.mu.Unlock()
+	session.emit(EventTurnCompleted, TurnEventData{
+		TurnID: message.Turn.ID, Status: message.Turn.Status, Error: errorMessage,
+	})
+	if errorMessage != "" {
+		session.emit(EventError, ErrorEventData{Message: errorMessage})
+	}
+	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+}
+
+type codexItem struct {
+	ID               string   `json:"id"`
+	Type             string   `json:"type"`
+	Text             string   `json:"text"`
+	Command          string   `json:"command"`
+	Cwd              string   `json:"cwd"`
+	AggregatedOutput string   `json:"aggregatedOutput"`
+	ExitCode         *int     `json:"exitCode"`
+	DurationMS       int64    `json:"durationMs"`
+	Status           string   `json:"status"`
+	Summary          []string `json:"summary"`
+	Content          []string `json:"content"`
+	Changes          []struct {
+		Path string `json:"path"`
+		Kind string `json:"kind"`
+		Diff string `json:"diff"`
+	} `json:"changes"`
+	Server string          `json:"server"`
+	Tool   string          `json:"tool"`
+	Result json.RawMessage `json:"result"`
+}
+
+func (session *Session) handleCodexItem(params json.RawMessage, completed bool) {
+	var message struct {
+		Item codexItem `json:"item"`
+	}
+	if err := json.Unmarshal(params, &message); err != nil {
+		session.noteBadLine(err)
+		return
+	}
+	item := message.Item
+	if item.ID == "" {
+		return
+	}
+	switch item.Type {
+	case "agentMessage":
+		if completed && item.Text != "" {
+			session.emit(EventMessageCompleted, MessageCompletedData{ItemID: item.ID, Text: item.Text})
+		}
+	case "reasoning":
+		if completed {
+			text := strings.Join(item.Summary, "\n")
+			if text == "" {
+				text = strings.Join(item.Content, "\n")
+			}
+			if text != "" {
+				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: item.ID, Text: text})
+			}
+		}
+	case "commandExecution":
+		name, title := codexCommandDisplay(item.Command)
+		if completed {
+			session.emit(EventToolCompleted, ToolEventData{
+				ItemID: item.ID, Name: name, Title: title, Status: item.Status,
+				Output: item.AggregatedOutput, ExitCode: item.ExitCode, DurationMS: item.DurationMS,
+			})
+		} else {
+			input, _ := json.Marshal(map[string]any{"command": item.Command, "cwd": item.Cwd})
+			session.emit(EventToolStarted, ToolEventData{
+				ItemID: item.ID, Name: name, Title: title, Status: item.Status, Input: input,
+			})
+		}
+	case "fileChange":
+		filePath, additions, deletions, diff := fileChangeSummary(item.Changes)
+		if completed {
+			session.emit(EventToolCompleted, ToolEventData{
+				ItemID: item.ID, Name: "file-change", Title: filePath, Status: item.Status,
+				FilePath: filePath, Additions: additions, Deletions: deletions, Diff: diff,
+			})
+		} else {
+			session.emit(EventToolStarted, ToolEventData{
+				ItemID: item.ID, Name: "file-change", Title: filePath, Status: item.Status, FilePath: filePath,
+				Additions: additions, Deletions: deletions, Diff: diff,
+			})
+		}
+	case "mcpToolCall":
+		title := item.Server + "." + item.Tool
+		name := "mcp"
+		if strings.EqualFold(item.Tool, "skill") || strings.Contains(strings.ToLower(item.Server), "skill") {
+			name = "skill"
+			title = item.Tool
+		}
+		if completed {
+			output := ""
+			if len(item.Result) > 0 {
+				output = string(item.Result)
+			}
+			session.emit(EventToolCompleted, ToolEventData{
+				ItemID: item.ID, Name: name, Title: title, Status: item.Status, Output: output, DurationMS: item.DurationMS,
+			})
+		} else {
+			session.emit(EventToolStarted, ToolEventData{ItemID: item.ID, Name: name, Title: title, Status: item.Status})
+		}
+	case "plan":
+		if completed && item.Text != "" {
+			session.emit(EventToolCompleted, ToolEventData{ItemID: item.ID, Name: "plan", Title: "计划", Output: item.Text, Status: item.Status})
+		}
+	}
+}
+
+func fileChangeSummary(changes []struct {
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+	Diff string `json:"diff"`
+}) (string, int, int, string) {
+	if len(changes) == 0 {
+		return "", 0, 0, ""
+	}
+	additions, deletions := 0, 0
+	var diff strings.Builder
+	for _, change := range changes {
+		if diff.Len() > 0 {
+			diff.WriteString("\n")
+		}
+		trimmed := strings.TrimSpace(change.Diff)
+		if !strings.HasPrefix(trimmed, "---") && !strings.HasPrefix(trimmed, "diff --git") {
+			if isAbsoluteDiffPath(change.Path) {
+				fmt.Fprintf(&diff, "--- %s\n+++ %s\n", change.Path, change.Path)
+			} else {
+				fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n", change.Path, change.Path)
+			}
+		}
+		diff.WriteString(change.Diff)
+		if !strings.HasSuffix(change.Diff, "\n") {
+			diff.WriteString("\n")
+		}
+		for _, line := range strings.Split(change.Diff, "\n") {
+			switch {
+			case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
+				continue
+			case strings.HasPrefix(line, "+"):
+				additions++
+			case strings.HasPrefix(line, "-"):
+				deletions++
+			}
+		}
+	}
+	return changes[0].Path, additions, deletions, diff.String()
+}
+
+func (session *Session) handleCodexServerRequest(message codexMessage) {
+	requestID := rawIDString(message.ID)
+	pending := pendingApproval{RequestID: requestID, Agent: AgentCodex, Method: message.Method, Params: message.Params, RPCID: append(json.RawMessage(nil), message.ID...)}
+	var title, description string
+	switch message.Method {
+	case "item/commandExecution/requestApproval":
+		var params struct {
+			Command string `json:"command"`
+			Reason  string `json:"reason"`
+		}
+		_ = json.Unmarshal(message.Params, &params)
+		pending.Kind = "command"
+		title = "执行命令"
+		description = params.Command
+		if params.Reason != "" {
+			description += "\n" + params.Reason
+		}
+	case "item/fileChange/requestApproval":
+		var params struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(message.Params, &params)
+		pending.Kind = "file-change"
+		title = "修改文件"
+		description = params.Reason
+	case "item/permissions/requestApproval":
+		var params struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.Unmarshal(message.Params, &params)
+		pending.Kind = "permissions"
+		title = "申请权限"
+		description = params.Reason
+	case "item/tool/requestUserInput":
+		var params struct {
+			Questions []struct {
+				ID       string `json:"id"`
+				Header   string `json:"header"`
+				Question string `json:"question"`
+				Options  []struct {
+					Label       string `json:"label"`
+					Description string `json:"description"`
+				} `json:"options"`
+				IsSecret bool `json:"isSecret"`
+			} `json:"questions"`
+		}
+		if err := json.Unmarshal(message.Params, &params); err != nil || len(params.Questions) == 0 {
+			_ = session.rpcRespond(pending.RPCID, map[string]any{"answers": map[string]any{}})
+			return
+		}
+		questions := make([]Question, 0, len(params.Questions))
+		for _, question := range params.Questions {
+			options := make([]string, 0, len(question.Options))
+			descriptions := make([]string, 0, len(question.Options))
+			for _, option := range question.Options {
+				options = append(options, option.Label)
+				descriptions = append(descriptions, option.Description)
+			}
+			questions = append(questions, Question{
+				ID: question.ID, Header: question.Header, Question: question.Question,
+				Options: options, OptionDescriptions: descriptions, Secret: question.IsSecret,
+			})
+		}
+		session.mu.Lock()
+		session.pendingApprovals[requestID] = pending
+		session.mu.Unlock()
+		session.emit(EventQuestionRequested, QuestionEventData{RequestID: requestID, Questions: questions})
+		return
+	default:
+		// Unknown server requests must not leave the agent waiting forever.
+		_ = session.rpcRespond(pending.RPCID, map[string]any{})
+		return
+	}
+	session.mu.Lock()
+	session.pendingApprovals[requestID] = pending
+	session.mu.Unlock()
+	session.emit(EventApprovalRequested, ApprovalEventData{
+		RequestID: requestID, Kind: pending.Kind, Title: title, Description: description, Input: message.Params,
+		Options: []string{string(DecisionAllowOnce), string(DecisionAllowSession), string(DecisionDeny), string(DecisionDenyInterrupt)},
+	})
+}
+
+func codexCommandDisplay(command string) (string, string) {
+	lower := strings.ToLower(command)
+	for _, marker := range []string{"/skills/", `\skills\`} {
+		if index := strings.Index(lower, marker); index >= 0 {
+			rest := command[index+len(marker):]
+			if end := strings.IndexAny(rest, "/\\ \t"); end >= 0 {
+				rest = rest[:end]
+			}
+			if rest != "" {
+				return "skill", rest
+			}
+		}
+	}
+	return "command", command
+}
+
+func rawIDString(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, `"`) {
+		var value string
+		if json.Unmarshal(raw, &value) == nil {
+			return value
+		}
+	}
+	return trimmed
+}

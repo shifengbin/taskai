@@ -74,14 +74,32 @@ import {
 	UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains,
   WriteTerminal,
   WriteTerminalFilePaths,
+	AddAgentAttachmentPaths,
+	AddAgentAttachmentData,
+	AnswerAgentQuestion,
+	CloseAgentChat,
+	CompactAgentChat,
+	GetAgentSession,
+	InterruptAgentTurn,
+	RemoveAgentAttachment,
+	RespondAgentApproval,
+	SelectAgentAttachments,
+	SendAgentMessage,
+	SetAgentPermissionMode,
+	SetAgentModel,
+	StartAgentChat,
+	SteerAgentMessage,
+	ResumeAgentChat,
 } from '../wailsjs/go/main/App'
+import {agent as agentModel} from '../wailsjs/go/models'
 import {settings as settingsModel} from '../wailsjs/go/models'
 import {task as taskModel} from '../wailsjs/go/models'
 import {quickinput as quickInputModel} from '../wailsjs/go/models'
 import {gitlab as gitLabModel} from '../wailsjs/go/models'
 import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 
-import type {ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
+import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
+import type {AgentAttachment, AgentEvent, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo} from './agent-chat'
 import {normalizeTerminalTheme} from './terminal-theme'
 
 export const api = {
@@ -191,6 +209,26 @@ export const api = {
   createTerminal: (taskID: string, columns: number, rows: number) => CreateTerminal(taskID, columns, rows) as Promise<TerminalRecord>,
   createCommandTerminal: (taskID: string, command: string, arguments_: string[], columns: number, rows: number) => CreateCommandTerminal(taskID, command, arguments_, columns, rows) as Promise<TerminalRecord>,
 	executeTaskMenuCommand: (taskID: string, itemID: string, columns: number, rows: number) => ExecuteTaskMenuCommand(taskID, itemID, columns, rows) as Promise<TaskMenuCommandResult>,
+	startAgentChat: (taskID: string, agent: AgentKind) => StartAgentChat(taskID, agent) as Promise<AgentSessionInfo>,
+	resumeAgentChat: (taskID: string, agent: AgentKind, sessionRef: string) => ResumeAgentChat(taskID, agent, sessionRef) as Promise<AgentSessionInfo>,
+	getAgentSession: (taskID: string, sessionID: string) => GetAgentSession(taskID, sessionID) as Promise<AgentSessionInfo>,
+	sendAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => SendAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part))),
+	steerAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => SteerAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part))),
+	interruptAgentTurn: (taskID: string, sessionID: string) => InterruptAgentTurn(taskID, sessionID),
+	setAgentPermissionMode: (taskID: string, sessionID: string, mode: AgentChatPermissionMode) => SetAgentPermissionMode(taskID, sessionID, mode),
+	setAgentModel: (taskID: string, sessionID: string, model: string) => SetAgentModel(taskID, sessionID, model),
+	respondAgentApproval: (taskID: string, sessionID: string, requestID: string, decision: string) => RespondAgentApproval(taskID, sessionID, requestID, decision),
+	answerAgentQuestion: (taskID: string, sessionID: string, requestID: string, answers: AgentQuestionAnswer[]) => AnswerAgentQuestion(taskID, sessionID, requestID, answers.map((answer) => agentModel.QuestionAnswer.createFrom(answer))),
+	closeAgentChat: (taskID: string, sessionID: string) => CloseAgentChat(taskID, sessionID),
+	compactAgentChat: (taskID: string, sessionID: string) => CompactAgentChat(taskID, sessionID),
+	selectAgentAttachments: async (taskID: string, sessionID: string) => SelectAgentAttachments(taskID, sessionID) as Promise<AgentAttachment[]>,
+	addAgentAttachmentPaths: async (taskID: string, sessionID: string, paths: string[]) => AddAgentAttachmentPaths(taskID, sessionID, paths) as Promise<AgentAttachment[]>,
+	addAgentAttachmentData: async (taskID: string, sessionID: string, name: string, mediaType: string, data: string) => AddAgentAttachmentData(taskID, sessionID, name, mediaType, data) as Promise<AgentAttachment[]>,
+	removeAgentAttachment: (taskID: string, sessionID: string, attachmentID: string) => RemoveAgentAttachment(taskID, sessionID, attachmentID),
+	onAgentEvent(listener: (event: AgentEvent) => void) {
+		EventsOn('task-agent:event', listener)
+		return () => EventsOff('task-agent:event')
+	},
   openTaskFolder: (taskID: string) => OpenTaskFolder(taskID),
   runTaskCommand: (taskID: string, command: string, arguments_: string[]) => RunTaskCommand(taskID, command, arguments_),
   writeTerminal: (taskID: string, terminalID: string, data: string) => WriteTerminal(taskID, terminalID, data),

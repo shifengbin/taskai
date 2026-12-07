@@ -1,0 +1,205 @@
+package agent
+
+import (
+	"encoding/json"
+
+	"taskai/internal/settings"
+)
+
+const (
+	AgentCodex  = settings.AgentKindCodex
+	AgentClaude = settings.AgentKindClaude
+)
+
+type State string
+
+const (
+	StateStarting State = "starting"
+	StateIdle     State = "idle"
+	StateWorking  State = "working"
+	StateExited   State = "exited"
+)
+
+const (
+	EventSessionReady      = "session.ready"
+	EventSessionState      = "session.state"
+	EventMessageDelta      = "message.delta"
+	EventMessageCompleted  = "message.completed"
+	EventReasoningDelta    = "reasoning.delta"
+	EventReasoningComplete = "reasoning.completed"
+	EventToolStarted       = "tool.started"
+	EventToolUpdated       = "tool.updated"
+	EventToolCompleted     = "tool.completed"
+	EventTurnStarted       = "turn.started"
+	EventTurnCompleted     = "turn.completed"
+	EventApprovalRequested = "approval.requested"
+	EventQuestionRequested = "question.requested"
+	EventError             = "error"
+	EventExited            = "exited"
+	EventCommandsUpdated   = "commands.updated"
+)
+
+type Event struct {
+	TaskID    string          `json:"taskId"`
+	SessionID string          `json:"sessionId"`
+	Agent     string          `json:"agent"`
+	Type      string          `json:"type"`
+	Data      json.RawMessage `json:"data,omitempty"`
+}
+
+type SessionInfo struct {
+	ID         string                           `json:"id"`
+	TaskID     string                           `json:"taskId"`
+	Agent      string                           `json:"agent"`
+	State      State                            `json:"state"`
+	Mode       settings.AgentChatPermissionMode `json:"mode"`
+	SessionRef string                           `json:"sessionRef,omitempty"`
+	Model      string                           `json:"model,omitempty"`
+	Models     []ModelInfo                      `json:"models,omitempty"`
+	Commands   []Command                        `json:"commands,omitempty"`
+	Skills     []Skill                          `json:"skills,omitempty"`
+}
+
+type ModelInfo struct {
+	Value         string `json:"value"`
+	DisplayName   string `json:"displayName"`
+	Description   string `json:"description,omitempty"`
+	ResolvedModel string `json:"resolvedModel,omitempty"`
+}
+
+type Command struct {
+	Name         string `json:"name"`
+	Description  string `json:"description,omitempty"`
+	ArgumentHint string `json:"argumentHint,omitempty"`
+	Builtin      bool   `json:"builtin,omitempty"`
+	Kind         string `json:"kind"`
+}
+
+type Skill struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Path        string `json:"path,omitempty"`
+}
+
+type InputPart struct {
+	Type         string `json:"type"`
+	Text         string `json:"text,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Path         string `json:"path,omitempty"`
+	AttachmentID string `json:"attachmentId,omitempty"`
+}
+
+type ApprovalDecision string
+
+const (
+	DecisionAllowOnce     ApprovalDecision = "allow-once"
+	DecisionAllowSession  ApprovalDecision = "allow-session"
+	DecisionDeny          ApprovalDecision = "deny"
+	DecisionDenyInterrupt ApprovalDecision = "deny-interrupt"
+)
+
+type ApprovalRequest struct {
+	ID          string          `json:"id"`
+	Kind        string          `json:"kind"`
+	Title       string          `json:"title"`
+	Description string          `json:"description,omitempty"`
+	ToolName    string          `json:"toolName,omitempty"`
+	Input       json.RawMessage `json:"input,omitempty"`
+	Options     []string        `json:"options"`
+}
+
+type Question struct {
+	ID                 string   `json:"id"`
+	Header             string   `json:"header,omitempty"`
+	Question           string   `json:"question"`
+	Options            []string `json:"options,omitempty"`
+	OptionDescriptions []string `json:"optionDescriptions,omitempty"`
+	MultiSelect        bool     `json:"multiSelect,omitempty"`
+	Secret             bool     `json:"secret,omitempty"`
+}
+
+type QuestionAnswer struct {
+	QuestionID string   `json:"questionId"`
+	Answers    []string `json:"answers"`
+}
+
+type SessionReadyData struct {
+	Model      string      `json:"model,omitempty"`
+	SessionRef string      `json:"sessionRef,omitempty"`
+	Mode       string      `json:"mode"`
+	Models     []ModelInfo `json:"models,omitempty"`
+	Commands   []Command   `json:"commands,omitempty"`
+	Skills     []Skill     `json:"skills,omitempty"`
+}
+
+type SessionStateData struct {
+	State State  `json:"state"`
+	Mode  string `json:"mode,omitempty"`
+}
+
+type MessageDeltaData struct {
+	ItemID string `json:"itemId"`
+	Text   string `json:"text"`
+}
+
+type MessageCompletedData struct {
+	ItemID string `json:"itemId"`
+	Text   string `json:"text"`
+}
+
+type ToolEventData struct {
+	ItemID      string          `json:"itemId"`
+	Name        string          `json:"name,omitempty"`
+	Title       string          `json:"title,omitempty"`
+	Status      string          `json:"status,omitempty"`
+	Input       json.RawMessage `json:"input,omitempty"`
+	Output      string          `json:"output,omitempty"`
+	OutputDelta string          `json:"outputDelta,omitempty"`
+	Diff        string          `json:"diff,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	ExitCode    *int            `json:"exitCode,omitempty"`
+	DurationMS  int64           `json:"durationMs,omitempty"`
+	FilePath    string          `json:"filePath,omitempty"`
+	Additions   int             `json:"additions,omitempty"`
+	Deletions   int             `json:"deletions,omitempty"`
+}
+
+type TurnEventData struct {
+	TurnID string          `json:"turnId,omitempty"`
+	Status string          `json:"status,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	Usage  json.RawMessage `json:"usage,omitempty"`
+	Queued bool            `json:"queued,omitempty"`
+}
+
+type ApprovalEventData struct {
+	RequestID   string          `json:"requestId"`
+	Kind        string          `json:"kind"`
+	Title       string          `json:"title"`
+	Description string          `json:"description,omitempty"`
+	ToolName    string          `json:"toolName,omitempty"`
+	Input       json.RawMessage `json:"input,omitempty"`
+	Options     []string        `json:"options"`
+}
+
+type QuestionEventData struct {
+	RequestID string     `json:"requestId"`
+	Questions []Question `json:"questions"`
+}
+
+type ErrorEventData struct {
+	Message string `json:"message"`
+	Code    string `json:"code,omitempty"`
+}
+
+type ExitedEventData struct {
+	ExitCode *int   `json:"exitCode,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+type CommandsEventData struct {
+	Commands []Command   `json:"commands,omitempty"`
+	Skills   []Skill     `json:"skills,omitempty"`
+	Models   []ModelInfo `json:"models,omitempty"`
+	Model    string      `json:"model,omitempty"`
+}

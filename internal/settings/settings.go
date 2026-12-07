@@ -76,12 +76,38 @@ const (
 	TaskMenuItemKindOpenFolder     TaskMenuItemKind = "open-folder"
 	TaskMenuItemKindToggleShelved  TaskMenuItemKind = "toggle-shelved"
 	TaskMenuItemKindCommand        TaskMenuItemKind = "command"
+	TaskMenuItemKindAgentChat      TaskMenuItemKind = "agent-chat"
 
 	TaskMenuItemEditTaskID       = "system.edit-task"
 	TaskMenuItemCreateTerminalID = "system.create-terminal"
 	TaskMenuItemOpenFolderID     = "system.open-folder"
 	TaskMenuItemToggleShelvedID  = "system.toggle-shelved"
 )
+
+const (
+	AgentKindCodex  = "codex"
+	AgentKindClaude = "claude"
+)
+
+type AgentChatPermissionMode string
+
+const (
+	AgentChatPermissionModeBypass   AgentChatPermissionMode = "bypass"
+	AgentChatPermissionModeApproval AgentChatPermissionMode = "approval"
+
+	DefaultAgentChatPermissionMode = AgentChatPermissionModeBypass
+)
+
+// NormalizeAgentChatPermissionMode keeps persisted settings compatible with
+// older files and rejects unknown values instead of failing application start.
+func NormalizeAgentChatPermissionMode(mode AgentChatPermissionMode) AgentChatPermissionMode {
+	switch mode {
+	case AgentChatPermissionModeBypass, AgentChatPermissionModeApproval:
+		return mode
+	default:
+		return DefaultAgentChatPermissionMode
+	}
+}
 
 type TaskScript struct {
 	Script    string   `json:"script,omitempty"`
@@ -169,6 +195,7 @@ type TaskMenuItem struct {
 	Command      string           `json:"command,omitempty"`
 	Arguments    []string         `json:"arguments,omitempty"`
 	ShowTerminal bool             `json:"showTerminal"`
+	Agent        string           `json:"agent,omitempty"`
 	BeforeScript *TaskScript      `json:"beforeScript,omitempty"`
 	AfterScript  *TaskScript      `json:"afterScript,omitempty"`
 }
@@ -239,6 +266,7 @@ type Settings struct {
 	WindowMaximized              bool                     `json:"windowMaximized"`
 	ShellPath                    string                   `json:"shellPath"`
 	TaskMenuItems                []TaskMenuItem           `json:"taskMenuItems"`
+	AgentChatPermissionMode      AgentChatPermissionMode  `json:"agentChatPermissionMode"`
 	ActiveTaskStatus             TaskStatus               `json:"activeTaskStatus"`
 	StatusManagementMode         StatusManagementMode     `json:"statusManagementMode"`
 	StatusManagementHTTPPort     int                      `json:"statusManagementHTTPPort"`
@@ -265,6 +293,7 @@ func Default(applicationDataDirectory string) Settings {
 		TerminalNoteTemplate:     DefaultTerminalNoteTemplate(),
 		ShellPath:                DefaultShellPath(),
 		TaskMenuItems:            DefaultTaskMenuItems(),
+		AgentChatPermissionMode:  DefaultAgentChatPermissionMode,
 		ActiveTaskStatus:         DefaultActiveTaskStatus,
 		StatusManagementMode:     DefaultStatusManagementMode,
 		LifecycleCommands:        DefaultLifecycleCommands(),
@@ -1224,6 +1253,25 @@ func normalizeTaskMenuItems(items []TaskMenuItem) ([]TaskMenuItem, error) {
 			normalized = append(normalized, fixed)
 			continue
 		}
+		if item.Kind == TaskMenuItemKindAgentChat {
+			agentKind, supported := detectedAgentKindForMenuItemID(item.ID)
+			if !supported {
+				return nil, fmt.Errorf("代理聊天菜单项必须使用自动检测标识: %q", item.ID)
+			}
+			item.Name = strings.TrimSpace(item.Name)
+			if item.Name == "" {
+				return nil, fmt.Errorf("代理聊天菜单项名称不能为空")
+			}
+			item.Agent = agentKind
+			item.UnshelveName = nil
+			item.Command = ""
+			item.Arguments = nil
+			item.ShowTerminal = false
+			item.BeforeScript = nil
+			item.AfterScript = nil
+			normalized = append(normalized, item)
+			continue
+		}
 		if item.Kind != TaskMenuItemKindCommand {
 			return nil, fmt.Errorf("不支持的自定义任务菜单项类型: %q", item.Kind)
 		}
@@ -1238,6 +1286,7 @@ func normalizeTaskMenuItems(items []TaskMenuItem) ([]TaskMenuItem, error) {
 		item.Arguments = normalizeArguments(item.Arguments)
 		item.BeforeScript = normalizeTaskScript(item.BeforeScript)
 		item.AfterScript = normalizeTaskScript(item.AfterScript)
+		item.Agent = ""
 		normalized = append(normalized, item)
 	}
 

@@ -21,6 +21,12 @@
   --snap-error: #E0413E;
   --snap-dots: rgba(14, 23, 48, 0.08);
   --snap-shadow: rgba(14, 23, 48, 0.32);
+  --snap-diff-add-bg: rgba(46, 160, 67, 0.14);
+  --snap-diff-add-text: #116329;
+  --snap-diff-del-bg: rgba(248, 81, 73, 0.12);
+  --snap-diff-del-text: #82071E;
+  --snap-diff-hunk-bg: rgba(84, 174, 255, 0.10);
+  --snap-diff-hunk-text: #57606A;
 }
 .dark {
   color-scheme: dark;
@@ -39,6 +45,12 @@
   --snap-error: #FF5D73;
   --snap-dots: rgba(232, 236, 255, 0.08);
   --snap-shadow: rgba(0, 0, 0, 0.62);
+  --snap-diff-add-bg: rgba(46, 160, 67, 0.20);
+  --snap-diff-add-text: #7EE787;
+  --snap-diff-del-bg: rgba(248, 81, 73, 0.20);
+  --snap-diff-del-text: #FF7B72;
+  --snap-diff-hunk-bg: rgba(56, 139, 253, 0.15);
+  --snap-diff-hunk-text: #8B949E;
 }
 
 body {
@@ -97,3 +109,44 @@ body {
   background-color: color-mix(in srgb, var(--snap-amber) 16%, transparent);
 }
 .dark .taskai-lifecycle-chip--warning { color: #ffefa6; }
+
+/* 代理聊天 Markdown 排版 */
+.agent-markdown { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-size: 0.875rem; line-height: 1.65; color: var(--snap-ink); }
+.agent-markdown p { margin: 0.35rem 0; }
+.agent-markdown ul, .agent-markdown ol { margin: 0.35rem 0; padding-left: 1.25rem; }
+.agent-markdown ul { list-style: disc; }
+.agent-markdown ol { list-style: decimal; }
+.agent-markdown li { margin: 0.15rem 0; }
+.agent-markdown blockquote { margin: 0.5rem 0; border-left: 3px solid var(--snap-outline); padding-left: 0.75rem; color: var(--snap-muted); }
+.agent-table-wrap { max-width: 100%; overflow-x: auto; }
+.agent-markdown table { margin: 0.5rem 0; border-collapse: collapse; }
+.agent-markdown img { max-width: 100%; height: auto; }
+.agent-markdown th, .agent-markdown td { border: 1px solid var(--snap-outline); padding: 0.25rem 0.5rem; text-align: left; }
+.agent-markdown a { color: var(--snap-cobalt); text-decoration: underline; }
+.agent-markdown code { border-radius: 4px; background: var(--snap-surface-2); padding: 0.08rem 0.3rem; font-family: "JetBrains Mono Variable", ui-monospace, monospace; font-size: 0.9em; }
+.agent-markdown pre code { background: transparent; padding: 0; }
+.agent-code-block { position: relative; min-width: 0; max-width: 100%; margin: 0.5rem 0; }
+.agent-code-block > button { position: absolute; right: 0.5rem; top: 0.5rem; z-index: 1; border: 1px solid var(--snap-outline); border-radius: 6px; background: var(--snap-surface); padding: 0.1rem 0.4rem; font-size: 0.65rem; color: var(--snap-muted); }
+.agent-code-block pre { max-width: 100%; overflow-x: auto; border-radius: 8px; background: var(--snap-surface-2); padding: 0.75rem; font-family: "JetBrains Mono Variable", ui-monospace, monospace; font-size: 0.8rem; }
+
+/* 代理聊天动态状态点 */
+.agent-thinking-dots { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2px; }
+.agent-thinking-dots > span { width: 4px; height: 4px; border-radius: 9999px; background: currentColor; animation: agent-thinking-dot 1.2s infinite ease-in-out; }
+.agent-thinking-dots > span:nth-child(2) { animation-delay: 0.15s; }
+.agent-thinking-dots > span:nth-child(3) { animation-delay: 0.3s; }
+@keyframes agent-thinking-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-thinking-dots > span { animation: none; opacity: 0.7; }
+}
+
+
+/* 文件差异（git 风格颜色） */
+.agent-diff-line { padding: 0 0.75rem; white-space: pre-wrap; word-break: break-all; }
+.agent-diff-line--add { background: var(--snap-diff-add-bg); color: var(--snap-diff-add-text); }
+.agent-diff-line--del { background: var(--snap-diff-del-bg); color: var(--snap-diff-del-text); }
+.agent-diff-line--hunk { background: var(--snap-diff-hunk-bg); color: var(--snap-diff-hunk-text); }
+.agent-diff-line--header { color: var(--snap-muted); font-weight: 700; }
+.agent-diff-line--context { color: var(--snap-ink); }

@@ -51,6 +51,26 @@ import {TaskTree, type TaskStartFeedback} from './components/TaskTree'
 import {GitLabImportDialog} from './components/GitLabImportDialog'
 import {TerminalShortcutSettings} from './components/TerminalShortcutSettings'
 import {TerminalView} from './components/TerminalView'
+import {AgentChatView} from './components/AgentChatView'
+import {
+	appendUserMessage,
+	applyAgentEvent,
+	applyAgentSessionEvent,
+	createAgentChatState,
+	createAgentSessionRecord,
+	queuedMessageToSend,
+	queuedMessageToSteer,
+	queuedMessageWithText,
+	resolveAgentApproval,
+	resolveAgentQuestion,
+	type AgentChatState,
+	type AgentAttachment,
+	type AgentInputPart,
+	type AgentQuestionAnswer,
+	type AgentSessionRecord,
+	type QueuedAgentMessage,
+} from './agent-chat'
+import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
 import {UpdateControl} from './components/UpdateControl'
 import {TerminalSessionRegistry} from './terminal-session'
 import {
@@ -98,6 +118,8 @@ import {
 	type ExtraInfo,
 	type ExtraInfoField,
 	type ExtraInfoParameterInputType,
+	type AgentChatPermissionMode,
+	type AgentKind,
 	type GitLabImportResult,
 	type LifecycleCommand,
 	type LifecycleCommandChain,
@@ -175,6 +197,19 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [treeWidth, setTreeWidth] = useState(360)
   const [selectedTaskID, setSelectedTaskID] = useState<string>()
   const [selectedTerminalID, setSelectedTerminalID] = useState<string>()
+  const [agentSessions, setAgentSessions] = useState<AgentSessionRecord[]>([])
+  const [agentHistories, setAgentHistories] = useState<AgentHistoryRecord[]>([])
+  const [selectedAgentSessionID, setSelectedAgentSessionID] = useState<string>()
+  const [agentChatStates, setAgentChatStates] = useState<Record<string, AgentChatState>>({})
+  const [agentMessageQueues, setAgentMessageQueues] = useState<Record<string, QueuedAgentMessage[]>>({})
+  const selectedAgentSessionIDRef = useRef<string | undefined>(undefined)
+  const agentSessionsRef = useRef<AgentSessionRecord[]>([])
+  const agentChatStatesRef = useRef<Record<string, AgentChatState>>({})
+  const agentMessageQueuesRef = useRef<Record<string, QueuedAgentMessage[]>>({})
+  const lastAgentSessionStatesRef = useRef<Record<string, AgentSessionRecord['state']>>({})
+  const sendAgentMessageRef = useRef(sendAgentMessage)
+  const steerAgentMessageRef = useRef(steerAgentMessage)
+  const autoSteeringSessionIDsRef = useRef<Set<string>>(new Set())
   const [activeTaskStatus, setActiveTaskStatus] = useState<TaskStatus>('pending')
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({})
   const [taskDialogOpen, setTaskDialogOpen] = useState(false)
@@ -231,6 +266,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [taskMenuItemEditorMode, setTaskMenuItemEditorMode] = useState<'create' | 'edit'>()
   const [taskMenuItemEditorTab, setTaskMenuItemEditorTab] = useState<'basic' | 'scripts'>('basic')
 	const taskMenuItemIsCommand = taskMenuItemDraft?.kind === 'command'
+	const taskMenuItemIsAgentChat = taskMenuItemDraft?.kind === 'agent-chat'
 	const taskMenuItemIsShelvingToggle = taskMenuItemDraft?.kind === 'toggle-shelved'
   const [scriptHelpAnchor, setScriptHelpAnchor] = useState<HTMLElement>()
   const [message, setMessage] = useState<Notification>()
@@ -300,6 +336,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 		setExtraInfoTemplates(loadedExtraInfoTemplates)
 		setExtraInfos(loadedExtraInfos)
 		setQuickInputs(loadedQuickInputs)
+		setAgentHistories(loadAllAgentHistories())
         const width = clampTaskTreeWidth(loadedSettings.taskTreeWidth)
         currentTreeWidth.current = width
         setTreeWidth(width)
@@ -353,6 +390,84 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   useEffect(() => api.onCloseRequested(() => setQuitDialogOpen(true)), [])
 
   useEffect(() => {
+    selectedAgentSessionIDRef.current = selectedAgentSessionID
+  }, [selectedAgentSessionID])
+
+  useEffect(() => {
+    agentSessionsRef.current = agentSessions
+  }, [agentSessions])
+
+  useEffect(() => {
+    agentChatStatesRef.current = agentChatStates
+  }, [agentChatStates])
+
+  useEffect(() => {
+    sendAgentMessageRef.current = sendAgentMessage
+  })
+
+  useEffect(() => {
+    steerAgentMessageRef.current = steerAgentMessage
+  })
+
+  // 工具调用完成后即时附加；会话回到空闲时补发剩余队首消息。
+  useEffect(() => {
+    const previousStates = lastAgentSessionStatesRef.current
+    const nextStates: Record<string, AgentSessionRecord['state']> = {}
+    for (const session of agentSessions) {
+      nextStates[session.id] = session.state
+      if (queuedMessageToSend(previousStates[session.id], session, agentMessageQueuesRef.current[session.id] ?? [])) {
+        drainQueuedMessage(session.id)
+      }
+    }
+    lastAgentSessionStatesRef.current = nextStates
+  }, [agentSessions])
+
+  useEffect(() => {
+    const unsubscribe = api.onAgentEvent((event) => {
+      if (finishedTerminalTaskIDs.current.has(event.taskId)) {
+        return
+      }
+      setAgentChatStates((current) => ({
+        ...current,
+        [event.sessionId]: applyAgentEvent(current[event.sessionId] ?? createAgentChatState(), event),
+      }))
+      setAgentSessions((current) => current.map((session) => {
+        if (session.id !== event.sessionId) {
+          return session
+        }
+        const updated = applyAgentSessionEvent(session, event)
+        if (event.type === 'turn.completed' && !event.data?.queued && selectedAgentSessionIDRef.current !== session.id) {
+          return {...updated, status: updated.status === 'error' ? 'error' : 'unread'}
+        }
+        return updated
+      }))
+      if (event.type === 'tool.completed') {
+        drainQueuedMessage(event.sessionId)
+      }
+      if (event.type === 'error' && event.data?.message) {
+        showErrorMessage(event.data.message)
+      }
+    })
+    return unsubscribe
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      for (const session of agentSessions) {
+        const chat = agentChatStates[session.id]
+        if (!session.sessionRef || !chat || chat.items.length === 0) {
+          continue
+        }
+        saveAgentHistory({
+          taskId: session.taskId, agent: session.agent, sessionRef: session.sessionRef,
+          title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat.items,
+        })
+      }
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [agentSessions, agentChatStates])
+
+  useEffect(() => {
     const preventFileDropNavigation = (event: DragEvent) => {
       if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) {
         return
@@ -373,11 +488,22 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
 	useEffect(() => api.onLifecycleEvent((updated) => {
 		setTasks((current) => mergeLifecycleTask(current, updated))
+		if (updated.status === 'completed') {
+			setAgentSessions((current) => current.filter((session) => session.taskId !== updated.id))
+			removeTaskAgentHistories(updated.id)
+			setAgentHistories((current) => current.filter((history) => history.taskId !== updated.id))
+		}
 		const targetStatus = lifecycleStatusTargets.current.get(updated.id)
 		if (targetStatus === 'running' && updated.status === 'running') {
 			activateStartedTask(updated.id)
 		}
 	}), [activeTaskStatus, settings])
+
+  useEffect(() => {
+    if (selectedAgentSessionID && !agentSessions.some((session) => session.id === selectedAgentSessionID)) {
+      setSelectedAgentSessionID(undefined)
+    }
+  }, [agentSessions, selectedAgentSessionID])
 
 	useEffect(() => {
 		if (initializedExtraInfoGroups.current || extraInfoTemplates.length === 0) {
@@ -434,6 +560,8 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
   const selectedTask = tasks.find((task) => task.id === selectedTaskID)
   const selectedTerminal = terminals.find((terminal) => terminal.id === selectedTerminalID)
+  const selectedAgentSession = agentSessions.find((session) => session.id === selectedAgentSessionID)
+  const selectedAgentNoteKey = selectedAgentSession ? terminalEventKey(selectedAgentSession.taskId, selectedAgentSession.id) : undefined
 	const taskMenuItems = settings?.taskMenuItems?.length ? settings.taskMenuItems : defaultTaskMenuItems
 	const activeTaskTemplate = settings?.taskTemplates?.find((template) => template.id === settings.activeTaskTemplateId)
 	const selectedTaskTemplate = taskTemplateForRecord(settings, selectedTask, activeTaskTemplate)
@@ -901,6 +1029,30 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 		setTerminalNoteClearPreferences((current) => clearTaskTerminalNoteClearPreferences(current, finishTask.id))
       clearTaskTerminalTracking(finishTask.id, terminalTitleParserStates.current, pendingTerminalEvents.current, registeredTerminalKeys.current)
       setTerminals((current) => current.filter((terminal) => terminal.taskId !== finishTask.id))
+      setAgentSessions((current) => current.filter((session) => session.taskId !== finishTask.id))
+      setAgentChatStates((current) => {
+        const next = {...current}
+        for (const session of agentSessionsRef.current) {
+          if (session.taskId === finishTask.id) {
+            delete next[session.id]
+          }
+        }
+        return next
+      })
+      updateAgentMessageQueues((current) => {
+        const next = {...current}
+        for (const session of agentSessionsRef.current) {
+          if (session.taskId === finishTask.id) {
+            delete next[session.id]
+          }
+        }
+        return next
+      })
+      if (selectedAgentSession?.taskId === finishTask.id) {
+        setSelectedAgentSessionID(undefined)
+      }
+      removeTaskAgentHistories(finishTask.id)
+      setAgentHistories((current) => current.filter((history) => history.taskId !== finishTask.id))
       if (selectedTaskID === finishTask.id) {
         setSelectedTerminalID(undefined)
       }
@@ -935,6 +1087,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       if (addTerminal(created)) {
         setSelectedTaskID(taskID)
         setSelectedTerminalID(created.id)
+        setSelectedAgentSessionID(undefined)
       }
     } catch (error) {
       showError(error, setMessage)
@@ -947,7 +1100,328 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       if (result.terminal && addTerminal(result.terminal)) {
         setSelectedTaskID(taskID)
         setSelectedTerminalID(result.terminal.id)
+        setSelectedAgentSessionID(undefined)
       }
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const startAgentChat = async (taskID: string, agent: AgentKind) => {
+    try {
+      const info = await api.startAgentChat(taskID, agent)
+      const record = createAgentSessionRecord(info)
+      setAgentSessions((current) => current.some((session) => session.id === record.id)
+        ? current.map((session) => session.id === record.id ? {...session, ...record, status: session.status === 'unread' ? 'unread' : record.status} : session)
+        : [...current, record])
+      setAgentChatStates((current) => current[record.id] ? current : {...current, [record.id]: createAgentChatState()})
+      setSelectedTaskID(taskID)
+      setSelectedTerminalID(undefined)
+      setSelectedAgentSessionID(record.id)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const selectAgentSession = (session: AgentSessionRecord) => {
+    setSelectedTaskID(session.taskId)
+    setSelectedTerminalID(undefined)
+    setSelectedAgentSessionID(session.id)
+    setAgentSessions((current) => current.map((item) => item.id === session.id && item.status === 'unread'
+      ? {...item, status: item.state === 'working' ? 'working' : 'idle'}
+      : item))
+  }
+
+  const renameAgentSession = (session: AgentSessionRecord, alias: string | undefined) => {
+    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, alias} : item))
+  }
+
+  async function sendAgentMessage(session: AgentSessionRecord, parts: AgentInputPart[], text: string, attachments: AgentAttachment[]) {
+    const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const sessionTitle = text.trim().startsWith('/') ? '' : agentSessionTitleFromMessage(text)
+    setAgentSessions((current) => current.map((item) => item.id === session.id && !item.title && sessionTitle ? {...item, title: sessionTitle} : item))
+    setAgentChatStates((current) => ({
+      ...current,
+      [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text, attachments),
+    }))
+    try {
+      await api.sendAgentMessage(session.taskId, session.id, parts)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  /** 同步更新队列状态和 ref，自动发送逻辑读到的是最新队列。 */
+  function updateAgentMessageQueues(update: (current: Record<string, QueuedAgentMessage[]>) => Record<string, QueuedAgentMessage[]>) {
+    const next = update(agentMessageQueuesRef.current)
+    agentMessageQueuesRef.current = next
+    setAgentMessageQueues(next)
+  }
+
+  /** 把执行中编辑好的消息加入指定会话的待发送队列。 */
+  const enqueueAgentMessage = (sessionID: string, parts: AgentInputPart[], text: string, attachments: AgentAttachment[]) => {
+    const message: QueuedAgentMessage = {
+      id: `queued-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      text, parts, attachments,
+    }
+    updateAgentMessageQueues((current) => ({...current, [sessionID]: [...(current[sessionID] ?? []), message]}))
+  }
+
+  /** 修改尚未发送的排队消息文字，保留 skill 和附件。 */
+  const editAgentQueuedMessage = (sessionID: string, messageID: string, text: string) => {
+    updateAgentMessageQueues((current) => ({
+      ...current,
+      [sessionID]: (current[sessionID] ?? []).map((message) => message.id === messageID ? queuedMessageWithText(message, text) : message),
+    }))
+  }
+
+  /** 删除尚未发送的排队消息。 */
+  const removeAgentQueuedMessage = (sessionID: string, messageID: string) => {
+    updateAgentMessageQueues((current) => ({
+      ...current,
+      [sessionID]: (current[sessionID] ?? []).filter((message) => message.id !== messageID),
+    }))
+  }
+
+  /** 把排队消息立即附加到正在执行的回合，成功后从队列移到时间线。 */
+  async function steerAgentMessage(session: AgentSessionRecord, message: QueuedAgentMessage): Promise<boolean> {
+    try {
+      await api.steerAgentMessage(session.taskId, session.id, message.parts)
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+    removeAgentQueuedMessage(session.id, message.id)
+    const text = message.text || '（附件）'
+    const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const sessionTitle = text.trim().startsWith('/') ? '' : agentSessionTitleFromMessage(text)
+    setAgentSessions((current) => current.map((item) => item.id === session.id && !item.title && sessionTitle ? {...item, title: sessionTitle} : item))
+    setAgentChatStates((current) => ({
+      ...current,
+      [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text, message.attachments),
+    }))
+    return true
+  }
+
+  /** 把指定会话的队首消息附加到当前回合，或作为新消息发送；同一会话同一时刻只处理一条。 */
+  function drainQueuedMessage(sessionID: string) {
+    if (autoSteeringSessionIDsRef.current.has(sessionID)) {
+      return
+    }
+    const session = agentSessionsRef.current.find((item) => item.id === sessionID)
+    if (!session || session.status === 'question') {
+      return
+    }
+    const queue = agentMessageQueuesRef.current[sessionID] ?? []
+    if (session.state === 'working') {
+      const message = queuedMessageToSteer(session, queue)
+      if (!message) {
+        return
+      }
+      autoSteeringSessionIDsRef.current.add(sessionID)
+      void steerAgentMessageRef.current(session, message).then((sent) => {
+        autoSteeringSessionIDsRef.current.delete(sessionID)
+        const current = agentSessionsRef.current.find((item) => item.id === sessionID)
+        if (sent && current?.state === 'idle') {
+          // 附加请求发出后回合结束，继续补发队列里的下一条。
+          drainQueuedMessage(sessionID)
+        }
+      }).catch(() => {
+        autoSteeringSessionIDsRef.current.delete(sessionID)
+      })
+      return
+    }
+    if (session.state === 'idle') {
+      const message = queue[0]
+      if (!message) {
+        return
+      }
+      updateAgentMessageQueues((current) => ({
+        ...current,
+        [sessionID]: (current[sessionID] ?? []).filter((item) => item.id !== message.id),
+      }))
+      void sendAgentMessageRef.current(session, message.parts, message.text || '（附件）', message.attachments)
+    }
+  }
+
+  const retryLastAgentMessage = async (session: AgentSessionRecord) => {
+    const chat = agentChatStatesRef.current[session.id]
+    const lastUser = [...(chat?.items ?? [])].reverse().find((item) => item.kind === 'user')
+    if (!lastUser?.text) {
+      return
+    }
+    const parts: AgentInputPart[] = [{type: 'text', text: lastUser.text}]
+    for (const attachment of lastUser.attachments ?? []) {
+      parts.push({type: 'attachment', attachmentId: attachment.id})
+    }
+    await sendAgentMessage(session, parts, lastUser.text, lastUser.attachments ?? [])
+  }
+
+  const stopAgentTurn = async (session: AgentSessionRecord) => {
+    try {
+      await api.interruptAgentTurn(session.taskId, session.id)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const setAgentMode = async (session: AgentSessionRecord, mode: AgentChatPermissionMode) => {
+    const previous = session.mode
+    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, mode} : item))
+    try {
+      await api.setAgentPermissionMode(session.taskId, session.id, mode)
+    } catch (error) {
+      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, mode: previous} : item))
+      showError(error, setMessage)
+    }
+  }
+
+  const setAgentModel = async (session: AgentSessionRecord, model: string) => {
+    const previous = session.model
+    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, model} : item))
+    try {
+      await api.setAgentModel(session.taskId, session.id, model)
+    } catch (error) {
+      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, model: previous} : item))
+      showError(error, setMessage)
+    }
+  }
+
+  const respondAgentApproval = async (session: AgentSessionRecord, requestID: string, decision: string) => {
+    setAgentChatStates((current) => ({
+      ...current,
+      [session.id]: resolveAgentApproval(current[session.id], requestID, decision),
+    }))
+    setAgentSessions((current) => current.map((item) => item.id === session.id && item.status === 'question' ? {...item, status: 'working'} : item))
+    try {
+      await api.respondAgentApproval(session.taskId, session.id, requestID, decision)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const answerAgentQuestion = async (session: AgentSessionRecord, requestID: string, answers: AgentQuestionAnswer[]) => {
+    setAgentChatStates((current) => ({
+      ...current,
+      [session.id]: resolveAgentQuestion(current[session.id], requestID),
+    }))
+    setAgentSessions((current) => current.map((item) => item.id === session.id && item.status === 'question' ? {...item, status: 'working'} : item))
+    try {
+      await api.answerAgentQuestion(session.taskId, session.id, requestID, answers)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const upsertAgentHistory = (record: AgentHistoryRecord) => {
+    setAgentHistories((current) => [...current.filter((history) => !(history.taskId === record.taskId && history.agent === record.agent && history.sessionRef === record.sessionRef)), record])
+  }
+
+  const removeAgentSession = (session: AgentSessionRecord, persistHistory = true) => {
+    const chat = agentChatStatesRef.current[session.id]
+    if (persistHistory && session.sessionRef && (chat?.items.length ?? 0) > 0) {
+      const record: AgentHistoryRecord = {
+        taskId: session.taskId, agent: session.agent, sessionRef: session.sessionRef,
+        title: session.title, alias: session.alias, mode: session.mode, updatedAt: Date.now(), items: chat?.items ?? [],
+      }
+      saveAgentHistory(record)
+      upsertAgentHistory(record)
+    }
+    setAgentSessions((current) => current.filter((item) => item.id !== session.id))
+    setAgentChatStates((current) => {
+      const next = {...current}
+      delete next[session.id]
+      return next
+    })
+    updateAgentMessageQueues((current) => {
+      const next = {...current}
+      delete next[session.id]
+      return next
+    })
+    const noteKey = terminalEventKey(session.taskId, session.id)
+    setTerminalNotes((current) => clearTerminalNotes(current, noteKey))
+    setTerminalNoteClearPreferences((current) => clearTerminalNoteClearPreferences(current, noteKey))
+    if (selectedAgentSessionID === session.id) {
+      setSelectedAgentSessionID(undefined)
+    }
+  }
+
+  const restoreAgentSession = async (history: AgentHistoryRecord) => {
+    const live = agentSessionsRef.current.find((session) => (
+      session.taskId === history.taskId && session.agent === history.agent && session.sessionRef === history.sessionRef
+    ))
+    if (live) {
+      setSelectedTaskID(live.taskId)
+      setSelectedTerminalID(undefined)
+      setSelectedAgentSessionID(live.id)
+      return
+    }
+    try {
+      const info = await api.resumeAgentChat(history.taskId, history.agent, history.sessionRef)
+      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: history.title, alias: history.alias}
+      setAgentSessions((current) => [...current, record])
+      setAgentChatStates((current) => ({
+        ...current,
+        [record.id]: {...createAgentChatState(), items: history.items},
+      }))
+      setSelectedTaskID(history.taskId)
+      setSelectedTerminalID(undefined)
+      setSelectedAgentSessionID(record.id)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const clearAgentChat = (session: AgentSessionRecord) => {
+    setAgentChatStates((current) => ({...current, [session.id]: createAgentChatState()}))
+    if (session.sessionRef) {
+      removeAgentHistory(session.taskId, session.agent, session.sessionRef)
+    }
+    setAgentHistories((current) => current.filter((history) => !(history.taskId === session.taskId && history.agent === session.agent && history.sessionRef === session.sessionRef)))
+  }
+
+  const closeAgentChat = async (session: AgentSessionRecord) => {
+    if (session.state === 'working' && !window.confirm('代理正在执行，确定关闭会话？')) {
+      return
+    }
+    // Remove the row immediately so a slow agent shutdown does not block the UI.
+    removeAgentSession(session)
+    try {
+      await api.closeAgentChat(session.taskId, session.id)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const restartAgentChat = async (session: AgentSessionRecord) => {
+    removeAgentSession(session)
+    void api.closeAgentChat(session.taskId, session.id).catch((error) => showError(error, setMessage))
+    await startAgentChat(session.taskId, session.agent)
+  }
+
+  const selectAgentAttachments = async (session: AgentSessionRecord) => {
+    return api.selectAgentAttachments(session.taskId, session.id)
+  }
+
+  const addAgentAttachmentPaths = async (session: AgentSessionRecord, paths: string[]) => {
+    return api.addAgentAttachmentPaths(session.taskId, session.id, paths)
+  }
+
+  const addAgentAttachmentData = async (session: AgentSessionRecord, name: string, mediaType: string, data: string) => {
+    return api.addAgentAttachmentData(session.taskId, session.id, name, mediaType, data)
+  }
+
+  const removeAgentAttachment = async (session: AgentSessionRecord, attachmentID: string) => {
+    try {
+      await api.removeAgentAttachment(session.taskId, session.id, attachmentID)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const compactAgentChat = async (session: AgentSessionRecord) => {
+    try {
+      await api.compactAgentChat(session.taskId, session.id)
     } catch (error) {
       showError(error, setMessage)
     }
@@ -1005,6 +1479,12 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 			setTerminalNotes((current) => selectedDeletableTaskIDs.reduce((remaining, taskID) => clearTaskTerminalNotes(remaining, taskID), current))
 			setTerminalNoteClearPreferences((current) => selectedDeletableTaskIDs.reduce((remaining, taskID) => clearTaskTerminalNoteClearPreferences(remaining, taskID), current))
 				setTerminals((current) => current.filter((terminal) => !deletedTaskIDSet.has(terminal.taskId)))
+				setAgentSessions((current) => current.filter((session) => !deletedTaskIDSet.has(session.taskId)))
+				setAgentHistories((current) => current.filter((history) => !deletedTaskIDSet.has(history.taskId)))
+				setSelectedAgentSessionID(undefined)
+				for (const taskID of deletedTaskIDSet) {
+					removeTaskAgentHistories(taskID)
+				}
 				setExpandedTasks((current) => Object.fromEntries(Object.entries(current).filter(([taskID]) => !deletedTaskIDSet.has(taskID))))
 				for (const taskID of deletedTaskIDSet) {
 					terminalSessions.current?.disposeTask(taskID)
@@ -1146,9 +1626,10 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         kind: taskMenuItemDraft.kind,
         name: taskMenuItemDraft.name.trim(),
         unshelveName: taskMenuItemDraft.kind === 'toggle-shelved' ? taskMenuItemDraft.unshelveName?.trim() : undefined,
+        agent: taskMenuItemDraft.kind === 'agent-chat' ? taskMenuItemDraft.agent : undefined,
         showTerminal: false,
       }
-    if (!item.name || (item.kind === 'command' && !item.command) || (item.kind === 'toggle-shelved' && !item.unshelveName)) {
+    if (!item.name || (item.kind === 'command' && !item.command) || (item.kind === 'agent-chat' && !item.agent) || (item.kind === 'toggle-shelved' && !item.unshelveName)) {
       showErrorMessage(item.kind === 'command' ? '菜单名称和启动命令不能为空' : '菜单名称不能为空')
       return
     }
@@ -1350,6 +1831,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
               <TaskTree
                 tasks={tasks}
                 terminals={terminals}
+                agentSessions={agentSessions}
                 menuItems={taskMenuItems}
                 activeStatus={activeTaskStatus}
 					taskDeletionSelectionMode={taskDeletionSelectionMode}
@@ -1357,6 +1839,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 expandedTasks={expandedTasks}
                 selectedTaskID={selectedTaskID}
                 selectedTerminalId={selectedTerminalID}
+                selectedAgentSessionId={selectedAgentSessionID}
                 startedTaskFeedback={startedTaskFeedback}
                 onChangeStatus={(status) => void changeActiveTaskStatus(status)}
 					onToggleTaskDeletion={toggleTaskDeletion}
@@ -1364,11 +1847,14 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onSelectTask={(task) => {
                   setSelectedTaskID(task.id)
                   setSelectedTerminalID(undefined)
+                  setSelectedAgentSessionID(undefined)
                 }}
                 onSelectTerminal={(terminal) => {
                   setSelectedTaskID(terminal.taskId)
                   setSelectedTerminalID(terminal.id)
+                  setSelectedAgentSessionID(undefined)
                 }}
+                onSelectAgentSession={selectAgentSession}
                 onCreateTerminal={(taskID) => void createTerminal(taskID)}
                 onEditTask={(taskID) => {
                   const task = tasks.find((current) => current.id === taskID)
@@ -1378,12 +1864,15 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 }}
                 onOpenTaskFolder={(taskID) => void openTaskFolder(taskID)}
                 onRunMenuCommand={(taskID, itemID) => void runTaskMenuCommand(taskID, itemID)}
+                onStartAgentChat={(taskID, agent) => void startAgentChat(taskID, agent)}
                 onStartTask={(taskID) => void startTask(taskID)}
 				onFinishTask={(taskID) => setFinishTask(tasks.find((task) => task.id === taskID))}
 				onRetryLifecycle={(taskID) => void retryLifecycleChain(taskID)}
                 onSetTaskShelved={(taskID, shelved) => void setTaskShelved(taskID, shelved)}
                 onCloseTerminal={(terminal) => void closeTerminal(terminal)}
+                onCloseAgentSession={(session) => void closeAgentChat(session)}
                 onAliasChange={renameTerminal}
+                onAgentSessionAliasChange={renameAgentSession}
                 onReorderTasks={(taskID, targetTaskID, position) => void reorderTasks(taskID, targetTaskID, position)}
               />
             </div>
@@ -1411,7 +1900,58 @@ const closeTerminal = async (terminal: TerminalRecord) => {
             className="taskai-panel-resizer w-[6px] cursor-col-resize bg-snap-outline/25 transition-colors hover:bg-snap-cobalt"
           />
           <div className="taskai-content-pane" style={{minWidth: 0, minHeight: 0}}>
-            {selectedTerminal ? (
+            {selectedAgentSession ? (
+              <AgentChatView
+                key={selectedAgentSession.id}
+                session={selectedAgentSession}
+                chat={agentChatStates[selectedAgentSession.id] ?? createAgentChatState()}
+                queuedMessages={agentMessageQueues[selectedAgentSession.id] ?? []}
+                onSend={(parts, text, attachments) => void sendAgentMessage(selectedAgentSession, parts, text, attachments)}
+                onQueue={(parts, text, attachments) => enqueueAgentMessage(selectedAgentSession.id, parts, text, attachments)}
+                onEditQueued={(messageID, text) => editAgentQueuedMessage(selectedAgentSession.id, messageID, text)}
+                onRemoveQueued={(messageID) => removeAgentQueuedMessage(selectedAgentSession.id, messageID)}
+                onSteerQueued={(messageID) => {
+                  const message = (agentMessageQueues[selectedAgentSession.id] ?? []).find((item) => item.id === messageID)
+                  if (message) {
+                    void steerAgentMessage(selectedAgentSession, message)
+                  }
+                }}
+                onStop={() => void stopAgentTurn(selectedAgentSession)}
+                onNewSession={() => void restartAgentChat(selectedAgentSession)}
+                onClose={() => void closeAgentChat(selectedAgentSession)}
+                onSetMode={(mode) => void setAgentMode(selectedAgentSession, mode)}
+                onSetModel={(model) => void setAgentModel(selectedAgentSession, model)}
+                histories={agentHistories.filter((history) => history.taskId === selectedAgentSession.taskId && history.agent === selectedAgentSession.agent)}
+                onRestoreHistory={(history) => void restoreAgentSession(history)}
+                onClearChat={() => clearAgentChat(selectedAgentSession)}
+                onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
+                onRespondApproval={(requestID, decision) => void respondAgentApproval(selectedAgentSession, requestID, decision)}
+                onAnswerQuestion={(requestID, answers) => void answerAgentQuestion(selectedAgentSession, requestID, answers)}
+                onSelectAttachments={() => selectAgentAttachments(selectedAgentSession)}
+                onAddAttachmentPaths={(paths) => addAgentAttachmentPaths(selectedAgentSession, paths)}
+                onAddAttachmentData={(name, mediaType, data) => addAgentAttachmentData(selectedAgentSession, name, mediaType, data)}
+                onRemoveAttachment={(attachmentID) => void removeAgentAttachment(selectedAgentSession, attachmentID)}
+                onCompact={() => void compactAgentChat(selectedAgentSession)}
+                notes={selectedAgentNoteKey ? terminalNotesForSession(terminalNotes, selectedAgentNoteKey) : []}
+                noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
+                clearNotesAfterAction={selectedAgentNoteKey ? terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, selectedAgentNoteKey) : true}
+                onAddNote={(note) => {
+                  if (selectedAgentNoteKey) {
+                    setTerminalNotes((current) => appendTerminalNote(current, selectedAgentNoteKey, note))
+                  }
+                }}
+                onClearNotes={() => {
+                  if (selectedAgentNoteKey) {
+                    setTerminalNotes((current) => clearTerminalNotes(current, selectedAgentNoteKey))
+                  }
+                }}
+                onClearNotesAfterActionChange={(clearAfterAction) => {
+                  if (selectedAgentNoteKey) {
+                    setTerminalNoteClearPreferences((current) => setTerminalNoteClearAfterAction(current, selectedAgentNoteKey, clearAfterAction))
+                  }
+                }}
+              />
+            ) : selectedTerminal ? (
               <TerminalView
                 key={selectedTerminal.id}
                 terminal={selectedTerminal}
@@ -1999,15 +2539,25 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <div key={item.id} className="flex items-center gap-2 px-3 py-2">
                       <div className="min-w-0 flex-1">
                         <span className="block text-sm font-bold text-snap-ink truncate">{item.name}</span>
-                        <span className="block text-xs text-snap-muted truncate">{item.kind === 'command' ? item.command : '系统固定操作'}</span>
+                        <span className="block text-xs text-snap-muted truncate">{item.kind === 'command' ? item.command : item.kind === 'agent-chat' ? '代理聊天' : '系统固定操作'}</span>
                       </div>
-                      <SnapChip>{item.kind === 'command' ? item.showTerminal ? '显示终端' : '后台启动' : '系统固定'}</SnapChip>
+                      <SnapChip>{item.kind === 'command' ? item.showTerminal ? '显示终端' : '后台启动' : item.kind === 'agent-chat' ? '代理聊天' : '系统固定'}</SnapChip>
                       <SnapButton variant="secondary" size="sm" aria-label={`编辑菜单项 ${item.name}`} onClick={() => openTaskMenuItemEditor(item)}>编辑</SnapButton>
                       <SnapIconButton title={`上移 ${item.name}`} aria-label={`上移 ${item.name}`} size="sm" disabled={index === 0} onClick={() => moveTaskMenuItem(item.id, -1)}><ArrowUp className="h-4 w-4" strokeWidth={2.25}/></SnapIconButton>
                       <SnapIconButton title={`下移 ${item.name}`} aria-label={`下移 ${item.name}`} size="sm" disabled={index === settingsDraft.taskMenuItems.length - 1} onClick={() => moveTaskMenuItem(item.id, 1)}><ArrowDown className="h-4 w-4" strokeWidth={2.25}/></SnapIconButton>
                     </div>
                   ))}
                 </div>
+                <Field label="代理聊天默认权限模式" hint="新建 Claude/Codex 聊天会话使用此模式；会话内可以临时切换。">
+                  <select
+                    className={selectClass}
+                    value={settingsDraft?.agentChatPermissionMode ?? 'bypass'}
+                    onChange={(event) => updateSettingsDraft({agentChatPermissionMode: event.target.value === 'approval' ? 'approval' : 'bypass'})}
+                  >
+                    <option value="bypass">跳过权限（和终端一致）</option>
+                    <option value="approval">每次操作前询问</option>
+                  </select>
+                </Field>
               </div>}
 
               {settingsTab === 'status' && <div className="grid gap-4">
@@ -2185,7 +2735,12 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 </label>
               </>}
 
-              {taskMenuItemEditorTab === 'basic' && !taskMenuItemIsCommand && <>
+              {taskMenuItemEditorTab === 'basic' && taskMenuItemIsAgentChat && <>
+                <span className="text-sm text-snap-muted">此菜单项由启动时检测自动添加，可改名、排序或删除。</span>
+                <Field label="菜单名称"><Input autoFocus required value={taskMenuItemDraft.name} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, name: event.target.value} : current)}/></Field>
+              </>}
+
+              {taskMenuItemEditorTab === 'basic' && !taskMenuItemIsCommand && !taskMenuItemIsAgentChat && <>
                 <span className="text-sm text-snap-muted">系统固定操作不可修改。</span>
                 {taskMenuItemIsShelvingToggle ? <>
                   <Field label="搁置任务名称"><Input autoFocus required value={taskMenuItemDraft.name} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, name: event.target.value} : current)}/></Field>
@@ -2227,7 +2782,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
             </div>
 
             <SnapDialogFooter>
-              {taskMenuItemEditorMode === 'edit' && taskMenuItemIsCommand && <SnapButton variant="danger" onClick={deleteTaskMenuItem}>删除菜单项</SnapButton>}
+              {taskMenuItemEditorMode === 'edit' && (taskMenuItemIsCommand || taskMenuItemIsAgentChat) && <SnapButton variant="danger" onClick={deleteTaskMenuItem}>删除菜单项</SnapButton>}
               <div className="flex-1"/>
               <SnapButton variant="secondary" onClick={closeTaskMenuItemEditor}>取消</SnapButton>
               <SnapButton type="submit" variant="primary">{taskMenuItemEditorMode === 'create' ? '添加菜单项' : '保存菜单项'}</SnapButton>
@@ -3590,8 +4145,15 @@ function updateTaskMenuItemScript(
   } : current)
 }
 
-function createCustomTaskMenuItem(): TaskMenuItem {
-  const randomID = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+function agentSessionTitleFromMessage(text: string): string {
+  const single = text.replace(/^\//, '').replace(/\s+/g, ' ').trim()
+  if (!single || single === '（附件）') {
+    return '附件会话'
+  }
+  return single.length > 40 ? `${single.slice(0, 40)}…` : single
+}
+
+function createCustomTaskMenuItem(): TaskMenuItem {  const randomID = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
   return {
     id: `custom-${randomID}`,
     kind: 'command',

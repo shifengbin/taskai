@@ -1,17 +1,182 @@
-export namespace application {
+export namespace agent {
+	
+	export class Attachment {
+	    id: string;
+	    name: string;
+	    path: string;
+	    kind: string;
+	    size: number;
+	    previewDataUrl?: string;
+	    copied: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new Attachment(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.name = source["name"];
+	        this.path = source["path"];
+	        this.kind = source["kind"];
+	        this.size = source["size"];
+	        this.previewDataUrl = source["previewDataUrl"];
+	        this.copied = source["copied"];
+	    }
+	}
+	export class Command {
+	    name: string;
+	    description?: string;
+	    argumentHint?: string;
+	    builtin?: boolean;
+	    kind: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Command(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.description = source["description"];
+	        this.argumentHint = source["argumentHint"];
+	        this.builtin = source["builtin"];
+	        this.kind = source["kind"];
+	    }
+	}
+	export class InputPart {
+	    type: string;
+	    text?: string;
+	    name?: string;
+	    path?: string;
+	    attachmentId?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new InputPart(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.type = source["type"];
+	        this.text = source["text"];
+	        this.name = source["name"];
+	        this.path = source["path"];
+	        this.attachmentId = source["attachmentId"];
+	    }
+	}
+	export class ModelInfo {
+	    value: string;
+	    displayName: string;
+	    description?: string;
+	    resolvedModel?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ModelInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.value = source["value"];
+	        this.displayName = source["displayName"];
+	        this.description = source["description"];
+	        this.resolvedModel = source["resolvedModel"];
+	    }
+	}
+	export class QuestionAnswer {
+	    questionId: string;
+	    answers: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new QuestionAnswer(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.questionId = source["questionId"];
+	        this.answers = source["answers"];
+	    }
+	}
+	export class Skill {
+	    name: string;
+	    description?: string;
+	    path?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Skill(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.description = source["description"];
+	        this.path = source["path"];
+	    }
+	}
+	export class SessionInfo {
+	    id: string;
+	    taskId: string;
+	    agent: string;
+	    state: string;
+	    mode: string;
+	    sessionRef?: string;
+	    model?: string;
+	    models?: ModelInfo[];
+	    commands?: Command[];
+	    skills?: Skill[];
+	
+	    static createFrom(source: any = {}) {
+	        return new SessionInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.taskId = source["taskId"];
+	        this.agent = source["agent"];
+	        this.state = source["state"];
+	        this.mode = source["mode"];
+	        this.sessionRef = source["sessionRef"];
+	        this.model = source["model"];
+	        this.models = this.convertValues(source["models"], ModelInfo);
+	        this.commands = this.convertValues(source["commands"], Command);
+	        this.skills = this.convertValues(source["skills"], Skill);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 
+}
+
+export namespace application {
+	
 	export class TaskMenuCommandResult {
 	    terminal?: terminal.Info;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TaskMenuCommandResult(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.terminal = this.convertValues(source["terminal"], terminal.Info);
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -34,15 +199,15 @@ export namespace application {
 }
 
 export namespace fonts {
-
+	
 	export class Candidate {
 	    family: string;
 	    spacing: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Candidate(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.family = source["family"];
@@ -53,16 +218,16 @@ export namespace fonts {
 }
 
 export namespace gitlab {
-
+	
 	export class ConnectionDefaults {
 	    address: string;
 	    username: string;
 	    token: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ConnectionDefaults(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.address = source["address"];
@@ -79,11 +244,11 @@ export namespace gitlab {
 	    archived: boolean;
 	    visibility: string;
 	    imported: boolean;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Project(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -100,21 +265,21 @@ export namespace gitlab {
 }
 
 export namespace main {
-
+	
 	export class GitLabProjectListResult {
 	    projects: gitlab.Project[];
 	    usesPlainHttp: boolean;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new GitLabProjectListResult(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.projects = this.convertValues(source["projects"], gitlab.Project);
 	        this.usesPlainHttp = source["usesPlainHttp"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -137,16 +302,16 @@ export namespace main {
 }
 
 export namespace quickinput {
-
+	
 	export class QuickInput {
 	    id: string;
 	    name: string;
 	    content: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new QuickInput(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -158,7 +323,7 @@ export namespace quickinput {
 }
 
 export namespace repositorygit {
-
+	
 	export class Repository {
 	    path: string;
 	    branch?: string;
@@ -169,11 +334,11 @@ export namespace repositorygit {
 	    remoteBranchExists: boolean;
 	    synchronized: boolean;
 	    action: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Repository(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.path = source["path"];
@@ -191,7 +356,7 @@ export namespace repositorygit {
 }
 
 export namespace settings {
-
+	
 	export class LifecycleCommand {
 	    id: string;
 	    kind: string;
@@ -201,11 +366,11 @@ export namespace settings {
 	    chainArgumentMode: string;
 	    documentation?: string;
 	    applicableHooks: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new LifecycleCommand(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -221,11 +386,11 @@ export namespace settings {
 	export class LifecycleCommandReference {
 	    commandId: string;
 	    arguments: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new LifecycleCommandReference(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.commandId = source["commandId"];
@@ -238,11 +403,11 @@ export namespace settings {
 	    commands: LifecycleCommandReference[];
 	    commandIds?: string[];
 	    applicableHooks: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new LifecycleCommandChain(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -251,7 +416,7 @@ export namespace settings {
 	        this.commandIds = source["commandIds"];
 	        this.applicableHooks = source["applicableHooks"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -270,16 +435,16 @@ export namespace settings {
 		    return a;
 		}
 	}
-
+	
 	export class LifecyclePreset {
 	    id: string;
 	    name: string;
 	    chains: Record<string, string>;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new LifecyclePreset(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -290,11 +455,11 @@ export namespace settings {
 	export class TaskScript {
 	    script?: string;
 	    arguments?: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TaskScript(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.script = source["script"];
@@ -309,13 +474,14 @@ export namespace settings {
 	    command?: string;
 	    arguments?: string[];
 	    showTerminal: boolean;
+	    agent?: string;
 	    beforeScript?: TaskScript;
 	    afterScript?: TaskScript;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TaskMenuItem(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -325,10 +491,11 @@ export namespace settings {
 	        this.command = source["command"];
 	        this.arguments = source["arguments"];
 	        this.showTerminal = source["showTerminal"];
+	        this.agent = source["agent"];
 	        this.beforeScript = this.convertValues(source["beforeScript"], TaskScript);
 	        this.afterScript = this.convertValues(source["afterScript"], TaskScript);
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -351,11 +518,11 @@ export namespace settings {
 	    originalPrefix: string;
 	    notePrefix: string;
 	    listSuffix: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TerminalNoteTemplate(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.originalPrefix = source["originalPrefix"];
@@ -368,11 +535,11 @@ export namespace settings {
 	    text?: string;
 	    key?: string;
 	    modifiers?: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TerminalShortcutStep(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.kind = source["kind"];
@@ -386,11 +553,11 @@ export namespace settings {
 	    shortcut: string;
 	    steps: TerminalShortcutStep[];
 	    includePrograms?: string[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TerminalShortcut(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -398,7 +565,7 @@ export namespace settings {
 	        this.steps = this.convertValues(source["steps"], TerminalShortcutStep);
 	        this.includePrograms = source["includePrograms"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -440,11 +607,11 @@ export namespace settings {
 	    brightMagenta: string;
 	    brightCyan: string;
 	    brightWhite: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TerminalTheme(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.background = source["background"];
@@ -484,6 +651,7 @@ export namespace settings {
 	    windowMaximized: boolean;
 	    shellPath: string;
 	    taskMenuItems: TaskMenuItem[];
+	    agentChatPermissionMode: string;
 	    activeTaskStatus: string;
 	    statusManagementMode: string;
 	    statusManagementHTTPPort: number;
@@ -496,11 +664,11 @@ export namespace settings {
 	    taskTemplates: task.TaskTemplate[];
 	    activeTaskTemplateId: string;
 	    presetVersion: number;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.workspaceRoot = source["workspaceRoot"];
@@ -515,6 +683,7 @@ export namespace settings {
 	        this.windowMaximized = source["windowMaximized"];
 	        this.shellPath = source["shellPath"];
 	        this.taskMenuItems = this.convertValues(source["taskMenuItems"], TaskMenuItem);
+	        this.agentChatPermissionMode = source["agentChatPermissionMode"];
 	        this.activeTaskStatus = source["activeTaskStatus"];
 	        this.statusManagementMode = source["statusManagementMode"];
 	        this.statusManagementHTTPPort = source["statusManagementHTTPPort"];
@@ -528,7 +697,7 @@ export namespace settings {
 	        this.activeTaskTemplateId = source["activeTaskTemplateId"];
 	        this.presetVersion = source["presetVersion"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -547,32 +716,32 @@ export namespace settings {
 		    return a;
 		}
 	}
-
-
-
-
-
+	
+	
+	
+	
+	
 
 }
 
 export namespace storage {
-
+	
 	export class GitLabImportResult {
 	    imported: number;
 	    skipped: number;
 	    infos: task.ExtraInfo[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new GitLabImportResult(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.imported = source["imported"];
 	        this.skipped = source["skipped"];
 	        this.infos = this.convertValues(source["infos"], task.ExtraInfo);
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -595,18 +764,18 @@ export namespace storage {
 }
 
 export namespace task {
-
+	
 	export class ExtraInfoParameter {
 	    key: string;
 	    displayName: string;
 	    required: boolean;
 	    inputType: string;
 	    value: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ExtraInfoParameter(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.key = source["key"];
@@ -621,11 +790,11 @@ export namespace task {
 	    displayName: string;
 	    value?: string;
 	    defaultValue?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ExtraInfoField(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.key = source["key"];
@@ -640,11 +809,11 @@ export namespace task {
 	    catalogue: string;
 	    fields: ExtraInfoField[];
 	    parameters: ExtraInfoParameter[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ExtraInfo(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -653,7 +822,7 @@ export namespace task {
 	        this.fields = this.convertValues(source["fields"], ExtraInfoField);
 	        this.parameters = this.convertValues(source["parameters"], ExtraInfoParameter);
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -672,18 +841,18 @@ export namespace task {
 		    return a;
 		}
 	}
-
-
+	
+	
 	export class ExtraInfoParameterDefinition {
 	    key: string;
 	    displayName: string;
 	    required: boolean;
 	    inputType: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ExtraInfoParameterDefinition(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.key = source["key"];
@@ -702,11 +871,11 @@ export namespace task {
 	    key?: string;
 	    keyDisplayName?: string;
 	    value?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new ExtraInfoTemplate(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -719,7 +888,7 @@ export namespace task {
 	        this.keyDisplayName = source["keyDisplayName"];
 	        this.value = source["value"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -753,11 +922,11 @@ export namespace task {
 	    workspacePath?: string;
 	    workspaceOwnership?: string;
 	    workspaceToken?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new LifecycleExecution(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.runId = source["runId"];
@@ -787,11 +956,11 @@ export namespace task {
 	    key?: string;
 	    keyDisplayName?: string;
 	    value?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TaskExtraInfo(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -805,7 +974,7 @@ export namespace task {
 	        this.keyDisplayName = source["keyDisplayName"];
 	        this.value = source["value"];
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -842,11 +1011,11 @@ export namespace task {
 	    templateFields: Record<string, any>;
 	    lifecycleChains: Record<string, string>;
 	    lifecycleExecution?: LifecycleExecution;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Task(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -865,7 +1034,7 @@ export namespace task {
 	        this.lifecycleChains = source["lifecycleChains"];
 	        this.lifecycleExecution = this.convertValues(source["lifecycleExecution"], LifecycleExecution);
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -884,7 +1053,7 @@ export namespace task {
 		    return a;
 		}
 	}
-
+	
 	export class TaskTemplateField {
 	    key: string;
 	    displayName: string;
@@ -894,11 +1063,11 @@ export namespace task {
 	    injectEnvironment: boolean;
 	    multiple: boolean;
 	    updatable?: boolean;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TaskTemplateField(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.key = source["key"];
@@ -915,18 +1084,18 @@ export namespace task {
 	    id: string;
 	    name: string;
 	    fields: TaskTemplateField[];
-
+	
 	    static createFrom(source: any = {}) {
 	        return new TaskTemplate(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
 	        this.name = source["name"];
 	        this.fields = this.convertValues(source["fields"], TaskTemplateField);
 	    }
-
+	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
 		    if (!a) {
 		        return a;
@@ -949,17 +1118,17 @@ export namespace task {
 }
 
 export namespace terminal {
-
+	
 	export class Info {
 	    id: string;
 	    taskId: string;
 	    state: string;
 	    command?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new Info(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.id = source["id"];
@@ -972,7 +1141,7 @@ export namespace terminal {
 }
 
 export namespace updater {
-
+	
 	export class State {
 	    status: string;
 	    version?: string;
@@ -981,11 +1150,11 @@ export namespace updater {
 	    assetName?: string;
 	    error?: string;
 	    installPath?: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new State(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.status = source["status"];
@@ -999,3 +1168,4 @@ export namespace updater {
 	}
 
 }
+
