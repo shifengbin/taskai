@@ -53,6 +53,7 @@ interface AgentChatViewProps {
   historyLoading?: boolean
   onLoadOlderHistory?(): void
   onRetryRestore?(): void
+  focusRequest?: number
   onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
   onClearChat(): void
   onRetryLastMessage(): void
@@ -94,6 +95,7 @@ export function AgentChatView({
   historyLoading = false,
   onLoadOlderHistory = () => {},
   onRetryRestore,
+  focusRequest = 0,
   onCheckAttachmentPaths,
   onClearChat,
   onRetryLastMessage,
@@ -183,6 +185,17 @@ export function AgentChatView({
       prependRef.current = null
     }
   }, [historyLoading])
+
+  useEffect(() => {
+    if (focusRequest <= 0) {
+      return
+    }
+    const textarea = inputRef.current
+    if (!textarea || textarea.disabled) {
+      return
+    }
+    textarea.focus()
+  }, [focusRequest, session.id])
 
   const paletteItems = useMemo(() => {
     const appCommands: AgentCommand[] = [

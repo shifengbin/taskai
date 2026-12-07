@@ -63,6 +63,7 @@ function renderView(overrides: {
   historyLoading?: boolean
   onLoadOlderHistory?: ReturnType<typeof vi.fn>
   onRetryRestore?: ReturnType<typeof vi.fn>
+  focusRequest?: number
   onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
@@ -116,6 +117,7 @@ function renderView(overrides: {
       historyLoading={overrides.historyLoading ?? false}
       onLoadOlderHistory={onLoadOlderHistory}
       onRetryRestore={overrides.onRetryRestore}
+      focusRequest={overrides.focusRequest ?? 0}
       onCheckAttachmentPaths={onCheckAttachmentPaths}
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
@@ -487,6 +489,11 @@ describe('AgentChatView', () => {
     renderView({historyHasMore: true, onLoadOlderHistory})
     await user.click(screen.getByRole('button', {name: '加载更早消息'}))
     expect(onLoadOlderHistory).toHaveBeenCalled()
+  })
+
+  it('focuses the chat input when a focus request arrives', () => {
+    renderView({focusRequest: 1})
+    expect(screen.getByLabelText('代理聊天输入框')).toHaveFocus()
   })
 
   it('shows a read-only history banner and retries restore', async () => {

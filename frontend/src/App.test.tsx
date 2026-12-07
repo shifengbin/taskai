@@ -381,6 +381,30 @@ describe('App confirmation flows', () => {
     expect(bindings.ResumeAgentChat).not.toHaveBeenCalled()
   })
 
+  it('点击任务树的聊天代理项后自动聚焦输入框', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '当前会话历史'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('当前会话历史')).toBeInTheDocument()
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const input = screen.getByLabelText('代理聊天输入框')
+    input.blur()
+    expect(input).not.toHaveFocus()
+    await user.click(screen.getByRole('button', {name: /当前会话/}))
+    expect(input).toHaveFocus()
+  })
+
 	it('结束任务在确认前不会调用后端，并在确认后执行', async () => {
     const user = userEvent.setup()
     render(<App/>)

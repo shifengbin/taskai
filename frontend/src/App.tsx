@@ -204,6 +204,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [agentSessions, setAgentSessions] = useState<AgentSessionRecord[]>([])
   const [agentHistories, setAgentHistories] = useState<AgentHistoryRecord[]>([])
   const [selectedAgentSessionID, setSelectedAgentSessionID] = useState<string>()
+  const [agentInputFocusRequest, setAgentInputFocusRequest] = useState(0)
   const [agentChatStates, setAgentChatStates] = useState<Record<string, AgentChatState>>({})
   const [agentMessageQueues, setAgentMessageQueues] = useState<Record<string, QueuedAgentMessage[]>>({})
   const [agentHistoryPages, setAgentHistoryPages] = useState<Record<string, {cursor: string; hasMore: boolean; loading: boolean}>>({})
@@ -1162,6 +1163,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     setSelectedTaskID(session.taskId)
     setSelectedTerminalID(undefined)
     setSelectedAgentSessionID(session.id)
+    setAgentInputFocusRequest((current) => current + 1)
     setAgentSessions((current) => current.map((item) => item.id === session.id && item.status === 'unread'
       ? {...item, status: item.state === 'working' ? 'working' : 'idle'}
       : item))
@@ -2190,6 +2192,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 historyLoading={agentHistoryPages[selectedAgentSession.id]?.loading}
                 onLoadOlderHistory={() => void loadOlderAgentHistory(selectedAgentSession)}
                 onRetryRestore={selectedAgentSession.readOnly ? () => void retryReadOnlyAgentSession(selectedAgentSession) : undefined}
+                focusRequest={agentInputFocusRequest}
                 onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
                 onClearChat={() => clearAgentChat(selectedAgentSession)}
                 onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
