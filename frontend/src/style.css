@@ -149,6 +149,17 @@ body {
   .agent-thinking-dots > span { animation: none; opacity: 0.7; }
 }
 
+.thinking-tool-line-in { animation: thinking-tool-line-in 380ms cubic-bezier(0.4, 0, 0.2, 1); will-change: transform; }
+.thinking-tool-line-out { animation: thinking-tool-line-out 380ms cubic-bezier(0.4, 0, 0.2, 1) forwards; will-change: transform; }
+@keyframes thinking-tool-line-in {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+@keyframes thinking-tool-line-out {
+  from { transform: translateY(0); }
+  to { transform: translateY(-100%); }
+}
+
 
 /* 文件差异（git 风格颜色） */
 .agent-diff-line { padding: 0 0.75rem; white-space: pre-wrap; word-break: break-all; }

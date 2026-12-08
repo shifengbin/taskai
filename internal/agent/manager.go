@@ -764,6 +764,9 @@ func suppressesResumedEvent(eventType string) bool {
 }
 
 func (session *Session) emitTextDelta(eventType, itemID, text string) {
+	if text == "" {
+		return
+	}
 	for _, chunk := range chunkText(text, 60*1024) {
 		session.emit(eventType, MessageDeltaData{ItemID: itemID, Text: chunk})
 	}

@@ -471,6 +471,7 @@ func (session *Session) handleClaudeStreamEvent(line []byte) {
 
 func (session *Session) handleClaudeAssistant(line []byte) {
 	var message struct {
+		UUID    string `json:"uuid"`
 		Message struct {
 			ID      string `json:"id"`
 			Content []struct {
@@ -488,7 +489,11 @@ func (session *Session) handleClaudeAssistant(line []byte) {
 		return
 	}
 	for index, block := range message.Message.Content {
-		itemID := fmt.Sprintf("%s:%d", message.Message.ID, index)
+		blockID := message.UUID
+		if blockID == "" {
+			blockID = message.Message.ID
+		}
+		itemID := fmt.Sprintf("%s:%d", blockID, index)
 		switch block.Type {
 		case "text":
 			if block.Text != "" {

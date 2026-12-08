@@ -29,6 +29,12 @@ function event(type: string, data: Record<string, unknown> = {}): AgentEvent {
 
 describe('agent chat reducer', () => {
   it('creates and appends assistant text deltas', () => {
+    const reasoning = applyAgentEvent(createAgentChatState(), event('reasoning.delta', {itemId: 'same-id', text: '思考'}))
+    const completed = applyAgentEvent(reasoning, event('message.completed', {itemId: 'same-id', text: '回复'}))
+    expect(completed.items.map((item) => item.kind)).toEqual(['reasoning', 'assistant'])
+    expect(completed.items[0].text).toBe('思考')
+    const empty = applyAgentEvent(createAgentChatState(), event('reasoning.delta', {itemId: 'r1', text: ''}))
+    expect(empty.items).toEqual([])
     const first = applyAgentEvent(createAgentChatState(), event('message.delta', {itemId: 'm1', text: '你'}))
     const second = applyAgentEvent(first, event('message.delta', {itemId: 'm1', text: '好'}))
     expect(second.items).toHaveLength(1)

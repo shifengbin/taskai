@@ -343,11 +343,11 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
   const data = event.data ?? {}
   switch (event.type) {
     case 'message.delta':
-      return appendToItem(state, data.itemId, 'assistant', data.text ?? '', {streaming: true})
+      return data.text ? appendToItem(state, data.itemId, 'assistant', data.text, {streaming: true}) : state
     case 'message.completed':
       return completeItem(state, data.itemId, 'assistant', data.text ?? '')
     case 'reasoning.delta':
-      return appendToItem(state, data.itemId, 'reasoning', data.text ?? '', {streaming: true})
+      return data.text ? appendToItem(state, data.itemId, 'reasoning', data.text, {streaming: true}) : state
     case 'reasoning.completed':
       return completeItem(state, data.itemId, 'reasoning', data.text ?? '')
     case 'tool.started':
@@ -411,7 +411,7 @@ export function resolveAgentQuestion(state: AgentChatState | undefined, requestI
 }
 
 function appendToItem(state: AgentChatState, id: string, kind: AgentChatItem['kind'], text: string, extra: Partial<AgentChatItem> = {}): AgentChatState {
-  const index = state.items.findIndex((item) => item.id === id)
+  const index = state.items.findIndex((item) => item.id === id && item.kind === kind)
   if (index < 0) {
     return appendItem(state, {id, kind, text, ...extra})
   }
@@ -422,7 +422,7 @@ function appendToItem(state: AgentChatState, id: string, kind: AgentChatItem['ki
 }
 
 function completeItem(state: AgentChatState, id: string, kind: AgentChatItem['kind'], text: string): AgentChatState {
-  let index = state.items.findIndex((item) => item.id === id)
+  let index = state.items.findIndex((item) => item.id === id && item.kind === kind)
   if (index < 0 && text) {
     // A resumed CLI can complete a message under a different item id than the
     // streamed deltas. Reuse the last streaming item when the text matches.

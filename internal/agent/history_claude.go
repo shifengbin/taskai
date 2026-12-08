@@ -286,8 +286,12 @@ func parseClaudeHistory(path string) ([]HistoryItem, error) {
 				items = append(items, HistoryItem{ID: messageID + ":0", Kind: "assistant", Text: text})
 				return nil
 			}
+			blockID := entry.UUID
+			if blockID == "" {
+				blockID = messageID
+			}
 			for index, block := range blocks {
-				itemID := messageID + ":" + strconv.Itoa(index)
+				itemID := blockID + ":" + strconv.Itoa(index)
 				switch block.Type {
 				case "text":
 					if strings.TrimSpace(block.Text) != "" {

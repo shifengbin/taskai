@@ -16,11 +16,11 @@ func newTestSession(agentKind string) (*Session, *[]Event) {
 	session := &Session{
 		ID: "session-1", TaskID: "task-1", Agent: agentKind,
 		Mode: settings.AgentChatPermissionModeBypass, state: StateWorking,
-		done:             make(chan struct{}),
-		pendingRPC:       make(map[string]chan rpcResponse),
-		pendingApprovals: make(map[string]pendingApproval),
-		allowedTools:     make(map[string]bool),
-		questionToolUses: make(map[string]bool),
+		done:              make(chan struct{}),
+		pendingRPC:        make(map[string]chan rpcResponse),
+		pendingApprovals:  make(map[string]pendingApproval),
+		allowedTools:      make(map[string]bool),
+		questionToolUses:  make(map[string]bool),
 		pendingSteerUUIDs: make(map[string]bool),
 		publish: func(event Event) {
 			events = append(events, event)
@@ -35,6 +35,38 @@ func eventTypes(events []Event) []string {
 		types = append(types, event.Type)
 	}
 	return types
+}
+
+func TestEmitTextDeltaSkipsEmpty(t *testing.T) {
+	session, events := newTestSession(AgentClaude)
+	session.emitTextDelta(EventReasoningDelta, "item-1", "")
+	if len(*events) != 0 {
+		t.Fatalf("空增量不应产生事件，实际: %v", eventTypes(*events))
+	}
+	session.emitTextDelta(EventReasoningDelta, "item-1", "思考")
+	if len(*events) != 1 || (*events)[0].Type != EventReasoningDelta {
+		t.Fatalf("非空增量应产生思考事件，实际: %v", eventTypes(*events))
+	}
+}
+
+func TestClaudeAssistantBlocksUseUniqueIDs(t *testing.T) {
+	session, events := newTestSession(AgentClaude)
+	session.handleClaudeLine([]byte(`{"type":"assistant","uuid":"u-think","message":{"id":"msg-1","content":[{"type":"thinking","thinking":"思考"}]}}`))
+	session.handleClaudeLine([]byte(`{"type":"assistant","uuid":"u-text","message":{"id":"msg-1","content":[{"type":"text","text":"回复"}]}}`))
+	ids := make([]string, 0, 2)
+	for _, event := range *events {
+		if event.Type != EventReasoningComplete && event.Type != EventMessageCompleted {
+			continue
+		}
+		var data MessageCompletedData
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, data.ItemID)
+	}
+	if len(ids) != 2 || ids[0] == ids[1] || ids[0] == "" || ids[1] == "" {
+		t.Fatalf("思考与文本条目 ID 应唯一，实际: %#v", ids)
+	}
 }
 
 func TestClaudeInitNormalizesCommandsAndSkills(t *testing.T) {

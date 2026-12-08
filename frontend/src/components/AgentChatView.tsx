@@ -1,12 +1,14 @@
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import {AlertCircle, Bot, Check, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
+import {AlertCircle, Bell, Bot, Check, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {usePrefersReducedMotion} from '../motion'
+import {agentSystemNotificationTitle, parseAgentSystemNotification, type AgentSystemNotification} from '../agent-notification'
+import {groupThinkingWithTools, toolExecutionSummary} from '../agent-thinking-tools'
 import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
 import {
   Button as SnapButton,
@@ -131,6 +133,7 @@ export function AgentChatView({
   const [videoReady, setVideoReady] = useState(false)
   const [videoFailed, setVideoFailed] = useState(false)
   const reducedMotion = usePrefersReducedMotion()
+  const entries = useMemo(() => groupThinkingWithTools(chat.items), [chat.items])
 
   useEffect(() => {
     addPathsRef.current = onAddAttachmentPaths
@@ -729,14 +732,16 @@ export function AgentChatView({
           </div>
         )}
         <div className="grid min-w-0 gap-3">
-          {chat.items.map((item) => (
-            <ChatItemView
-              key={item.id}
-              item={item}
-              onRespondApproval={onRespondApproval}
-              onAnswerQuestion={onAnswerQuestion}
-              onRetryLastMessage={onRetryLastMessage}
-            />
+          {entries.map((entry) => (
+            entry.kind === 'thinking-tools'
+              ? <ThinkingToolCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion}/>
+              : <ChatItemView
+                  key={entry.key}
+                  item={entry.item}
+                  onRespondApproval={onRespondApproval}
+                  onAnswerQuestion={onAnswerQuestion}
+                  onRetryLastMessage={onRetryLastMessage}
+                />
           ))}
         </div>
         {showJump && (
@@ -1027,6 +1032,10 @@ function ChatItemView({
   onRetryLastMessage(): void
 }) {
   if (item.kind === 'user') {
+    const notification = parseAgentSystemNotification(item.text)
+    if (notification) {
+      return <SystemNotificationCard notification={notification}/>
+    }
     return (
       <div className="flex justify-end" data-testid={`agent-message-${item.id}`}>
         <div className="min-w-0 max-w-[85%] rounded-snap border-2 border-snap-outline bg-snap-surface-2 px-3 py-2 text-sm text-snap-ink">
@@ -1047,17 +1056,6 @@ function ChatItemView({
       <div className="min-w-0 w-full text-sm" data-testid={`agent-message-${item.id}`}>
         <Markdown text={item.text ?? ''}/>
       </div>
-    )
-  }
-  if (item.kind === 'reasoning') {
-    return (
-      <details className="min-w-0 rounded-snap border border-snap-outline/50 px-3 py-2 text-xs text-snap-muted">
-        <summary className="flex min-w-0 cursor-pointer items-center gap-2 font-bold">
-          <span className="shrink-0">思考过程</span>
-          <span className="min-w-0 flex-1 truncate font-normal">{oneLine(item.text ?? '', 80)}</span>
-        </summary>
-        <div className="mt-2 whitespace-pre-wrap break-words">{item.text}</div>
-      </details>
     )
   }
   if (item.kind === 'tool') {
@@ -1081,6 +1079,110 @@ function ChatItemView({
     return <QuestionCard item={item} onAnswer={onAnswerQuestion}/>
   }
   return null
+}
+
+function ThinkingToolCard({thinking, tools, reducedMotion}: {
+  thinking: AgentChatItem
+  tools: AgentChatItem[]
+  reducedMotion: boolean
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const hasTools = tools.length > 0
+  const activeIndex = hasTools ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
+  const shownIndex = hasTools ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
+  const shownTool = shownIndex >= 0 ? tools[shownIndex] : undefined
+  const failed = tools.some((tool) => tool.status === 'error')
+  const fullThinking = thinking.text ?? ''
+  const preview = oneLine(fullThinking, 100) || '思考中…'
+  const truncated = fullThinking !== preview
+  const expandable = hasTools || truncated
+  const header = (
+    <>
+      {expandable
+        ? (expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>)
+        : <span className="h-4 w-4 shrink-0"/>}
+      <span className="shrink-0 font-bold text-snap-violet">[思考]</span>
+      <span className="min-w-0 flex-1 truncate text-snap-muted" title={thinking.text}>{preview}</span>
+    </>
+  )
+  return (
+    <div className="min-w-0 overflow-hidden rounded-snap border-2 border-snap-outline bg-snap-surface" data-testid={`agent-thinking-tools-${thinking.id}`}>
+      {expandable ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+          className={cn('flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-left text-sm', !hasTools && 'pb-2')}
+        >
+          {header}
+        </button>
+      ) : (
+        <div className={cn('flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-sm', !hasTools && 'pb-2')}>
+          {header}
+        </div>
+      )}
+      {shownTool && (
+        <div className="flex min-w-0 items-end gap-2 px-3 py-2">
+          <span className="shrink-0 text-sm font-bold leading-6 text-snap-ink">执行:</span>
+          <div className="relative h-6 min-w-0 flex-1 overflow-hidden">
+            <RollingExecutionText tool={shownTool} reducedMotion={reducedMotion}/>
+          </div>
+          {tools.length > 1 && <span className="shrink-0 text-xs leading-6 tabular-nums text-snap-muted">{shownIndex + 1}/{tools.length}</span>}
+          {activeIndex >= 0 && <span className="shrink-0 text-xs leading-6 text-snap-amber">执行中</span>}
+          {activeIndex < 0 && failed && <span className="shrink-0 text-xs leading-6 text-snap-error">失败</span>}
+        </div>
+      )}
+      {expanded && (
+        <div className="grid min-w-0 gap-2 border-t border-snap-outline/40 px-3 py-2">
+          {truncated && <div className="whitespace-pre-wrap break-words text-xs text-snap-muted">{thinking.text}</div>}
+          {tools.map((tool) => tool.diff ? <DiffCard key={tool.id} item={tool}/> : <ToolCard key={tool.id} item={tool}/>)}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function RollingExecutionText({tool, reducedMotion}: {tool: AgentChatItem; reducedMotion: boolean}) {
+  const text = toolExecutionSummary(tool)
+  const [display, setDisplay] = useState({current: text, previous: ''})
+  useEffect(() => {
+    setDisplay((current) => current.current === text ? current : {current: text, previous: current.current})
+  }, [text])
+  useEffect(() => {
+    if (!display.previous) {
+      return
+    }
+    const timer = window.setTimeout(() => setDisplay((current) => ({current: current.current, previous: ''})), 420)
+    return () => window.clearTimeout(timer)
+  }, [display.previous])
+  if (reducedMotion) {
+    return <span className="block truncate font-mono text-sm leading-6 text-snap-ink">{display.current}</span>
+  }
+  return (
+    <>
+      {display.previous && (
+        <span key={`out-${display.previous}`} className="thinking-tool-line-out absolute inset-x-0 bottom-0 truncate font-mono text-sm leading-6 text-snap-muted">{display.previous}</span>
+      )}
+      {/* key 变化时重新挂载，确保新工具从下方进入的动画会重新播放。 */}
+      <span key={`in-${display.current}`} className="thinking-tool-line-in absolute inset-x-0 bottom-0 block truncate font-mono text-sm leading-6 text-snap-ink">{display.current}</span>
+    </>
+  )
+}
+
+function SystemNotificationCard({notification}: {notification: AgentSystemNotification}) {
+  return (
+    <div className="min-w-0 w-full rounded-snap border border-snap-outline/60 bg-snap-surface px-3 py-2 text-xs text-snap-muted" data-testid="agent-system-notification">
+      <details>
+        <summary className="flex min-w-0 cursor-pointer items-center gap-2 font-bold text-snap-ink">
+          <Bell className="h-4 w-4 shrink-0 text-snap-violet"/>
+          <span className="shrink-0">{agentSystemNotificationTitle(notification)}</span>
+          {notification.status && <span className="shrink-0 rounded bg-snap-violet/10 px-1 text-[10px] font-bold text-snap-violet">{notification.status}</span>}
+          <span className="min-w-0 flex-1 truncate font-normal">{notification.summary || notification.taskId || '点击查看原始内容'}</span>
+        </summary>
+        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-snap-surface-2 p-2 font-mono text-[11px]">{notification.raw}</pre>
+      </details>
+    </div>
+  )
 }
 
 function ToolCard({item}: {item: AgentChatItem}) {

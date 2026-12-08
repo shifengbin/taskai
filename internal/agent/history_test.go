@@ -85,6 +85,39 @@ func TestListAndParseClaudeHistory(t *testing.T) {
 	}
 }
 
+func TestParseClaudeHistorySeparateBlockLinesHaveUniqueIDs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "11111111-2222-4333-8444-666666666666"
+	path := filepath.Join(home, "projects", claudeProjectSlug(directory), sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"你好"}]}}`,
+		`{"type":"assistant","uuid":"a-think","message":{"id":"msg-1","content":[{"type":"thinking","thinking":"思考"}]}}`,
+		`{"type":"assistant","uuid":"a-text","message":{"id":"msg-1","content":[{"type":"text","text":"回复"}]}}`,
+		`{"type":"assistant","uuid":"a-tool","message":{"id":"msg-1","content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"pwd"}}]}}`,
+	)
+	page, err := ReadExternalHistory(directory, AgentClaude, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	if page.Items[1].Kind != "reasoning" || page.Items[1].Text != "思考" {
+		t.Fatalf("思考 = %#v", page.Items[1])
+	}
+	if page.Items[2].Kind != "assistant" || page.Items[2].Text != "回复" {
+		t.Fatalf("回复 = %#v", page.Items[2])
+	}
+	if page.Items[1].ID == page.Items[2].ID {
+		t.Fatalf("思考与回复 ID 不应相同: %#v / %#v", page.Items[1], page.Items[2])
+	}
+}
+
 func TestParseClaudeHistoryMarksInterruptedTool(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", home)

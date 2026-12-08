@@ -131,6 +131,54 @@ function renderView(overrides: {
   return {onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
 }
 
+/** 验证思考+工具的当前工具切换动画。 */
+function ThinkingSwitchHarness() {
+  const [items, setItems] = useState<AgentChatItem[]>([
+    {id: 'r1', kind: 'reasoning', text: '准备执行'},
+    {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'running'},
+  ])
+  return (
+    <>
+      <button type="button" onClick={() => setItems((current) => [
+        ...current.map((item) => item.id === 't1' ? {...item, status: 'success' as const} : item),
+        {id: 't2', kind: 'tool', name: 'Bash', title: 'npm test', status: 'running'},
+      ])}>下一个工具</button>
+      <AgentChatView
+        session={session()}
+        chat={{...createAgentChatState(), items}}
+        queuedMessages={[]}
+        onSend={vi.fn()}
+        onQueue={vi.fn()}
+        onEditQueued={vi.fn()}
+        onRemoveQueued={vi.fn()}
+        onSteerQueued={vi.fn()}
+        onStop={vi.fn()}
+        onNewSession={vi.fn()}
+        onClose={vi.fn()}
+        onSetMode={vi.fn()}
+        onRespondApproval={vi.fn()}
+        onAnswerQuestion={vi.fn()}
+        onSelectAttachments={vi.fn().mockResolvedValue([])}
+        onAddAttachmentPaths={vi.fn().mockResolvedValue([])}
+        onAddAttachmentData={vi.fn().mockResolvedValue([])}
+        onRemoveAttachment={vi.fn()}
+        onCompact={vi.fn()}
+        onSetModel={vi.fn()}
+        externalSessions={[]}
+        externalSessionsLoading={false}
+        onLoadExternalSessions={vi.fn()}
+        onRestoreExternalSession={vi.fn()}
+        historyHasMore={false}
+        historyLoading={false}
+        onLoadOlderHistory={vi.fn()}
+        onCheckAttachmentPaths={vi.fn().mockResolvedValue([])}
+        onClearChat={vi.fn()}
+        onRetryLastMessage={vi.fn()}
+      />
+    </>
+  )
+}
+
 describe('AgentChatView', () => {
   it('renders user messages and assistant Markdown', () => {
     renderView({
@@ -142,6 +190,121 @@ describe('AgentChatView', () => {
     expect(screen.getByText('你好')).toBeInTheDocument()
     expect(screen.getByRole('heading', {name: '标题'})).toBeInTheDocument()
     expect(screen.getByText('项目一')).toBeInTheDocument()
+  })
+
+  it('renders background task notifications as system cards', () => {
+    const notification = '<task-notification>\n<task-id>task-9</task-id>\n<status>completed</status>\n<summary>后台构建完成</summary>\n</task-notification>'
+    renderView({chat: chatState([{id: 'n1', kind: 'user', text: notification}])})
+    const card = screen.getByTestId('agent-system-notification')
+    expect(card).toHaveTextContent('后台任务通知')
+    expect(card).toHaveTextContent('completed')
+    expect(card).toHaveTextContent('后台构建完成')
+    expect(card).toHaveTextContent('<task-id>task-9</task-id>')
+    expect(screen.queryByTestId('agent-message-n1')).not.toBeInTheDocument()
+  })
+
+  it('keeps a user message that quotes a notification as a user message', () => {
+    const notification = '<task-notification>\n<task-id>task-9</task-id>\n</task-notification>'
+    renderView({chat: chatState([{id: 'u2', kind: 'user', text: `原文：${notification}`}])})
+    expect(screen.getByTestId('agent-message-u2')).toBeInTheDocument()
+    expect(screen.queryByTestId('agent-system-notification')).not.toBeInTheDocument()
+  })
+
+  it('merges thinking and following tools into one expandable item', () => {
+    renderView({chat: chatState([
+      {id: 'r1', kind: 'reasoning', text: '先检查目录结构'},
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'success', input: {description: '查看目录'}},
+      {id: 't2', kind: 'tool', name: 'Bash', title: 'cat src/app.ts', status: 'success'},
+    ])})
+    const card = screen.getByTestId('agent-thinking-tools-r1')
+    expect(card).toHaveTextContent('[思考]')
+    expect(card).toHaveTextContent('先检查目录结构')
+    expect(card).toHaveTextContent('执行:')
+    expect(card).toHaveTextContent('cat src/app.ts')
+    expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
+    expect(screen.getByTestId('agent-tool-t1')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-tool-t2')).toBeInTheDocument()
+    expect(card).toHaveTextContent('先检查目录结构')
+    expect(card).toHaveTextContent('[思考]')
+    expect(card).toHaveTextContent('执行:')
+    fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
+    expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
+  })
+
+  it('shows the truncated thinking content when expanded', () => {
+    const tail = '这是被截断的后半段内容'
+    const thinking = `${'前置内容'.repeat(40)}${tail}`
+    renderView({chat: chatState([
+      {id: 'r1', kind: 'reasoning', text: thinking},
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+    ])})
+    const card = screen.getByTestId('agent-thinking-tools-r1')
+    expect(card).not.toHaveTextContent(tail)
+    fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
+    expect(card).toHaveTextContent(tail)
+  })
+
+  it('renders standalone thinking with the same card style and no execution line', () => {
+    renderView({chat: chatState([{id: 'r1', kind: 'reasoning', text: '简单思考'}])})
+    const card = screen.getByTestId('agent-thinking-tools-r1')
+    expect(card).toHaveTextContent('[思考]')
+    expect(card).toHaveTextContent('简单思考')
+    expect(card).not.toHaveTextContent('执行:')
+    expect(screen.queryByRole('button', {name: /\[思考\]/})).not.toBeInTheDocument()
+  })
+
+  it('does not render empty thinking and keeps its tools as normal cards', () => {
+    renderView({chat: chatState([
+      {id: 'r1', kind: 'reasoning', text: '   '},
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+    ])})
+    expect(screen.queryByTestId('agent-thinking-tools-r1')).not.toBeInTheDocument()
+    expect(screen.getByTestId('agent-tool-t1')).toBeInTheDocument()
+  })
+
+  it('expands truncated standalone thinking', () => {
+    const tail = '这是独立思考的后半段内容'
+    const thinking = `${'长思考内容'.repeat(30)}${tail}`
+    renderView({chat: chatState([{id: 'r1', kind: 'reasoning', text: thinking}])})
+    const card = screen.getByTestId('agent-thinking-tools-r1')
+    expect(card).not.toHaveTextContent(tail)
+    fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
+    expect(card).toHaveTextContent(tail)
+    expect(card).not.toHaveTextContent('执行:')
+  })
+
+  it('shows the running tool description in the execution line', () => {
+    renderView({chat: chatState([
+      {id: 'r1', kind: 'reasoning', text: '准备执行'},
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la /very/long/path', status: 'running', input: {description: '查看目录'}},
+    ])})
+    expect(screen.getByText('查看目录')).toBeInTheDocument()
+    expect(screen.getByText('执行中')).toBeInTheDocument()
+  })
+
+  it('rolls the execution line upward when the active tool changes', () => {
+    render(<ThinkingSwitchHarness/>)
+    fireEvent.click(screen.getByRole('button', {name: '下一个工具'}))
+    expect(screen.getByText('ls')).toHaveClass('thinking-tool-line-out')
+    expect(screen.getByText('npm test')).toHaveClass('thinking-tool-line-in')
+  })
+
+  it('does not animate the execution line when reduced motion is requested', () => {
+    const original = window.matchMedia
+    window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }) as unknown as typeof window.matchMedia
+    try {
+      render(<ThinkingSwitchHarness/>)
+      fireEvent.click(screen.getByRole('button', {name: '下一个工具'}))
+      expect(screen.queryByText('ls')).not.toBeInTheDocument()
+      expect(screen.getByText('npm test')).not.toHaveClass('thinking-tool-line-in')
+    } finally {
+      window.matchMedia = original
+    }
   })
 
   it('sends on Enter and does not send on Shift+Enter', async () => {
