@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,15 +42,18 @@ type updateService interface {
 }
 
 type App struct {
-	mu               sync.RWMutex
-	ctx              context.Context
-	dataDirectory    string
-	allowClose       bool
-	agentMenuSyncMu  sync.RWMutex
-	lifecycleLockMu  sync.Mutex
-	lifecycleTaskMux map[string]*sync.Mutex
-	startupReady     chan struct{}
-	startupReadyOnce sync.Once
+	mu                 sync.RWMutex
+	ctx                context.Context
+	dataDirectory      string
+	backgroundServerMu sync.Mutex
+	backgroundServer   *http.Server
+	backgroundBaseURL  string
+	allowClose         bool
+	agentMenuSyncMu    sync.RWMutex
+	lifecycleLockMu    sync.Mutex
+	lifecycleTaskMux   map[string]*sync.Mutex
+	startupReady       chan struct{}
+	startupReadyOnce   sync.Once
 
 	repository              *storage.Repository
 	tasks                   *lifecycle.Service
@@ -226,6 +230,14 @@ func (app *App) shutdown(context.Context) {
 		app.updaterService.Stop()
 	}
 	_ = app.statusHTTP.Close()
+	app.backgroundServerMu.Lock()
+	backgroundServer := app.backgroundServer
+	app.backgroundServer = nil
+	app.backgroundBaseURL = ""
+	app.backgroundServerMu.Unlock()
+	if backgroundServer != nil {
+		_ = backgroundServer.Close()
+	}
 	_ = app.agents.CloseAll()
 	_ = app.terminals.CloseAll()
 }

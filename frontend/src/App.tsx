@@ -73,6 +73,7 @@ import {
 	type QueuedAgentMessage,
 } from './agent-chat'
 import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
+import {usePrefersReducedMotion} from './motion'
 import {loadAgentOpenState, saveAgentOpenState, type AgentOpenState} from './agent-session-state'
 import {agentKindForCommand, isDetectedAgentTaskMenuItemID, moveTaskMenuItemTo} from './task-menu'
 import {UpdateControl} from './components/UpdateControl'
@@ -258,6 +259,14 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [agentChatBackgroundSelecting, setAgentChatBackgroundSelecting] = useState(false)
   const [agentChatBackgroundError, setAgentChatBackgroundError] = useState<string>()
   const [agentChatBackgroundPreviewError, setAgentChatBackgroundPreviewError] = useState<string>()
+  const [agentChatBackgroundBaseURL, setAgentChatBackgroundBaseURL] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    Promise.resolve(api.getAgentChatBackgroundBaseURL())
+      .then((url) => { if (!cancelled && url) setAgentChatBackgroundBaseURL(url) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
   useEffect(() => {
     if (!settingsDialogOpen) {
       setAgentChatBackgroundSelecting(false)
@@ -596,6 +605,10 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   }, [selectedTaskID, selectedTerminalID])
 
   const colorScheme: ColorScheme = settings?.colorScheme === 'dark' ? 'dark' : 'light'
+  const reducedMotion = usePrefersReducedMotion()
+  const agentBackgroundKind = agentChatBackgroundKind(settings?.agentChatBackground)
+  const agentBackgroundURL = agentChatBackgroundURL(settings?.agentChatBackground)
+  const agentBackgroundVideoURL = agentChatBackgroundURL(settings?.agentChatBackground, agentChatBackgroundBaseURL)
 
   // 把 dark class 挂在 <html> 上（而非仅 .taskai-app）：Radix Dialog/Toast/Tooltip 与
   // 自绘 createPortal 菜单都挂载到 document.body，在 .taskai-app 之外；只有把暗色令牌
@@ -2221,7 +2234,8 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onLoadOlderHistory={() => void loadOlderAgentHistory(selectedAgentSession)}
                 onRetryRestore={selectedAgentSession.readOnly ? () => void retryReadOnlyAgentSession(selectedAgentSession) : undefined}
                 focusRequest={agentInputFocusRequest}
-                backgroundImage={agentChatBackgroundURL(settings?.agentChatBackground)}
+                backgroundImage={agentBackgroundKind === 'image' ? agentBackgroundURL : undefined}
+                backgroundVideo={agentBackgroundKind === 'video' ? agentBackgroundVideoURL : undefined}
                 onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
                 onClearChat={() => clearAgentChat(selectedAgentSession)}
                 onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
@@ -2669,21 +2683,35 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <option value="dark">暗色</option>
                   </select>
                 </Field>
-                <Field label="聊天代理背景图" hint="背景会铺满整个代理聊天页面，并叠加主题色遮罩保证文字可读；不限制图片大小。">
+                <Field label="聊天代理背景" hint="支持图片和视频，背景会铺满整个代理聊天页面，并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用。">
                   <div className="grid gap-2">
                     {settingsDraft?.agentChatBackground?.trim() ? (
                       <div className="relative h-28 overflow-hidden rounded-snap border-2 border-snap-outline">
-                        <img
-                          src={agentChatBackgroundURL(settingsDraft.agentChatBackground)}
-                          alt="聊天背景预览"
-                          className="h-full w-full object-cover"
-                          onError={() => setAgentChatBackgroundPreviewError('背景图片文件缺失，请重新选择。')}
-                        />
+                        {agentChatBackgroundKind(settingsDraft.agentChatBackground) === 'video' ? (
+                          <video
+                            data-testid="agent-chat-background-preview"
+                            src={agentChatBackgroundURL(settingsDraft.agentChatBackground, agentChatBackgroundBaseURL)}
+                            className="h-full w-full object-cover"
+                            autoPlay={!reducedMotion}
+                            loop
+                            muted
+                            playsInline
+                            onError={() => setAgentChatBackgroundPreviewError('背景视频无法播放，可能是系统缺少对应编解码器。')}
+                          />
+                        ) : (
+                          <img
+                            data-testid="agent-chat-background-preview"
+                            src={agentChatBackgroundURL(settingsDraft.agentChatBackground)}
+                            alt="聊天背景预览"
+                            className="h-full w-full object-cover"
+                            onError={() => setAgentChatBackgroundPreviewError('背景文件缺失或无法读取，请重新选择。')}
+                          />
+                        )}
                       </div>
-                    ) : <span className="text-sm text-snap-muted">未设置背景图片。</span>}
+                    ) : <span className="text-sm text-snap-muted">未设置背景。</span>}
                     <div className="flex flex-wrap items-center gap-2">
                       <SnapButton variant="secondary" size="sm" disabled={agentChatBackgroundSelecting} onClick={() => void selectAgentChatBackground()}>
-                        {agentChatBackgroundSelecting ? '正在读取图片…' : '选择图片'}
+                        {agentChatBackgroundSelecting ? '正在读取背景…' : '选择背景'}
                       </SnapButton>
                       {settingsDraft?.agentChatBackground?.trim() ? (
                         <SnapButton
@@ -4550,9 +4578,24 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error)
 }
 
-function agentChatBackgroundURL(name?: string): string | undefined {
+function agentChatBackgroundURL(name?: string, baseURL?: string): string | undefined {
 	const value = name?.trim()
-	return value ? `/agent-chat-background/${encodeURIComponent(value)}` : undefined
+	if (!value) {
+		return undefined
+	}
+	const path = `/agent-chat-background/${encodeURIComponent(value)}`
+	return baseURL ? `${baseURL}${path}` : path
+}
+
+function agentChatBackgroundKind(name?: string): 'image' | 'video' | undefined {
+	const extension = name?.trim().split('.').pop()?.toLocaleLowerCase()
+	if (!extension) {
+		return undefined
+	}
+	if (extension === 'mp4' || extension === 'webm') {
+		return 'video'
+	}
+	return ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(extension) ? 'image' : undefined
 }
 
 function normalizeTerminalFontCandidates(candidates: TerminalFontCandidate[]): TerminalFontCandidate[] {

@@ -3,8 +3,11 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,7 +24,7 @@ const (
 	agentChatBackgroundURL    = "/agent-chat-background/"
 )
 
-var storedAgentChatBackgroundName = regexp.MustCompile(`^agent-chat-background-[0-9a-f]{16}\.(png|jpg|jpeg|webp|gif)$`)
+var storedAgentChatBackgroundName = regexp.MustCompile(`^agent-chat-background-[0-9a-f]{16}\.(png|jpg|jpeg|webp|gif|mp4|webm)$`)
 
 var agentChatBackgroundContentTypes = map[string]string{
 	".png":  "image/png",
@@ -29,13 +32,15 @@ var agentChatBackgroundContentTypes = map[string]string{
 	".jpeg": "image/jpeg",
 	".webp": "image/webp",
 	".gif":  "image/gif",
+	".mp4":  "video/mp4",
+	".webm": "video/webm",
 }
 
-// SelectAgentChatBackground 打开图片选择框，复制图片并返回受管理的文件名。
+// SelectAgentChatBackground 打开背景选择框，复制图片或视频并返回受管理的文件名。
 func (app *App) SelectAgentChatBackground() (string, error) {
 	path, err := runtime.OpenFileDialog(app.applicationContext(), runtime.OpenDialogOptions{
-		Title:   "选择聊天代理背景图片",
-		Filters: []runtime.FileFilter{{DisplayName: "图片", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif"}},
+		Title:   "选择聊天代理背景图片或视频",
+		Filters: []runtime.FileFilter{{DisplayName: "图片或视频", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm"}},
 	})
 	if err != nil {
 		return "", err
@@ -46,7 +51,7 @@ func (app *App) SelectAgentChatBackground() (string, error) {
 	return app.storeAgentChatBackground(path)
 }
 
-// storeAgentChatBackground 识别图片格式，按内容哈希复制到应用数据目录，不限制文件大小。
+// storeAgentChatBackground 识别图片或视频格式，按内容哈希复制到应用数据目录，不限制文件大小。
 func (app *App) storeAgentChatBackground(source string) (string, error) {
 	info, err := os.Stat(source)
 	if err != nil || !info.Mode().IsRegular() {
@@ -62,7 +67,7 @@ func (app *App) storeAgentChatBackground(source string) (string, error) {
 	read, _ := io.ReadFull(file, header)
 	extension, ok := agentChatBackgroundExtension(http.DetectContentType(header[:read]))
 	if !ok {
-		return "", fmt.Errorf("不是支持的图片格式，请选择 PNG、JPG、WEBP 或 GIF")
+		return "", fmt.Errorf("不是支持的背景格式，请选择 PNG、JPG、WEBP、GIF、MP4 或 WEBM")
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("读取背景图片失败: %w", err)
@@ -118,6 +123,10 @@ func agentChatBackgroundExtension(contentType string) (string, bool) {
 		return ".webp", true
 	case "image/gif":
 		return ".gif", true
+	case "video/mp4":
+		return ".mp4", true
+	case "video/webm":
+		return ".webm", true
 	default:
 		return "", false
 	}
@@ -144,7 +153,35 @@ func cleanupAgentChatBackgrounds(dataDirectory, keep string) {
 	}
 }
 
-// newAgentChatBackgroundHandler 从应用数据目录流式提供背景图片。
+// startAgentChatBackgroundServer 启动本机 HTTP 媒体服务。
+// WebKitGTK 的媒体播放器不支持 wails:// 自定义 scheme，视频必须通过 HTTP 加载。
+func (app *App) startAgentChatBackgroundServer() (string, error) {
+	app.backgroundServerMu.Lock()
+	defer app.backgroundServerMu.Unlock()
+	if app.backgroundBaseURL != "" {
+		return app.backgroundBaseURL, nil
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", fmt.Errorf("启动聊天背景服务失败: %w", err)
+	}
+	server := &http.Server{Handler: newAgentChatBackgroundHandler(app.dataDirectory)}
+	app.backgroundServer = server
+	app.backgroundBaseURL = "http://" + listener.Addr().String()
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("聊天背景服务退出: %v", err)
+		}
+	}()
+	return app.backgroundBaseURL, nil
+}
+
+// GetAgentChatBackgroundBaseURL 返回本机背景媒体服务地址。
+func (app *App) GetAgentChatBackgroundBaseURL() (string, error) {
+	return app.startAgentChatBackgroundServer()
+}
+
+// newAgentChatBackgroundHandler 从应用数据目录流式提供背景图片或视频。
 func newAgentChatBackgroundHandler(dataDirectory string) http.Handler {
 	directory := filepath.Join(dataDirectory, agentChatBackgroundDir)
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -175,6 +212,7 @@ func newAgentChatBackgroundHandler(dataDirectory string) http.Handler {
 		if contentType, found := agentChatBackgroundContentTypes[strings.ToLower(filepath.Ext(name))]; found {
 			response.Header().Set("Content-Type", contentType)
 		}
+		response.Header().Set("Access-Control-Allow-Origin", "*")
 		response.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		http.ServeContent(response, request, name, info.ModTime(), file)
 	})

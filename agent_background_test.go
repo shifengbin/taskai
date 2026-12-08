@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func testBackgroundPNG(t *testing.T, shade uint8) []byte {
@@ -25,6 +27,20 @@ func testBackgroundPNG(t *testing.T, shade uint8) []byte {
 		t.Fatalf("png.Encode() error = %v", err)
 	}
 	return buffer.Bytes()
+}
+
+func testBackgroundMP4() []byte {
+	data := make([]byte, 512)
+	copy(data[0:4], []byte{0, 0, 0, 16})
+	copy(data[4:8], []byte("ftyp"))
+	copy(data[8:12], []byte("mp41"))
+	return data
+}
+
+func testBackgroundWebM() []byte {
+	data := make([]byte, 512)
+	copy(data[:4], []byte{0x1A, 0x45, 0xDF, 0xA3})
+	return data
 }
 
 func TestStoreAgentChatBackground(t *testing.T) {
@@ -77,6 +93,33 @@ func TestStoreAgentChatBackground(t *testing.T) {
 	}
 }
 
+func TestStoreAgentChatBackgroundVideoFormats(t *testing.T) {
+	app := &App{dataDirectory: t.TempDir()}
+	cases := map[string]struct {
+		content []byte
+		wantExt string
+	}{
+		"clip.mp4":  {content: testBackgroundMP4(), wantExt: ".mp4"},
+		"clip.webm": {content: testBackgroundWebM(), wantExt: ".webm"},
+	}
+	for filename, current := range cases {
+		source := filepath.Join(t.TempDir(), filename)
+		if err := os.WriteFile(source, current.content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := app.storeAgentChatBackground(source)
+		if err != nil {
+			t.Fatalf("存储 %s error = %v", filename, err)
+		}
+		if filepath.Ext(stored) != current.wantExt {
+			t.Fatalf("存储 %s 扩展名 = %q，期望 %q", filename, filepath.Ext(stored), current.wantExt)
+		}
+		if _, err := os.Stat(filepath.Join(app.dataDirectory, agentChatBackgroundDir, stored)); err != nil {
+			t.Fatalf("存储文件不存在: %v", err)
+		}
+	}
+}
+
 func TestCleanupAgentChatBackgrounds(t *testing.T) {
 	dataDirectory := t.TempDir()
 	directory := filepath.Join(dataDirectory, agentChatBackgroundDir)
@@ -85,9 +128,10 @@ func TestCleanupAgentChatBackgrounds(t *testing.T) {
 	}
 	keep := "agent-chat-background-0123456789abcdef.png"
 	stale := "agent-chat-background-ffffffffffffffff.png"
+	staleVideo := "agent-chat-background-eeeeeeeeeeeeeeee.mp4"
 	temp := agentChatBackgroundTemp + "123456"
 	other := "notes.txt"
-	for _, name := range []string{keep, stale, temp, other} {
+	for _, name := range []string{keep, stale, staleVideo, temp, other} {
 		if err := os.WriteFile(filepath.Join(directory, name), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -95,7 +139,7 @@ func TestCleanupAgentChatBackgrounds(t *testing.T) {
 
 	cleanupAgentChatBackgrounds(dataDirectory, keep)
 
-	for name, want := range map[string]bool{keep: true, stale: false, temp: false, other: true} {
+	for name, want := range map[string]bool{keep: true, stale: false, staleVideo: false, temp: false, other: true} {
 		_, err := os.Stat(filepath.Join(directory, name))
 		if want && err != nil {
 			t.Fatalf("%s 应保留: %v", name, err)
@@ -103,6 +147,80 @@ func TestCleanupAgentChatBackgrounds(t *testing.T) {
 		if !want && err == nil {
 			t.Fatalf("%s 应被清理", name)
 		}
+	}
+}
+
+func TestAgentChatBackgroundHTTPServer(t *testing.T) {
+	app := &App{dataDirectory: t.TempDir()}
+	directory := filepath.Join(app.dataDirectory, agentChatBackgroundDir)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := "agent-chat-background-0123456789abcdef.mp4"
+	if err := os.WriteFile(filepath.Join(directory, name), testBackgroundMP4(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseURL, err := app.startAgentChatBackgroundServer()
+	if err != nil {
+		t.Fatalf("startAgentChatBackgroundServer() error = %v", err)
+	}
+	defer func() {
+		app.backgroundServerMu.Lock()
+		server := app.backgroundServer
+		app.backgroundServer = nil
+		app.backgroundBaseURL = ""
+		app.backgroundServerMu.Unlock()
+		if server != nil {
+			_ = server.Close()
+		}
+	}()
+
+	request, err := http.NewRequest(http.MethodGet, baseURL+agentChatBackgroundURL+name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Range", "bytes=0-3")
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatalf("背景服务请求失败: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusPartialContent {
+		t.Fatalf("状态码 = %d", response.StatusCode)
+	}
+	if got := response.Header.Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	if got := response.Header.Get("Content-Range"); !strings.HasPrefix(got, "bytes 0-3/") {
+		t.Fatalf("Content-Range = %q", got)
+	}
+}
+
+func TestAgentChatBackgroundHandlerServesVideoWithRange(t *testing.T) {
+	dataDirectory := t.TempDir()
+	directory := filepath.Join(dataDirectory, agentChatBackgroundDir)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := "agent-chat-background-0123456789abcdef.mp4"
+	content := testBackgroundMP4()
+	if err := os.WriteFile(filepath.Join(directory, name), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := newAgentChatBackgroundHandler(dataDirectory)
+
+	request := httptest.NewRequest(http.MethodGet, agentChatBackgroundURL+name, nil)
+	request.Header.Set("Range", "bytes=0-3")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusPartialContent {
+		t.Fatalf("Range 状态码 = %d", response.Code)
+	}
+	if got := response.Header().Get("Content-Type"); got != "video/mp4" {
+		t.Fatalf("视频 Content-Type = %q", got)
+	}
+	if got := response.Header().Get("Content-Range"); !strings.HasPrefix(got, "bytes 0-3/") {
+		t.Fatalf("Content-Range = %q", got)
 	}
 }
 

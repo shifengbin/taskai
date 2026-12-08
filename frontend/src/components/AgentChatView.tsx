@@ -6,6 +6,7 @@ import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDr
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
+import {usePrefersReducedMotion} from '../motion'
 import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
 import {
   Button as SnapButton,
@@ -55,6 +56,7 @@ interface AgentChatViewProps {
   onRetryRestore?(): void
   focusRequest?: number
   backgroundImage?: string
+  backgroundVideo?: string
   onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
   onClearChat(): void
   onRetryLastMessage(): void
@@ -98,6 +100,7 @@ export function AgentChatView({
   onRetryRestore,
   focusRequest = 0,
   backgroundImage,
+  backgroundVideo,
   onCheckAttachmentPaths,
   onClearChat,
   onRetryLastMessage,
@@ -125,6 +128,9 @@ export function AgentChatView({
   const [noteText, setNoteText] = useState('')
   const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
+  const [videoReady, setVideoReady] = useState(false)
+  const [videoFailed, setVideoFailed] = useState(false)
+  const reducedMotion = usePrefersReducedMotion()
 
   useEffect(() => {
     addPathsRef.current = onAddAttachmentPaths
@@ -189,6 +195,11 @@ export function AgentChatView({
   }, [historyLoading])
 
   useEffect(() => {
+    setVideoReady(false)
+    setVideoFailed(false)
+  }, [backgroundVideo])
+
+  useEffect(() => {
     if (focusRequest <= 0) {
       return
     }
@@ -211,6 +222,7 @@ export function AgentChatView({
   }, [session.commands, session.skills, session.models])
   const sessionTitle = session.alias?.trim() || session.title?.trim() || (session.agent === 'codex' ? 'Codex 聊天' : 'Claude 聊天')
   const activity = workingActivity(session, chat)
+  const showVideo = Boolean(backgroundVideo) && !reducedMotion && !videoFailed
   const slashToken = slashQuery(input)
   const paletteOpen = slashToken !== undefined && !paletteDismissed
   const filteredPalette = slashToken !== undefined && paletteOpen
@@ -594,7 +606,7 @@ export function AgentChatView({
 
   return (
     <div
-      className={cn('flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-snap-surface text-snap-ink', backgroundImage && 'agent-chat-view-with-background')}
+      className={cn('relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink', backgroundImage && 'agent-chat-view-with-background')}
       data-testid="agent-chat-view"
       style={{
         '--wails-drop-target': 'drop',
@@ -602,6 +614,25 @@ export function AgentChatView({
       } as CSSProperties}
       onPaste={handlePaste}
     >
+      {showVideo && (
+        <>
+          <video
+            className={cn('pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300', videoReady ? 'opacity-100' : 'opacity-0')}
+            src={backgroundVideo}
+            autoPlay
+            loop
+            muted
+            playsInline
+            aria-hidden="true"
+            tabIndex={-1}
+            onCanPlay={() => setVideoReady(true)}
+            onError={() => setVideoFailed(true)}
+          />
+          <div className="pointer-events-none absolute inset-0" style={{backgroundColor: 'var(--snap-surface)'}}/>
+        </>
+      )}
+      {/* 内容层始终位于视频和遮罩之上。 */}
+      <div className="relative z-10 flex h-full min-h-0 min-w-0 flex-col">
       <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
         <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
         <div className="min-w-0 flex-1">
@@ -938,6 +969,7 @@ export function AgentChatView({
           </SnapDialogFooter>
         </SnapDialogContent>
       </SnapDialog>
+      </div>
     </div>
   )
 }

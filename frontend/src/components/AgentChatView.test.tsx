@@ -65,6 +65,7 @@ function renderView(overrides: {
   onRetryRestore?: ReturnType<typeof vi.fn>
   focusRequest?: number
   backgroundImage?: string
+  backgroundVideo?: string
   onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
@@ -120,6 +121,7 @@ function renderView(overrides: {
       onRetryRestore={overrides.onRetryRestore}
       focusRequest={overrides.focusRequest ?? 0}
       backgroundImage={overrides.backgroundImage}
+      backgroundVideo={overrides.backgroundVideo}
       onCheckAttachmentPaths={onCheckAttachmentPaths}
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
@@ -505,6 +507,40 @@ describe('AgentChatView', () => {
     const view = screen.getByTestId('agent-chat-view')
     expect(view).not.toHaveClass('agent-chat-view-with-background')
     expect(view.style.getPropertyValue('--agent-chat-background-image')).toBe('')
+  })
+
+  it('renders a muted looping video background', () => {
+    renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
+    const video = document.querySelector('video') as HTMLVideoElement
+    expect(video).toBeInTheDocument()
+    expect(video).toHaveAttribute('src', '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4')
+    expect(video.autoplay).toBe(true)
+    expect(video.loop).toBe(true)
+    expect(video.muted).toBe(true)
+    expect(video.playsInline).toBe(true)
+    expect(screen.getByLabelText('代理聊天输入框')).toBeInTheDocument()
+  })
+
+  it('hides the video background after a playback error', async () => {
+    renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
+    const video = document.querySelector('video') as HTMLVideoElement
+    fireEvent.error(video)
+    await waitFor(() => expect(document.querySelector('video')).toBeNull())
+  })
+
+  it('does not render a video background when reduced motion is requested', () => {
+    const original = window.matchMedia
+    window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }) as unknown as typeof window.matchMedia
+    try {
+      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
+      expect(document.querySelector('video')).toBeNull()
+    } finally {
+      window.matchMedia = original
+    }
   })
 
   it('focuses the chat input when a focus request arrives', () => {

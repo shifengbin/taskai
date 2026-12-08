@@ -118,6 +118,10 @@ export function FinishTask(arg1) {
   return window['go']['main']['App']['FinishTask'](arg1);
 }
 
+export function GetAgentChatBackgroundBaseURL() {
+  return window['go']['main']['App']['GetAgentChatBackgroundBaseURL']();
+}
+
 export function GetAgentSession(arg1, arg2) {
   return window['go']['main']['App']['GetAgentSession'](arg1, arg2);
 }
