@@ -123,6 +123,13 @@ body {
 .agent-markdown img { max-width: 100%; height: auto; }
 .agent-markdown th, .agent-markdown td { border: 1px solid var(--snap-outline); padding: 0.25rem 0.5rem; text-align: left; }
 .agent-markdown a { color: var(--snap-cobalt); text-decoration: underline; }
+.agent-chat-view-with-background {
+  background-image: linear-gradient(var(--snap-surface), var(--snap-surface)), var(--agent-chat-background-image);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
 .agent-markdown code { border-radius: 4px; background: var(--snap-surface-2); padding: 0.08rem 0.3rem; font-family: "JetBrains Mono Variable", ui-monospace, monospace; font-size: 0.9em; }
 .agent-markdown pre code { background: transparent; padding: 0; }
 .agent-code-block { position: relative; min-width: 0; max-width: 100%; margin: 0.5rem 0; }

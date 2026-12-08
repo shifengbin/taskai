@@ -118,6 +118,10 @@ export function FinishTask(arg1) {
   return window['go']['main']['App']['FinishTask'](arg1);
 }
 
+export function GetAgentChatBackgroundBaseURL() {
+  return window['go']['main']['App']['GetAgentChatBackgroundBaseURL']();
+}
+
 export function GetAgentSession(arg1, arg2) {
   return window['go']['main']['App']['GetAgentSession'](arg1, arg2);
 }
@@ -308,6 +312,10 @@ export function SaveSettings(arg1) {
 
 export function SelectAgentAttachments(arg1, arg2) {
   return window['go']['main']['App']['SelectAgentAttachments'](arg1, arg2);
+}
+
+export function SelectAgentChatBackground() {
+  return window['go']['main']['App']['SelectAgentChatBackground']();
 }
 
 export function SelectDirectory() {

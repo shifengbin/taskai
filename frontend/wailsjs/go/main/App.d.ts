@@ -71,6 +71,8 @@ export function ExecuteTaskMenuCommand(arg1:string,arg2:string,arg3:number,arg4:
 
 export function FinishTask(arg1:string):Promise<task.Task>;
 
+export function GetAgentChatBackgroundBaseURL():Promise<string>;
+
 export function GetAgentSession(arg1:string,arg2:string):Promise<agent.SessionInfo>;
 
 export function GetGitLabImportDefaults():Promise<gitlab.ConnectionDefaults>;
@@ -166,6 +168,8 @@ export function SaveQuickInput(arg1:quickinput.QuickInput):Promise<quickinput.Qu
 export function SaveSettings(arg1:settings.Settings):Promise<settings.Settings>;
 
 export function SelectAgentAttachments(arg1:string,arg2:string):Promise<Array<agent.Attachment>>;
+
+export function SelectAgentChatBackground():Promise<string>;
 
 export function SelectDirectory():Promise<string>;
 

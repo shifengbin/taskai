@@ -783,6 +783,7 @@ export namespace settings {
 	    shellPath: string;
 	    taskMenuItems: TaskMenuItem[];
 	    agentChatPermissionMode: string;
+	    agentChatBackground: string;
 	    activeTaskStatus: string;
 	    statusManagementMode: string;
 	    statusManagementHTTPPort: number;
@@ -815,6 +816,7 @@ export namespace settings {
 	        this.shellPath = source["shellPath"];
 	        this.taskMenuItems = this.convertValues(source["taskMenuItems"], TaskMenuItem);
 	        this.agentChatPermissionMode = source["agentChatPermissionMode"];
+	        this.agentChatBackground = source["agentChatBackground"];
 	        this.activeTaskStatus = source["activeTaskStatus"];
 	        this.statusManagementMode = source["statusManagementMode"];
 	        this.statusManagementHTTPPort = source["statusManagementHTTPPort"];

@@ -85,6 +85,8 @@ const bindings = vi.hoisted(() => ({
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
   CheckAgentAttachmentPaths: vi.fn(),
+  SelectAgentChatBackground: vi.fn(),
+  GetAgentChatBackgroundBaseURL: vi.fn(),
   OpenTaskFolder: vi.fn(),
   OpenUpdateReleasePage: vi.fn(),
   RunTaskCommand: vi.fn(),
@@ -224,6 +226,7 @@ describe('App confirmation flows', () => {
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     })
     bindings.GetUpdateState.mockResolvedValue({status: 'idle'})
+    bindings.GetAgentChatBackgroundBaseURL.mockResolvedValue('http://127.0.0.1:39000')
     bindings.DetectShells.mockResolvedValue(['/bin/sh', '/bin/zsh'])
     bindings.FinishTask.mockResolvedValue({
       id: 'task-1', title: '清理临时文件', description: '', status: 'completed', createdAt: '2026-07-22T00:00:00Z',
@@ -787,6 +790,7 @@ describe('App confirmation flows', () => {
       }],
     })
 		bindings.GetUpdateState.mockResolvedValue({status: 'idle'})
+		bindings.GetAgentChatBackgroundBaseURL.mockResolvedValue('http://127.0.0.1:39000')
     render(<App/>)
 
     await user.click(await screen.findByRole('tab', {name: /执行中/}))
@@ -1181,6 +1185,104 @@ describe('App confirmation flows', () => {
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({terminalFontFamily: 'Fira Code'})))
+  })
+
+  it('选择聊天背景后保存并应用到聊天窗口', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-bg', title: '背景测试'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-bg'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '背景测试历史'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'bg-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-bg',
+    })
+    const name = 'agent-chat-background-0123456789abcdef.png'
+    bindings.SelectAgentChatBackground.mockResolvedValue(name)
+
+    render(<App/>)
+
+    expect(await screen.findByText('背景测试历史')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '设置'}))
+    await user.click(await screen.findByRole('button', {name: '选择背景'}))
+    expect(await screen.findByAltText('聊天背景预览')).toHaveAttribute('src', `/agent-chat-background/${name}`)
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatBackground: name})))
+    const view = screen.getByTestId('agent-chat-view')
+    expect(view).toHaveClass('agent-chat-view-with-background')
+    expect(view.style.getPropertyValue('--agent-chat-background-image')).toBe(`url("/agent-chat-background/${name}")`)
+  })
+
+  it('取消设置不保存背景，背景文件缺失时显示提示', async () => {
+    const user = userEvent.setup()
+    const name = 'agent-chat-background-0123456789abcdef.png'
+    bindings.SelectAgentChatBackground.mockResolvedValue(name)
+
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    await user.click(await screen.findByRole('button', {name: '选择背景'}))
+    fireEvent.error(await screen.findByAltText('聊天背景预览'))
+    expect(await screen.findByText('背景文件缺失或无法读取，请重新选择。')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '取消'}))
+    expect(bindings.SaveSettings).not.toHaveBeenCalled()
+  })
+
+  it('选择视频背景后预览并应用到聊天窗口', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-video', title: '视频背景测试'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-video'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '视频背景历史'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'video-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-video',
+    })
+    const name = 'agent-chat-background-0123456789abcdef.mp4'
+    bindings.SelectAgentChatBackground.mockResolvedValue(name)
+
+    render(<App/>)
+
+    expect(await screen.findByText('视频背景历史')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '设置'}))
+    await user.click(await screen.findByRole('button', {name: '选择背景'}))
+    const preview = await screen.findByTestId('agent-chat-background-preview')
+    expect(preview.tagName).toBe('VIDEO')
+    expect(preview).toHaveAttribute('src', `http://127.0.0.1:39000/agent-chat-background/${name}`)
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatBackground: name})))
+    const view = screen.getByTestId('agent-chat-view')
+    const chatVideo = view.querySelector('video')
+    expect(chatVideo).not.toBeNull()
+    expect(chatVideo).toHaveAttribute('src', `http://127.0.0.1:39000/agent-chat-background/${name}`)
+    expect(view).not.toHaveClass('agent-chat-view-with-background')
+  })
+
+  it('减少动态效果时视频背景预览不自动播放', async () => {
+    const user = userEvent.setup()
+    const original = window.matchMedia
+    window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }) as unknown as typeof window.matchMedia
+    try {
+      bindings.SelectAgentChatBackground.mockResolvedValue('agent-chat-background-0123456789abcdef.webm')
+      render(<App/>)
+      await user.click(await screen.findByRole('button', {name: '设置'}))
+      await user.click(await screen.findByRole('button', {name: '选择背景'}))
+      const preview = await screen.findByTestId('agent-chat-background-preview')
+      expect(preview.tagName).toBe('VIDEO')
+      expect((preview as HTMLVideoElement).autoplay).toBe(false)
+    } finally {
+      window.matchMedia = original
+    }
   })
 
   it('在设置中显示终端字号，恢复默认并在保存后应用到会话', async () => {

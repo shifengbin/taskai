@@ -35,7 +35,8 @@ func applicationOptions(app *App, dataDirectory string) *options.App {
 		Width:  1024,
 		Height: 768,
 		AssetServer: &assetserver.Options{
-			Assets: assets,
+			Assets:  assets,
+			Handler: newAgentChatBackgroundHandler(dataDirectory),
 		},
 		BackgroundColour: &options.RGBA{R: 248, G: 250, B: 252, A: 1},
 		SingleInstanceLock: &options.SingleInstanceLock{
