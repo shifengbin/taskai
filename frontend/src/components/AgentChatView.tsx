@@ -186,7 +186,7 @@ export function AgentChatView({
     if (atBottomRef.current) {
       scrollToBottom()
     }
-  }, [chat.items])
+  }, [chat.items, session.state, session.status])
 
   useLayoutEffect(() => {
     const element = scrollRef.current
@@ -825,24 +825,25 @@ export function AgentChatView({
         </IconButton>
       )}
 
-      <div className="relative border-t-2 border-snap-outline p-3">
-        {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
-          <div
-            className={cn('mb-2 flex min-w-0 items-center gap-2 bg-transparent px-1 py-0.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
-            data-testid="agent-working-status"
-          >
-            {session.status === 'question' ? (
-              <span className="shrink-0 font-bold">
-                {chat.items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
-              </span>
-            ) : (
-              <>
-                <span className="agent-thinking-dots" aria-hidden><span/><span/><span/></span>
-                <span className="min-w-0 truncate">{activity}</span>
-              </>
-            )}
-          </div>
-        )}
+      {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
+        <div
+          className={cn('flex min-w-0 shrink-0 items-center gap-2 px-4 py-1.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
+          data-testid="agent-working-status"
+        >
+          {session.status === 'question' ? (
+            <span className="shrink-0 font-bold">
+              {chat.items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
+            </span>
+          ) : (
+            <>
+              <span className="agent-thinking-dots" aria-hidden><span/><span/><span/></span>
+              <span className="min-w-0 truncate">{activity}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      <div className="relative border-t-2 border-snap-outline p-3" data-testid="agent-chat-composer">
         {attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {attachments.map((attachment) => (
@@ -1310,9 +1311,11 @@ function DiffCard({item}: {item: AgentChatItem}) {
       >
         {expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
         <span className="shrink-0 font-bold text-snap-cobalt">[文件变更]</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={fullPath}>{title}</span>
-        <span className="agent-diff-count-add shrink-0 text-xs font-bold">+{additions}</span>
-        <span className="agent-diff-count-del shrink-0 text-xs font-bold">-{deletions}</span>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="min-w-0 truncate font-mono text-xs text-snap-muted" title={fullPath}>{title}</span>
+          <span className="agent-diff-count-add shrink-0 text-xs font-bold">+{additions}</span>
+          <span className="agent-diff-count-del shrink-0 text-xs font-bold">-{deletions}</span>
+        </div>
         <span className={cn('shrink-0 text-xs', item.status === 'error' ? 'text-snap-error' : 'text-snap-muted')}>{status}</span>
       </button>
       {expanded && (

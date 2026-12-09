@@ -1008,6 +1008,21 @@ describe('AgentChatView', () => {
     expect(onRetryRestore).toHaveBeenCalled()
   })
 
+  it('places the working status between the chat timeline and the composer', () => {
+    renderView({
+      session: session({state: 'working'}),
+      chat: chatState([{id: 't-working', kind: 'tool', name: 'Bash', title: 'npm install', status: 'running'}]),
+    })
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    const composer = screen.getByTestId('agent-chat-composer')
+    const status = screen.getByTestId('agent-working-status')
+
+    expect(timeline.contains(status)).toBe(false)
+    expect(composer.contains(status)).toBe(false)
+    expect(status.previousElementSibling).toBe(timeline)
+    expect(status.nextElementSibling).toBe(composer)
+  })
+
   it('shows a live working status with the running command', () => {
     renderView({
       session: session({state: 'working'}),
@@ -1017,6 +1032,28 @@ describe('AgentChatView', () => {
     expect(status).toHaveTextContent('正在执行：npm install')
     expect(status).toHaveClass('text-sm')
     expect(status).not.toHaveClass('absolute', 'border-y', 'bg-snap-surface')
+  })
+
+  it('shows the fixed status while waiting for an answer', () => {
+    renderView({
+      session: session({state: 'idle', status: 'question'}),
+      chat: chatState([{id: 'q1', kind: 'question', questions: [{id: '天气', question: '今天天气如何？', options: ['晴天', '雨天']}]}]),
+    })
+    const status = screen.getByTestId('agent-working-status')
+    expect(status).toHaveTextContent('等待你的回答')
+    expect(status).toHaveClass('text-snap-violet')
+    expect(screen.getByTestId('agent-chat-timeline').contains(status)).toBe(false)
+    expect(screen.getByTestId('agent-chat-composer').contains(status)).toBe(false)
+  })
+
+  it('shows the fixed starting status', () => {
+    renderView({session: session({state: 'starting'})})
+    expect(screen.getByTestId('agent-working-status')).toHaveTextContent('正在启动代理…')
+  })
+
+  it('does not show the working status when idle', () => {
+    renderView()
+    expect(screen.queryByTestId('agent-working-status')).not.toBeInTheDocument()
   })
 
   it('shows the session title in the header', () => {
@@ -1147,6 +1184,25 @@ describe('AgentChatView', () => {
     expect(screen.queryByText('/tmp/project/a.txt')).not.toBeInTheDocument()
     expect(screen.getByText('+2')).toHaveClass('agent-diff-count-add')
     expect(screen.getByText('-1')).toHaveClass('agent-diff-count-del')
+  })
+
+  it('places the file diff counts immediately after the file name', () => {
+    const longName = `${'a'.repeat(80)}.ts`
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: `/tmp/${longName}`, filePath: `/tmp/${longName}`, status: 'success',
+        additions: 2, deletions: 1,
+        diff: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n+extra',
+      }]),
+    })
+    const header = screen.getByRole('button', {name: /\[文件变更\]/})
+    const filename = screen.getByText(longName)
+    const add = screen.getByText('+2')
+    const del = screen.getByText('-1')
+
+    expect(filename.parentElement).toBe(add.parentElement)
+    expect(add.parentElement).toBe(del.parentElement)
+    expect(filename.parentElement).not.toBe(header)
   })
 
   it('expands file changes to show the full path and diff', () => {
