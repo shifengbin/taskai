@@ -54,6 +54,7 @@ function renderView(overrides: {
   onRemoveAttachment?: ReturnType<typeof vi.fn>
   notes?: Array<{original: string; note: string}>
   onSetModel?: ReturnType<typeof vi.fn>
+  onSetMode?: ReturnType<typeof vi.fn>
   externalSessions?: AgentHistorySummary[]
   externalSessionsLoading?: boolean
   externalSessionsError?: string
@@ -82,6 +83,7 @@ function renderView(overrides: {
   const onAddAttachmentData = overrides.onAddAttachmentData ?? vi.fn().mockResolvedValue([])
   const onRemoveAttachment = overrides.onRemoveAttachment ?? vi.fn()
   const onSetModel = overrides.onSetModel ?? vi.fn()
+  const onSetMode = overrides.onSetMode ?? vi.fn()
   const onLoadExternalSessions = overrides.onLoadExternalSessions ?? vi.fn()
   const onRestoreExternalSession = overrides.onRestoreExternalSession ?? vi.fn()
   const onLoadOlderHistory = overrides.onLoadOlderHistory ?? vi.fn()
@@ -101,7 +103,7 @@ function renderView(overrides: {
       onStop={vi.fn()}
       onNewSession={vi.fn()}
       onClose={vi.fn()}
-      onSetMode={vi.fn()}
+      onSetMode={onSetMode}
       onRespondApproval={onRespondApproval}
       onAnswerQuestion={onAnswerQuestion}
       onSelectAttachments={onSelectAttachments}
@@ -128,7 +130,55 @@ function renderView(overrides: {
       notes={overrides.notes ?? []}
     />,
   )
-  return {onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
+  return {onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
+}
+
+/** 无思考工具组切换测试用的可控聊天视图。 */
+function ToolGroupSwitchHarness() {
+  const [items, setItems] = useState<AgentChatItem[]>([
+    {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+    {id: 't2', kind: 'tool', name: 'Bash', title: 'cat README.md', status: 'running'},
+  ])
+  return (
+    <>
+      <button type="button" onClick={() => setItems((current) => [
+        ...current.map((item) => item.id === 't2' ? {...item, status: 'success' as const} : item),
+        {id: 't3', kind: 'tool', name: 'Bash', title: 'npm test', status: 'running'},
+      ])}>下一个工具</button>
+      <AgentChatView
+        session={session()}
+        chat={{...createAgentChatState(), items}}
+        queuedMessages={[]}
+        onSend={vi.fn()}
+        onQueue={vi.fn()}
+        onEditQueued={vi.fn()}
+        onRemoveQueued={vi.fn()}
+        onSteerQueued={vi.fn()}
+        onStop={vi.fn()}
+        onNewSession={vi.fn()}
+        onClose={vi.fn()}
+        onSetMode={vi.fn()}
+        onRespondApproval={vi.fn()}
+        onAnswerQuestion={vi.fn()}
+        onSelectAttachments={vi.fn().mockResolvedValue([])}
+        onAddAttachmentPaths={vi.fn().mockResolvedValue([])}
+        onAddAttachmentData={vi.fn().mockResolvedValue([])}
+        onRemoveAttachment={vi.fn()}
+        onCompact={vi.fn()}
+        onSetModel={vi.fn()}
+        externalSessions={[]}
+        externalSessionsLoading={false}
+        onLoadExternalSessions={vi.fn()}
+        onRestoreExternalSession={vi.fn()}
+        historyHasMore={false}
+        historyLoading={false}
+        onLoadOlderHistory={vi.fn()}
+        onCheckAttachmentPaths={vi.fn().mockResolvedValue([])}
+        onClearChat={vi.fn()}
+        onRetryLastMessage={vi.fn()}
+      />
+    </>
+  )
 }
 
 /** 验证思考+工具的当前工具切换动画。 */
@@ -307,6 +357,20 @@ describe('AgentChatView', () => {
     }
   })
 
+  it('switches permission mode from the app dropdown', async () => {
+    const user = userEvent.setup()
+    const onSetMode = vi.fn()
+    renderView({onSetMode})
+    await user.click(screen.getByRole('button', {name: '代理权限模式'}))
+    await user.click(await screen.findByRole('menuitemradio', {name: '需要审批'}))
+    expect(onSetMode).toHaveBeenCalledWith('approval')
+  })
+
+  it('disables the permission dropdown for read-only sessions', () => {
+    renderView({session: session({readOnly: true})})
+    expect(screen.getByRole('button', {name: '代理权限模式'})).toBeDisabled()
+  })
+
   it('sends on Enter and does not send on Shift+Enter', async () => {
     const user = userEvent.setup()
     const {onSend} = renderView()
@@ -467,10 +531,52 @@ describe('AgentChatView', () => {
     expect(screen.getByText('成功输出')).toBeInTheDocument()
   })
 
+  it('merges consecutive tools without thinking into a tool group', () => {
+    renderView({chat: chatState([
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'success', input: {description: '查看目录'}},
+      {id: 't2', kind: 'tool', name: 'Bash', title: 'cat README.md', status: 'success'},
+    ])})
+    const group = screen.getByTestId('agent-tool-group-t1')
+    expect(group).toHaveTextContent('执行:')
+    expect(group).toHaveTextContent('cat README.md')
+    expect(group).toHaveTextContent('2/2')
+    expect(group).not.toHaveTextContent('[思考]')
+    expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: /执行:/}))
+    expect(screen.getByTestId('agent-tool-t1')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-tool-t2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: /执行:/}))
+    expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
+  })
+
+  it('does not replay the tool animation on initial render', () => {
+    renderView({chat: chatState([
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+      {id: 't2', kind: 'tool', name: 'Bash', title: 'cat README.md', status: 'success'},
+    ])})
+    expect(screen.getByText('cat README.md')).not.toHaveClass('thinking-tool-line-in')
+  })
+
+  it('rolls the execution line upward when a tool-only group switches', () => {
+    render(<ToolGroupSwitchHarness/>)
+    fireEvent.click(screen.getByRole('button', {name: '下一个工具'}))
+    expect(screen.getByText('cat README.md')).toHaveClass('thinking-tool-line-out')
+    expect(screen.getByText('npm test')).toHaveClass('thinking-tool-line-in')
+  })
+
+  it('shows failure status for a failed tool-only group', () => {
+    renderView({chat: chatState([
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+      {id: 't2', kind: 'tool', name: 'Bash', title: 'npm test', status: 'error'},
+    ])})
+    expect(screen.getByTestId('agent-tool-group-t1')).toHaveTextContent('失败')
+  })
+
   it('shows the command inline in the tool header and the skill name for skill calls', () => {
     renderView({
       chat: chatState([
         {id: 't1', kind: 'tool', name: 'Bash', title: 'npm install', status: 'success'},
+        {id: 'a1', kind: 'assistant', text: '继续执行技能'},
         {id: 't2', kind: 'tool', name: 'skill', title: 'draw-diagram', status: 'running'},
       ]),
     })
@@ -682,6 +788,32 @@ describe('AgentChatView', () => {
     expect(video.muted).toBe(true)
     expect(video.playsInline).toBe(true)
     expect(screen.getByLabelText('代理聊天输入框')).toBeInTheDocument()
+  })
+
+  it('replays the background video after it ends', () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    try {
+      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
+      const video = document.querySelector('video') as HTMLVideoElement
+      video.currentTime = 12
+      fireEvent.ended(video)
+      expect(video.currentTime).toBe(0)
+      expect(play).toHaveBeenCalled()
+    } finally {
+      play.mockRestore()
+    }
+  })
+
+  it('resumes the background video after an unexpected pause', () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    try {
+      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
+      const video = document.querySelector('video') as HTMLVideoElement
+      fireEvent.pause(video)
+      expect(play).toHaveBeenCalled()
+    } finally {
+      play.mockRestore()
+    }
   })
 
   it('hides the video background after a playback error', async () => {

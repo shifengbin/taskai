@@ -27,7 +27,14 @@
 - [x] 4.4 修复 Linux WebKit 视频来源：新增只监听 127.0.0.1 随机端口的本机 HTTP 媒体服务，复用背景 handler 和 Range；新增 `GetAgentChatBackgroundBaseURL` 绑定，前端视频使用该地址，图片继续走 Wails 自定义路由。验证：HTTP 服务单元测试覆盖 Range/Content-Type，前端 App 测试覆盖视频基础地址。
 - [x] 4.5 完整验证和手动验证：运行 `go test -race ./...`、`cd frontend && npm test && npm run build`、`PATH=$HOME/go/bin:$PATH ./scripts/build-linux.sh`；使用真实 MP4/WebM（普通和大文件）验证整页背景、静音循环、亮暗模式、减少动态效果、播放失败回退和清除。验证：命令全部成功，逐项记录结果。
 
+- [x] 4.6 修复视频播放一段时间后停止：保留 `loop`，并在 `ended` 时重置到开头重新播放；检测到非预期 `paused` 时恢复播放，解码失败仍回退默认背景；避免卸载或关闭时误触发。验证：组件测试覆盖 ended 重播和暂停恢复，使用真实 MP4/WebM 验证持续循环。
+
 ## Workflow follow-up
 
 - 完成实现和手动验证后归档本变更。
 - 后续评估 MOV/OGV、动态背景暂停开关、背景可见度滑块和视频海报帧。
+
+## 验证记录（2026-12-08）
+
+- 视频循环：dev 模式浏览器加载真实 MP4 背景，视频时长 24.65 秒，`loop` 为 true 且正在播放；把播放位置移到结尾前 0.4 秒，2 秒后播放位置回到约 1.07 秒并继续播放，没有停在最后一帧。
+- 实现保留 `ended` 重播和非预期 `paused` 恢复；解码失败仍回退默认背景。

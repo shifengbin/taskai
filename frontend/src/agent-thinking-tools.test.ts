@@ -29,22 +29,38 @@ describe('groupThinkingWithTools', () => {
     expect(group.kind === 'thinking-tools' && group.tools).toEqual([])
   })
 
-  it('空思考不生成卡片，后续工具保持独立条目', () => {
+  it('空思考不生成卡片，后续多个工具合并为工具组', () => {
     const entries = groupThinkingWithTools([
       {id: 'r1', kind: 'reasoning', text: '  '},
       tool('t1'), tool('t2'),
     ])
-    expect(entries.map((entry) => entry.kind)).toEqual(['item', 'item'])
-    expect(entries.map((entry) => entry.kind === 'item' && entry.item.id)).toEqual(['t1', 't2'])
+    expect(entries.map((entry) => entry.kind)).toEqual(['tool-group'])
+    const group = entries[0]
+    expect(group.kind === 'tool-group' && group.key).toBe('tool-group-t1')
+    expect(group.kind === 'tool-group' && group.tools.map((item) => item.id)).toEqual(['t1', 't2'])
+  })
+
+  it('空思考后只有一个工具时保持普通条目', () => {
+    const entries = groupThinkingWithTools([{id: 'r1', kind: 'reasoning', text: ''}, tool('t1')])
+    expect(entries.map((entry) => entry.kind)).toEqual(['item'])
   })
 
   it('空思考且没有工具时不生成条目', () => {
     expect(groupThinkingWithTools([{id: 'r1', kind: 'reasoning', text: ''}])).toEqual([])
   })
 
-  it('没有思考的工具保持独立条目', () => {
-    const entries = groupThinkingWithTools([tool('t1'), tool('t2')])
-    expect(entries.map((entry) => entry.kind)).toEqual(['item', 'item'])
+  it('没有思考的连续工具合并为工具组，单个工具保持独立', () => {
+    expect(groupThinkingWithTools([tool('t1'), tool('t2')]).map((entry) => entry.kind)).toEqual(['tool-group'])
+    expect(groupThinkingWithTools([tool('t1')]).map((entry) => entry.kind)).toEqual(['item'])
+  })
+
+  it('消息会断开无思考的工具组', () => {
+    const entries = groupThinkingWithTools([
+      tool('t1'), tool('t2'),
+      {id: 'a1', kind: 'assistant', text: '中间回答'},
+      tool('t3'), tool('t4'),
+    ])
+    expect(entries.map((entry) => entry.kind)).toEqual(['tool-group', 'item', 'tool-group'])
   })
 
   it('消息会断开思考和工具，后续思考重新分组', () => {

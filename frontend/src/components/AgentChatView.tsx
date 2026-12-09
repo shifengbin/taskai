@@ -18,6 +18,11 @@ import {
   DialogFooter as SnapDialogFooter,
   DialogHeader as SnapDialogHeader,
   DialogTitle as SnapDialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
   IconButton,
   Popover as SnapPopover,
   PopoverContent as SnapPopoverContent,
@@ -630,6 +635,15 @@ export function AgentChatView({
             tabIndex={-1}
             onCanPlay={() => setVideoReady(true)}
             onError={() => setVideoFailed(true)}
+            onEnded={(event) => {
+              event.currentTarget.currentTime = 0
+              void event.currentTarget.play().catch(() => {})
+            }}
+            onPause={(event) => {
+              if (!videoFailed) {
+                void event.currentTarget.play().catch(() => {})
+              }
+            }}
           />
           <div className="pointer-events-none absolute inset-0" style={{backgroundColor: 'var(--snap-surface)'}}/>
         </>
@@ -642,16 +656,25 @@ export function AgentChatView({
           <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
           <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}{session.model ? ` · ${session.model}` : ''}</span>
         </div>
-        <select
-          aria-label="代理权限模式"
-          className="rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
-          value={session.mode}
-          disabled={session.readOnly}
-          onChange={(event) => onSetMode(event.target.value === 'approval' ? 'approval' : 'bypass')}
-        >
-          <option value="bypass">跳过权限</option>
-          <option value="approval">需要审批</option>
-        </select>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="代理权限模式"
+              disabled={session.readOnly}
+              className="flex items-center gap-1 rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
+            >
+              <span>{session.mode === 'approval' ? '需要审批' : '跳过权限'}</span>
+              <ChevronDown className="h-3.5 w-3.5"/>
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => onSetMode(value === 'approval' ? 'approval' : 'bypass')}>
+              <DropdownMenuRadioItem value="bypass">跳过权限</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="approval">需要审批</DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
           <SnapPopoverTrigger asChild>
             <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
@@ -732,17 +755,21 @@ export function AgentChatView({
           </div>
         )}
         <div className="grid min-w-0 gap-3">
-          {entries.map((entry) => (
-            entry.kind === 'thinking-tools'
-              ? <ThinkingToolCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion}/>
-              : <ChatItemView
-                  key={entry.key}
-                  item={entry.item}
-                  onRespondApproval={onRespondApproval}
-                  onAnswerQuestion={onAnswerQuestion}
-                  onRetryLastMessage={onRetryLastMessage}
-                />
-          ))}
+          {entries.map((entry) => {
+            if (entry.kind === 'thinking-tools') {
+              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion}/>
+            }
+            if (entry.kind === 'tool-group') {
+              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion}/>
+            }
+            return <ChatItemView
+              key={entry.key}
+              item={entry.item}
+              onRespondApproval={onRespondApproval}
+              onAnswerQuestion={onAnswerQuestion}
+              onRetryLastMessage={onRetryLastMessage}
+            />
+          })}
         </div>
         {showJump && (
           <button
@@ -1081,60 +1108,77 @@ function ChatItemView({
   return null
 }
 
-function ThinkingToolCard({thinking, tools, reducedMotion}: {
-  thinking: AgentChatItem
+function ToolExecutionCard({thinking, tools, reducedMotion}: {
+  thinking?: AgentChatItem
   tools: AgentChatItem[]
   reducedMotion: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
-  const hasTools = tools.length > 0
-  const activeIndex = hasTools ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
-  const shownIndex = hasTools ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
+  const activeIndex = tools.length > 0 ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
+  const shownIndex = tools.length > 0 ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
   const shownTool = shownIndex >= 0 ? tools[shownIndex] : undefined
   const failed = tools.some((tool) => tool.status === 'error')
-  const fullThinking = thinking.text ?? ''
-  const preview = oneLine(fullThinking, 100) || '思考中…'
-  const truncated = fullThinking !== preview
-  const expandable = hasTools || truncated
-  const header = (
+  const fullThinking = thinking?.text ?? ''
+  const preview = thinking ? oneLine(fullThinking, 100) || '思考中…' : ''
+  const truncated = Boolean(thinking) && fullThinking !== preview
+  const expandable = tools.length > 0 || truncated
+  const testId = thinking ? `agent-thinking-tools-${thinking.id}` : `agent-tool-group-${tools[0]?.id ?? 'empty'}`
+  const execution = shownTool && (
+    <>
+      <span className="shrink-0 text-sm font-bold leading-6 text-snap-ink">执行:</span>
+      <div className="relative h-6 min-w-0 flex-1 overflow-hidden">
+        <RollingExecutionText tool={shownTool} reducedMotion={reducedMotion}/>
+      </div>
+      {tools.length > 1 && <span className="shrink-0 text-xs leading-6 tabular-nums text-snap-muted">{shownIndex + 1}/{tools.length}</span>}
+      {activeIndex >= 0 && <span className="shrink-0 text-xs leading-6 text-snap-amber">执行中</span>}
+      {activeIndex < 0 && failed && <span className="shrink-0 text-xs leading-6 text-snap-error">失败</span>}
+    </>
+  )
+  const thinkingHeader = (
     <>
       {expandable
         ? (expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>)
         : <span className="h-4 w-4 shrink-0"/>}
       <span className="shrink-0 font-bold text-snap-violet">[思考]</span>
-      <span className="min-w-0 flex-1 truncate text-snap-muted" title={thinking.text}>{preview}</span>
+      <span className="min-w-0 flex-1 truncate text-snap-muted" title={thinking?.text}>{preview}</span>
     </>
   )
   return (
-    <div className="min-w-0 overflow-hidden rounded-snap border-2 border-snap-outline bg-snap-surface" data-testid={`agent-thinking-tools-${thinking.id}`}>
-      {expandable ? (
+    <div className="min-w-0 overflow-hidden rounded-snap border-2 border-snap-outline bg-snap-surface" data-testid={testId}>
+      {thinking ? (
+        expandable ? (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((current) => !current)}
+            className="flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-left text-sm"
+          >
+            {thinkingHeader}
+          </button>
+        ) : (
+          <div className="flex w-full min-w-0 items-center gap-2 px-3 pb-2 pt-2 text-sm">
+            {thinkingHeader}
+          </div>
+        )
+      ) : (
         <button
           type="button"
           aria-expanded={expanded}
           onClick={() => setExpanded((current) => !current)}
-          className={cn('flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-left text-sm', !hasTools && 'pb-2')}
+          className="flex w-full min-w-0 items-end gap-2 px-3 py-2 text-left text-sm"
         >
-          {header}
+          {expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
+          {execution}
         </button>
-      ) : (
-        <div className={cn('flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-sm', !hasTools && 'pb-2')}>
-          {header}
-        </div>
       )}
-      {shownTool && (
+      {thinking && execution && (
         <div className="flex min-w-0 items-end gap-2 px-3 py-2">
-          <span className="shrink-0 text-sm font-bold leading-6 text-snap-ink">执行:</span>
-          <div className="relative h-6 min-w-0 flex-1 overflow-hidden">
-            <RollingExecutionText tool={shownTool} reducedMotion={reducedMotion}/>
-          </div>
-          {tools.length > 1 && <span className="shrink-0 text-xs leading-6 tabular-nums text-snap-muted">{shownIndex + 1}/{tools.length}</span>}
-          {activeIndex >= 0 && <span className="shrink-0 text-xs leading-6 text-snap-amber">执行中</span>}
-          {activeIndex < 0 && failed && <span className="shrink-0 text-xs leading-6 text-snap-error">失败</span>}
+          {execution}
         </div>
       )}
       {expanded && (
         <div className="grid min-w-0 gap-2 border-t border-snap-outline/40 px-3 py-2">
-          {truncated && <div className="whitespace-pre-wrap break-words text-xs text-snap-muted">{thinking.text}</div>}
+          {truncated && <div className="whitespace-pre-wrap break-words text-xs text-snap-muted">{thinking?.text}</div>}
           {tools.map((tool) => tool.diff ? <DiffCard key={tool.id} item={tool}/> : <ToolCard key={tool.id} item={tool}/>)}
         </div>
       )}
@@ -1163,8 +1207,8 @@ function RollingExecutionText({tool, reducedMotion}: {tool: AgentChatItem; reduc
       {display.previous && (
         <span key={`out-${display.previous}`} className="thinking-tool-line-out absolute inset-x-0 bottom-0 truncate font-mono text-sm leading-6 text-snap-muted">{display.previous}</span>
       )}
-      {/* key 变化时重新挂载，确保新工具从下方进入的动画会重新播放。 */}
-      <span key={`in-${display.current}`} className="thinking-tool-line-in absolute inset-x-0 bottom-0 block truncate font-mono text-sm leading-6 text-snap-ink">{display.current}</span>
+      {/* 首次渲染只静态显示；只有真正切换工具时才播放从下方进入的动画。 */}
+      <span key={`in-${display.current}`} className={cn('absolute inset-x-0 bottom-0 block truncate font-mono text-sm leading-6 text-snap-ink', display.previous && 'thinking-tool-line-in')}>{display.current}</span>
     </>
   )
 }

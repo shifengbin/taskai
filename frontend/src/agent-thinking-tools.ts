@@ -13,14 +13,31 @@ export interface ThinkingToolsEntry {
   tools: AgentChatItem[]
 }
 
-export type AgentChatEntry = AgentChatItemEntry | ThinkingToolsEntry
+export interface ToolGroupEntry {
+  kind: 'tool-group'
+  key: string
+  tools: AgentChatItem[]
+}
 
-/** 把每条思考过程和它后面连续的工具调用合并成一个条目。 */
+export type AgentChatEntry = AgentChatItemEntry | ThinkingToolsEntry | ToolGroupEntry
+
+/** 把思考过程和它后面的工具、以及没有思考归属的连续工具合并成条目。 */
 export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[] {
   const entries: AgentChatEntry[] = []
   let index = 0
   while (index < items.length) {
     const item = items[index]
+    if (item.kind === 'tool') {
+      const tools: AgentChatItem[] = []
+      let next = index
+      while (next < items.length && items[next].kind === 'tool') {
+        tools.push(items[next])
+        next += 1
+      }
+      appendToolEntries(entries, tools)
+      index = next
+      continue
+    }
     if (item.kind !== 'reasoning') {
       entries.push({kind: 'item', key: `item-${item.id}`, item})
       index += 1
@@ -33,9 +50,7 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
       next += 1
     }
     if (!item.text?.trim()) {
-      for (const tool of tools) {
-        entries.push({kind: 'item', key: `item-${tool.id}`, item: tool})
-      }
+      appendToolEntries(entries, tools)
       index = next
       continue
     }
@@ -43,6 +58,17 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
     index = next
   }
   return entries
+}
+
+function appendToolEntries(entries: AgentChatEntry[], tools: AgentChatItem[]) {
+  if (tools.length === 0) {
+    return
+  }
+  if (tools.length === 1) {
+    entries.push({kind: 'item', key: `item-${tools[0].id}`, item: tools[0]})
+    return
+  }
+  entries.push({kind: 'tool-group', key: `tool-group-${tools[0].id}`, tools})
 }
 
 /** 工具执行行优先显示 description，没有时显示调用命令的前 30 个字符。 */
