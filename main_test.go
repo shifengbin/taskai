@@ -38,6 +38,16 @@ func TestApplicationOptionsIsolateDifferentDataDirectories(t *testing.T) {
 	}
 }
 
+func TestApplicationOptionsEnableMacZoom(t *testing.T) {
+	options := applicationOptions(&App{}, "/tmp/taskai-test")
+	if options.Mac == nil {
+		t.Fatal("应用选项缺少 Mac 配置，macOS 绿色缩放按钮会被禁用")
+	}
+	if options.Mac.DisableZoom {
+		t.Fatal("应用选项禁用了 macOS 窗口缩放")
+	}
+}
+
 func TestApplicationInstanceLockRejectsSecondAcquisitionBeforeRepositoryStartup(t *testing.T) {
 	dataDirectory := filepath.Join(t.TempDir(), "taskai")
 	first, err := acquireApplicationInstanceLock(dataDirectory)

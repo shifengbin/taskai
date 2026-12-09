@@ -7,6 +7,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/mac"
 )
 
 //go:embed all:frontend/dist
@@ -50,6 +51,8 @@ func applicationOptions(app *App, dataDirectory string) *options.App {
 		DragAndDrop: &options.DragAndDrop{
 			EnableFileDrop: true,
 		},
+		// Wails 只在 Mac 选项非空时启用 macOS 绿色缩放按钮，缺少该选项会让窗口无法最大化或全屏。
+		Mac:           &mac.Options{TitleBar: mac.TitleBarDefault()},
 		OnStartup:     app.startup,
 		OnShutdown:    app.shutdown,
 		OnBeforeClose: app.beforeClose,
