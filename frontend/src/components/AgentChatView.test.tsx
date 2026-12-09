@@ -1,7 +1,7 @@
 import {useState} from 'react'
-import {cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react'
+import {act, cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import {afterEach, describe, expect, it, vi} from 'vitest'
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {AgentChatView} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type QueuedAgentMessage} from '../agent-chat'
@@ -16,8 +16,13 @@ const runtime = vi.hoisted(() => ({
 
 vi.mock('../../wailsjs/runtime/runtime', () => runtime)
 
+beforeEach(() => {
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+})
+
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.restoreAllMocks()
   runtime.ClipboardGetText.mockReset()
   runtime.ClipboardGetText.mockResolvedValue('')
@@ -240,6 +245,20 @@ function mockTextSelection(rect: {left: number; top: number; right: number; bott
     removeAllRanges,
   } as unknown as Selection)
   return removeAllRanges
+}
+
+/** 模拟视频播放接口，便于断言暂停和恢复。 */
+function mockVideoPlayback() {
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+  const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+  return {
+    play,
+    pause,
+    restore: () => {
+      play.mockRestore()
+      pause.mockRestore()
+    },
+  }
 }
 
 describe('AgentChatView', () => {
@@ -874,29 +893,79 @@ describe('AgentChatView', () => {
     expect(screen.getByLabelText('代理聊天输入框')).toBeInTheDocument()
   })
 
-  it('replays the background video after it ends', () => {
+  it('does not immediately replay the background video on ended or pause', () => {
     const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
     try {
       renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
       const video = document.querySelector('video') as HTMLVideoElement
+      play.mockClear()
       video.currentTime = 12
       fireEvent.ended(video)
-      expect(video.currentTime).toBe(0)
-      expect(play).toHaveBeenCalled()
+      fireEvent.pause(video)
+      expect(play).not.toHaveBeenCalled()
+      expect(video.currentTime).toBe(12)
     } finally {
       play.mockRestore()
     }
   })
 
-  it('resumes the background video after an unexpected pause', () => {
-    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+  it('pauses the background video while the agent is working', () => {
+    const media = mockVideoPlayback()
+    try {
+      renderView({
+        session: session({state: 'working'}),
+        backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
+      })
+      expect(media.pause).toHaveBeenCalled()
+      expect(media.play).not.toHaveBeenCalled()
+    } finally {
+      media.restore()
+    }
+  })
+
+  it('keeps the background video paused while waiting for a question', () => {
+    const media = mockVideoPlayback()
+    try {
+      renderView({
+        session: session({state: 'idle', status: 'question'}),
+        backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
+      })
+      expect(media.pause).toHaveBeenCalled()
+      expect(media.play).not.toHaveBeenCalled()
+    } finally {
+      media.restore()
+    }
+  })
+
+  it('plays the background video when the session is idle', () => {
+    const media = mockVideoPlayback()
     try {
       renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-      const video = document.querySelector('video') as HTMLVideoElement
-      fireEvent.pause(video)
-      expect(play).toHaveBeenCalled()
+      expect(media.play).toHaveBeenCalled()
     } finally {
-      play.mockRestore()
+      media.restore()
+    }
+  })
+
+  it('pauses when hidden and resumes when visible', () => {
+    const media = mockVideoPlayback()
+    try {
+      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
+      media.play.mockClear()
+      Object.defineProperty(document, 'hidden', {configurable: true, value: true})
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      expect(media.pause).toHaveBeenCalled()
+
+      Object.defineProperty(document, 'hidden', {configurable: true, value: false})
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      expect(media.play).toHaveBeenCalled()
+    } finally {
+      delete (document as {hidden?: boolean}).hidden
+      media.restore()
     }
   })
 

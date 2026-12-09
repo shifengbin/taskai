@@ -138,6 +138,7 @@ export function AgentChatView({
   const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
   const [videoFailed, setVideoFailed] = useState(false)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
   const reducedMotion = usePrefersReducedMotion()
   const entries = useMemo(() => groupThinkingWithTools(chat.items), [chat.items])
 
@@ -207,6 +208,27 @@ export function AgentChatView({
     setVideoReady(false)
     setVideoFailed(false)
   }, [backgroundVideo])
+
+  // 代理执行中暂停背景视频，回合结束或查看历史时继续播放。
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video || !backgroundVideo || reducedMotion || videoFailed) {
+      return
+    }
+    const sync = () => {
+      if (document.hidden || session.state === 'starting' || session.state === 'working' || session.status === 'question') {
+        video.pause()
+        return
+      }
+      const playing = video.play()
+      if (playing) {
+        void playing.catch(() => {})
+      }
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => document.removeEventListener('visibilitychange', sync)
+  }, [backgroundVideo, reducedMotion, videoFailed, session.state, session.status])
 
   useEffect(() => {
     if (focusRequest <= 0) {
@@ -637,6 +659,7 @@ export function AgentChatView({
       {showVideo && (
         <>
           <video
+            ref={videoRef}
             className={cn('pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300', videoReady ? 'opacity-100' : 'opacity-0')}
             src={backgroundVideo}
             autoPlay
@@ -647,15 +670,6 @@ export function AgentChatView({
             tabIndex={-1}
             onCanPlay={() => setVideoReady(true)}
             onError={() => setVideoFailed(true)}
-            onEnded={(event) => {
-              event.currentTarget.currentTime = 0
-              void event.currentTarget.play().catch(() => {})
-            }}
-            onPause={(event) => {
-              if (!videoFailed) {
-                void event.currentTarget.play().catch(() => {})
-              }
-            }}
           />
           <div className="pointer-events-none absolute inset-0" style={{backgroundColor: 'var(--snap-surface)'}}/>
         </>
