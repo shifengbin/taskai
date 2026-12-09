@@ -15,7 +15,12 @@ var assets embed.FS
 const taskAISingleInstanceID = "com.taskai.desktop"
 
 func main() {
-	ensureUserCommandPath()
+	pathReady := make(chan struct{})
+	userCommandPathReady = pathReady
+	go func() {
+		defer close(pathReady)
+		ensureUserCommandPath()
+	}()
 	if err := runApplication(); err != nil {
 		println("Error:", err.Error())
 	}

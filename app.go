@@ -187,6 +187,7 @@ func defaultDataDirectory() string {
 
 func (app *App) startup(ctx context.Context) {
 	defer app.signalStartupReady()
+	waitForUserCommandPath(userShellPathWaitTimeout)
 	agent.CleanupStaleAttachmentDirectories()
 	app.mu.Lock()
 	app.ctx = ctx
