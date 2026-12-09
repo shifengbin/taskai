@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs'
 import {createRequire} from 'node:module'
 import {describe, expect, it} from 'vitest'
 
@@ -31,9 +32,15 @@ describe('Nebula visual tokens', () => {
       ink: 'var(--snap-ink)',
       muted: 'var(--snap-muted)',
       outline: 'var(--snap-outline)',
-      cobalt: 'var(--snap-cobalt)',
+      cobalt: 'rgb(var(--snap-cobalt-rgb) / <alpha-value>)',
       violet: 'var(--snap-violet)',
     })
+  })
+
+  it('defines RGB channels for cobalt so opacity modifiers render', () => {
+    const styles = readFileSync('src/style.css', 'utf8')
+    expect(styles).toContain('--snap-cobalt-rgb: 11 165 190;')
+    expect(styles).toContain('--snap-cobalt-rgb: 45 226 230;')
   })
 
   it('uses Nebula geometry for compact, card, and overlay surfaces', () => {

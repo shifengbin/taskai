@@ -302,6 +302,7 @@ export interface SettingsRecord {
 	taskMenuItems: TaskMenuItem[]
 	agentChatPermissionMode?: AgentChatPermissionMode
 	agentChatBackground?: string
+	agentModels?: Record<string, string>
 	activeTaskStatus: TaskStatus
 	statusManagementMode: StatusManagementMode
 	statusManagementHTTPPort: number

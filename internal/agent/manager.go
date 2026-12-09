@@ -48,8 +48,8 @@ func NewManager(publish func(Event)) *Manager {
 	}
 }
 
-func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, command string) (SessionInfo, error) {
-	return manager.startSession(taskID, directory, agentKind, mode, "", command)
+func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, command string) (SessionInfo, error) {
+	return manager.startSession(taskID, directory, agentKind, mode, model, "", command)
 }
 
 func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef, command string) (SessionInfo, error) {
@@ -57,10 +57,10 @@ func (manager *Manager) Resume(taskID, directory, agentKind string, mode setting
 	if sessionRef == "" {
 		return SessionInfo{}, errors.New("恢复会话的 ID 不能为空")
 	}
-	return manager.startSession(taskID, directory, agentKind, mode, sessionRef, command)
+	return manager.startSession(taskID, directory, agentKind, mode, "", sessionRef, command)
 }
 
-func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, resumeRef, command string) (SessionInfo, error) {
+func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, resumeRef, command string) (SessionInfo, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return SessionInfo{}, errors.New("任务 ID 不能为空")
 	}
@@ -84,6 +84,7 @@ func (manager *Manager) startSession(taskID, directory, agentKind string, mode s
 		Directory:           directory,
 		Command:             strings.TrimSpace(command),
 		Mode:                mode,
+		model:               strings.TrimSpace(model),
 		resumeRef:           resumeRef,
 		publish:             manager.publish,
 		state:               StateStarting,
@@ -283,8 +284,13 @@ func (manager *Manager) remove(sessionID string) {
 	session := manager.sessions[sessionID]
 	delete(manager.sessions, sessionID)
 	manager.mu.Unlock()
-	if session != nil && session.sessionRef != "" {
-		ReleaseAgentHistory(session.Agent, session.sessionRef)
+	if session != nil {
+		session.mu.Lock()
+		sessionRef := session.sessionRef
+		session.mu.Unlock()
+		if sessionRef != "" {
+			ReleaseAgentHistory(session.Agent, sessionRef)
+		}
 	}
 }
 

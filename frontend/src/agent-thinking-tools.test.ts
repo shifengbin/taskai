@@ -6,6 +6,14 @@ function tool(id: string, overrides: Partial<AgentChatItem> = {}): AgentChatItem
   return {id, kind: 'tool', name: 'Bash', title: `命令 ${id}`, status: 'success', ...overrides}
 }
 
+function fileTool(id: string, overrides: Partial<AgentChatItem> = {}): AgentChatItem {
+  return tool(id, {
+    name: 'file-change', title: `${id}.ts`, filePath: `${id}.ts`, additions: 1, deletions: 1,
+    diff: `--- a/${id}.ts\n+++ b/${id}.ts\n@@ -1 +1 @@\n-old\n+new`,
+    ...overrides,
+  })
+}
+
 describe('groupThinkingWithTools', () => {
   it('把思考和后续连续工具合并成一个条目', () => {
     const entries = groupThinkingWithTools([
@@ -78,6 +86,54 @@ describe('groupThinkingWithTools', () => {
 
   it('空列表返回空数组', () => {
     expect(groupThinkingWithTools([])).toEqual([])
+  })
+  it('把文件修改工具作为分组边界，思考后面直接跟文件修改', () => {
+    const entries = groupThinkingWithTools([
+      {id: 'r1', kind: 'reasoning', text: '先看一下文件'},
+      fileTool('f1'),
+    ])
+    expect(entries.map((entry) => entry.kind)).toEqual(['thinking-tools', 'item'])
+    const thinking = entries[0]
+    expect(thinking.kind === 'thinking-tools' && thinking.tools).toEqual([])
+    const file = entries[1]
+    expect(file.kind === 'item' && file.item.id).toBe('f1')
+  })
+
+  it('思考后的普通工具保留在思考组，文件修改单独输出', () => {
+    const entries = groupThinkingWithTools([
+      {id: 'r1', kind: 'reasoning', text: '先看一下文件'},
+      tool('t1'),
+      fileTool('f1'),
+    ])
+    expect(entries.map((entry) => entry.kind)).toEqual(['thinking-tools', 'item'])
+    const thinking = entries[0]
+    expect(thinking.kind === 'thinking-tools' && thinking.tools.map((item) => item.id)).toEqual(['t1'])
+    const file = entries[1]
+    expect(file.kind === 'item' && file.item.id).toBe('f1')
+  })
+
+  it('连续的文件修改分别输出为独立条目', () => {
+    const entries = groupThinkingWithTools([fileTool('f1'), fileTool('f2')])
+    expect(entries.map((entry) => entry.kind)).toEqual(['item', 'item'])
+    expect(entries.map((entry) => entry.kind === 'item' && entry.item.id)).toEqual(['f1', 'f2'])
+  })
+
+  it('文件修改之后的普通工具继续按顺序分组', () => {
+    const entries = groupThinkingWithTools([fileTool('f1'), tool('t1'), tool('t2')])
+    expect(entries.map((entry) => entry.kind)).toEqual(['item', 'tool-group'])
+    const group = entries[1]
+    expect(group.kind === 'tool-group' && group.tools.map((item) => item.id)).toEqual(['t1', 't2'])
+  })
+
+  it('没有 diff 的文件修改工具仍按普通工具处理', () => {
+    const entries = groupThinkingWithTools([
+      {id: 'r1', kind: 'reasoning', text: '先看一下文件'},
+      fileTool('f1', {diff: undefined}),
+      tool('t1'),
+    ])
+    expect(entries.map((entry) => entry.kind)).toEqual(['thinking-tools'])
+    const thinking = entries[0]
+    expect(thinking.kind === 'thinking-tools' && thinking.tools.map((item) => item.id)).toEqual(['f1', 't1'])
   })
 })
 

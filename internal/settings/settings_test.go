@@ -190,6 +190,44 @@ func TestValidateNormalizesAgentChatBackground(t *testing.T) {
 	}
 }
 
+func TestValidateNormalizesAgentModels(t *testing.T) {
+	current := Default(t.TempDir())
+	current.AgentModels = map[string]string{
+		"claude": "  cc/claude-sonnet-5-5[1m]  ",
+		"codex":  "   ",
+		"cursor": "some-model",
+		"CLAUDE": "upper-case-key",
+	}
+
+	validated, err := Validate(current)
+	if err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	want := map[string]string{"claude": "cc/claude-sonnet-5-5[1m]"}
+	if !reflect.DeepEqual(validated.AgentModels, want) {
+		t.Fatalf("AgentModels = %#v, want %#v", validated.AgentModels, want)
+	}
+
+	missing := Default(t.TempDir())
+	validated, err = Validate(missing)
+	if err != nil {
+		t.Fatalf("Validate() 缺少模型偏好 error = %v", err)
+	}
+	if validated.AgentModels != nil {
+		t.Fatalf("缺少模型偏好时 AgentModels = %#v, want nil", validated.AgentModels)
+	}
+
+	tooLong := Default(t.TempDir())
+	tooLong.AgentModels = map[string]string{"codex": strings.Repeat("a", 201)}
+	validated, err = Validate(tooLong)
+	if err != nil {
+		t.Fatalf("Validate() 超长模型名 error = %v", err)
+	}
+	if validated.AgentModels != nil {
+		t.Fatalf("超长模型名未被丢弃: %#v", validated.AgentModels)
+	}
+}
+
 func TestValidateNormalizesTerminalFontFamilyWithoutRequiringInstalledFont(t *testing.T) {
 	current := Default(t.TempDir())
 	current.TerminalFontFamily = "  已移除的终端字体  "

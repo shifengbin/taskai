@@ -1637,6 +1637,12 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
   const clearAgentChat = (session: AgentSessionRecord) => {
     setAgentChatStates((current) => ({...current, [session.id]: createAgentChatState()}))
+    // 清空后旧会话的游标不再有效，删除分页状态以隐藏“加载更早消息”。
+    setAgentHistoryPages((current) => {
+      const next = {...current}
+      delete next[session.id]
+      return next
+    })
     if (session.sessionRef) {
       removeAgentHistory(session.taskId, session.agent, session.sessionRef)
     }

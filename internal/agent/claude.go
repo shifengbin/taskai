@@ -45,6 +45,10 @@ func (session *Session) claudeArguments() []string {
 		"--allow-dangerously-skip-permissions",
 		"--permission-mode", claudePermissionModeArgument(session.Mode),
 	}
+	// default 表示使用 CLI 默认模型，不作为具体模型名传入。
+	if model := session.model; model != "" && model != "default" {
+		arguments = append(arguments, "--model", model)
+	}
 	if session.resumeRef != "" {
 		arguments = append(arguments, "--resume", session.resumeRef)
 	} else {

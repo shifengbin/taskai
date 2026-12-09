@@ -39,6 +39,14 @@ func (session *Session) startCodex() error {
 	if err := session.rpcNotify("initialized", nil); err != nil {
 		return err
 	}
+	// 新建会话先校验保存的模型，模型不可用或校验失败时回退默认模型。
+	model := ""
+	if session.resumeRef == "" {
+		model = session.model
+		if model != "" && !codexModelAvailable(session.fetchCodexModels(), model) {
+			model = ""
+		}
+	}
 	var threadResult json.RawMessage
 	if session.resumeRef != "" {
 		threadResult, err = session.rpcRequest("thread/resume", map[string]any{"threadId": session.resumeRef}, handshakeTimeout)
@@ -46,11 +54,15 @@ func (session *Session) startCodex() error {
 			return fmt.Errorf("恢复 codex 线程: %w", err)
 		}
 	} else {
-		threadResult, err = session.rpcRequest("thread/start", map[string]any{
+		params := map[string]any{
 			"cwd":            session.Directory,
 			"approvalPolicy": codexApprovalPolicy(session.Mode),
 			"sandbox":        codexSandboxMode(session.Mode),
-		}, handshakeTimeout)
+		}
+		if model != "" {
+			params["model"] = model
+		}
+		threadResult, err = session.rpcRequest("thread/start", params, handshakeTimeout)
 		if err != nil {
 			return fmt.Errorf("创建 codex 线程: %w", err)
 		}
@@ -83,7 +95,7 @@ func (session *Session) startCodex() error {
 	session.commands = commands
 	session.skills = skills
 	session.state = StateIdle
-	model := session.model
+	model = session.model
 	session.mu.Unlock()
 	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Model: model})
 	session.markReady()
@@ -171,8 +183,7 @@ func (session *Session) fetchCodexSkills() []Skill {
 	return skills
 }
 
-func (session *Session) fetchCodexModels() []ModelInfo {
-	result, err := session.rpcRequest("model/list", map[string]any{"limit": 100}, handshakeTimeout)
+func (session *Session) fetchCodexModels() []ModelInfo {	result, err := session.rpcRequest("model/list", map[string]any{"limit": 100}, handshakeTimeout)
 	if err != nil {
 		return nil
 	}
@@ -203,6 +214,16 @@ func (session *Session) fetchCodexModels() []ModelInfo {
 		models = append(models, ModelInfo{Value: value, DisplayName: model.DisplayName, Description: model.Description})
 	}
 	return models
+}
+
+// codexModelAvailable 判断保存的模型是否在可用模型列表中。
+func codexModelAvailable(models []ModelInfo, value string) bool {
+	for _, model := range models {
+		if model.Value == value {
+			return true
+		}
+	}
+	return false
 }
 
 // codexInput 把统一输入部分转换为 Codex app-server 的 turn 输入项。

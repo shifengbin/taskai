@@ -18,6 +18,7 @@ vi.mock('../../wailsjs/runtime/runtime', () => runtime)
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   runtime.ClipboardGetText.mockReset()
   runtime.ClipboardGetText.mockResolvedValue('')
 })
@@ -229,6 +230,18 @@ function ThinkingSwitchHarness() {
   )
 }
 
+/** 模拟一段选中的文字，返回可用于断言或清理的选区对象。 */
+function mockTextSelection(rect: {left: number; top: number; right: number; bottom: number; width: number; height: number}) {
+  const removeAllRanges = vi.fn()
+  vi.spyOn(window, 'getSelection').mockReturnValue({
+    toString: () => '选中的答案',
+    rangeCount: 1,
+    getRangeAt: () => ({getBoundingClientRect: () => rect}),
+    removeAllRanges,
+  } as unknown as Selection)
+  return removeAllRanges
+}
+
 describe('AgentChatView', () => {
   it('renders user messages and assistant Markdown', () => {
     renderView({
@@ -271,6 +284,7 @@ describe('AgentChatView', () => {
     expect(card).toHaveTextContent('先检查目录结构')
     expect(card).toHaveTextContent('执行:')
     expect(card).toHaveTextContent('cat src/app.ts')
+    expect(screen.getByRole('button', {name: /\[思考\]/})).not.toHaveClass('pb-2')
     expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
     expect(screen.getByTestId('agent-tool-t1')).toBeInTheDocument()
@@ -293,6 +307,24 @@ describe('AgentChatView', () => {
     expect(card).not.toHaveTextContent(tail)
     fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
     expect(card).toHaveTextContent(tail)
+  })
+
+  it('centers the chevron with the execution text in a tool group', () => {
+    renderView({chat: chatState([
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+      {id: 't2', kind: 'tool', name: 'Bash', title: 'pwd', status: 'success'},
+    ])})
+    const header = screen.getByRole('button', {name: /执行:/})
+    expect(header).toHaveClass('items-center')
+    expect(header).not.toHaveClass('items-end')
+  })
+
+  it('keeps the execution row bottom-aligned inside a thinking card', () => {
+    renderView({chat: chatState([
+      {id: 'r1', kind: 'reasoning', text: '准备执行'},
+      {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+    ])})
+    expect(screen.getByText('执行:').parentElement).toHaveClass('items-end')
   })
 
   it('renders standalone thinking with the same card style and no execution line', () => {
@@ -319,6 +351,7 @@ describe('AgentChatView', () => {
     renderView({chat: chatState([{id: 'r1', kind: 'reasoning', text: thinking}])})
     const card = screen.getByTestId('agent-thinking-tools-r1')
     expect(card).not.toHaveTextContent(tail)
+    expect(screen.getByRole('button', {name: /\[思考\]/})).toHaveClass('pb-2')
     fireEvent.click(screen.getByRole('button', {name: /\[思考\]/}))
     expect(card).toHaveTextContent(tail)
     expect(card).not.toHaveTextContent('执行:')
@@ -511,6 +544,57 @@ describe('AgentChatView', () => {
     fireEvent.click(screen.getByText('晴天'))
     fireEvent.click(screen.getByText('提交回答'))
     expect(onAnswerQuestion).toHaveBeenCalledWith('q1', [{questionId: '今天天气如何？', answers: ['晴天']}])
+  })
+
+  it('shows option descriptions inline without hovering', () => {
+    renderView({
+      chat: chatState([{
+        id: 'q1', kind: 'question',
+        questions: [{
+          id: '天气', question: '今天天气如何？',
+          options: ['晴天', '雨天'], optionDescriptions: ['现在是晴天', ''],
+        }],
+      }]),
+    })
+
+    expect(screen.getByText('现在是晴天')).toBeVisible()
+    expect(screen.getByText('晴天').closest('button')).not.toHaveAttribute('title')
+    expect(screen.getByText('雨天').closest('button')).toBeInTheDocument()
+  })
+
+  it('shows the Codex permission hint once', () => {
+    renderView({session: session({agent: 'codex', mode: 'approval'})})
+    expect(screen.getAllByText('Codex 权限模式切换从下一个回合开始生效。')).toHaveLength(1)
+  })
+
+  it('places the note button near the mouse release position', async () => {
+    mockTextSelection({left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10})
+    renderView({chat: chatState([{id: 'u1', kind: 'user', text: '这是选中的答案'}])})
+
+    fireEvent.mouseUp(screen.getByTestId('agent-chat-timeline'), {clientX: 300, clientY: 200})
+
+    const button = await screen.findByRole('button', {name: '添加备注'})
+    expect(button).toHaveStyle({left: '308px', top: '208px'})
+  })
+
+  it('keeps the note button inside the window near the edge', async () => {
+    mockTextSelection({left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10})
+    renderView({chat: chatState([{id: 'u1', kind: 'user', text: '这是选中的答案'}])})
+
+    fireEvent.mouseUp(screen.getByTestId('agent-chat-timeline'), {clientX: 1020, clientY: 780})
+
+    const button = await screen.findByRole('button', {name: '添加备注'})
+    expect(button).toHaveStyle({left: '976px', top: '720px'})
+  })
+
+  it('uses the selection position when selected with the keyboard', async () => {
+    mockTextSelection({left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10})
+    renderView({chat: chatState([{id: 'u1', kind: 'user', text: '这是选中的答案'}])})
+
+    fireEvent.keyUp(screen.getByTestId('agent-chat-timeline'), {key: 'ArrowLeft'})
+
+    const button = await screen.findByRole('button', {name: '添加备注'})
+    expect(button).toHaveStyle({left: '18px', top: '28px'})
   })
 
   it('shows failed tool output by default and hides successful output until expanded', () => {
@@ -888,8 +972,26 @@ describe('AgentChatView', () => {
     await user.type(input, '/')
     const first = screen.getAllByRole('button').find((button) => button.getAttribute('aria-selected') === 'true')
     expect(first).toBeTruthy()
+    expect(first).toHaveClass('bg-snap-cobalt/15')
     await user.keyboard('{Tab}')
     expect(input.value).toBe('/resume ')
+  })
+
+  it('moves the palette selection with arrow keys and scrolls it into view', async () => {
+    const user = userEvent.setup()
+    const scrollIntoView = vi.fn()
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {configurable: true, value: scrollIntoView})
+    renderView()
+    const input = screen.getByLabelText('代理聊天输入框') as HTMLTextAreaElement
+    await user.type(input, '/')
+    const selected = () => screen.getAllByRole('button').find((button) => button.getAttribute('aria-selected') === 'true')
+
+    expect(selected()).toHaveTextContent('/resume')
+    await user.keyboard('{ArrowDown}')
+    expect(selected()).toHaveTextContent('/clear')
+    expect(scrollIntoView).toHaveBeenCalled()
+    await user.keyboard('{Tab}')
+    expect(input.value).toBe('/clear ')
   })
 
   it('opens the model picker and switches model', async () => {
@@ -951,18 +1053,107 @@ describe('AgentChatView', () => {
     expect(onRetryLastMessage).toHaveBeenCalled()
   })
 
-  it('shows file diffs expanded with git-style lines and no outer tool header', () => {
+  it('renders a file-change tool without diff as a normal tool card', () => {
     renderView({
       chat: chatState([{
         id: 'f1', kind: 'tool', name: 'file-change', title: 'a.txt', filePath: 'a.txt', status: 'success',
+      }]),
+    })
+    expect(screen.getByTestId('agent-tool-f1')).toBeInTheDocument()
+    expect(screen.queryByTestId('agent-diff-f1')).not.toBeInTheDocument()
+  })
+
+  it('collapses file changes by default and shows the title summary', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: '/tmp/project/a.txt', filePath: '/tmp/project/a.txt', status: 'success',
+        additions: 2, deletions: 1,
+        diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n+extra',
+      }]),
+    })
+    const card = screen.getByTestId('agent-diff-f1')
+    expect(card).toHaveTextContent('[文件变更]')
+    expect(card).toHaveTextContent('a.txt')
+    expect(screen.queryByText('+new')).not.toBeInTheDocument()
+    expect(screen.queryByText('/tmp/project/a.txt')).not.toBeInTheDocument()
+    expect(screen.getByText('+2')).toHaveClass('agent-diff-count-add')
+    expect(screen.getByText('-1')).toHaveClass('agent-diff-count-del')
+  })
+
+  it('expands file changes to show the full path and diff', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: '/tmp/project/a.txt', filePath: '/tmp/project/a.txt', status: 'success',
         additions: 1, deletions: 1,
         diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new',
       }]),
     })
-    expect(screen.getByTestId('agent-diff-f1')).toBeInTheDocument()
-    expect(screen.queryByText('工具：')).not.toBeInTheDocument()
+    const header = screen.getByRole('button', {name: /\[文件变更\]/})
+
+    fireEvent.click(header)
+    expect(screen.getByText('/tmp/project/a.txt')).toBeInTheDocument()
     expect(screen.getByText('+new')).toHaveClass('agent-diff-line--add')
     expect(screen.getByText('-old')).toHaveClass('agent-diff-line--del')
     expect(screen.getByText('@@ -1 +1 @@')).toHaveClass('agent-diff-line--hunk')
+
+    fireEvent.click(header)
+    expect(screen.queryByText('+new')).not.toBeInTheDocument()
+    expect(screen.queryByText('/tmp/project/a.txt')).not.toBeInTheDocument()
+  })
+
+  it('derives additions and deletions from the diff when missing', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: 'a.txt', filePath: 'a.txt', status: 'success',
+        diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n+extra',
+      }]),
+    })
+    expect(screen.getByText('+2')).toBeInTheDocument()
+    expect(screen.getByText('-1')).toBeInTheDocument()
+  })
+
+  it('prefers provided additions and deletions over the diff', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: 'a.txt', filePath: 'a.txt', status: 'success',
+        additions: 5, deletions: 0,
+        diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n+extra',
+      }]),
+    })
+    expect(screen.getByText('+5')).toBeInTheDocument()
+    expect(screen.getByText('-0')).toBeInTheDocument()
+  })
+
+  it('shows zero counts when the diff has no changed lines', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: 'a.txt', filePath: 'a.txt', status: 'success',
+        diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n unchanged',
+      }]),
+    })
+    expect(screen.getByText('+0')).toBeInTheDocument()
+    expect(screen.getByText('-0')).toBeInTheDocument()
+  })
+
+  it('shows the file count when a diff touches multiple files', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: 'a.txt', filePath: 'a.txt', status: 'success',
+        diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-old\n+new',
+      }]),
+    })
+    expect(screen.getByRole('button', {name: /\[文件变更\]/})).toHaveTextContent('2 个文件')
+    expect(screen.getByText('+2')).toBeInTheDocument()
+    expect(screen.getByText('-2')).toBeInTheDocument()
+  })
+
+  it('falls back to the file name when the diff has no file headers', () => {
+    renderView({
+      chat: chatState([{
+        id: 'f1', kind: 'tool', name: 'file-change', title: '/tmp/project/only.ts', filePath: '/tmp/project/only.ts', status: 'success',
+        diff: '+\n-',
+      }]),
+    })
+    expect(screen.getByRole('button', {name: /\[文件变更\]/})).toHaveTextContent('only.ts')
   })
 })

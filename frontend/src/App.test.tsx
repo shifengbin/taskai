@@ -82,6 +82,7 @@ const bindings = vi.hoisted(() => ({
   CreateCommandTerminal: vi.fn(),
   ExecuteTaskMenuCommand: vi.fn(),
   ResumeAgentChat: vi.fn(),
+  SendAgentMessage: vi.fn(),
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
   CheckAgentAttachmentPaths: vi.fn(),
@@ -219,6 +220,7 @@ describe('App confirmation flows', () => {
 		bindings.DeleteLifecyclePreset.mockResolvedValue(undefined)
 		bindings.SaveDefaultLifecyclePreset.mockResolvedValue({defaultLifecyclePresetId: ''})
 		bindings.DeleteTasks.mockResolvedValue([])
+		bindings.SendAgentMessage.mockResolvedValue(undefined)
     bindings.ListTasks.mockResolvedValue([{
       id: 'task-1', title: '清理临时文件', description: '', status: 'running', createdAt: '2026-07-22T00:00:00Z',
     }])
@@ -335,6 +337,31 @@ describe('App confirmation flows', () => {
 
     expect(await screen.findByText('更早的消息')).toBeInTheDocument()
     expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledWith('task-1', 'claude', 'ref-current', '50')
+  })
+
+  it('清空 Claude 会话后不再显示加载更早消息', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '当前消息'}], nextCursor: '50', hasMore: true,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByRole('button', {name: '加载更早消息'})).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/clear ')
+    await user.keyboard('{Enter}')
+
+    expect(screen.queryByRole('button', {name: '加载更早消息'})).not.toBeInTheDocument()
+    expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledTimes(1)
+    expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(1)
   })
 
   it('恢复原生会话失败时保留只读历史', async () => {

@@ -16,6 +16,7 @@
   --snap-outline: rgba(20, 40, 90, 0.12);
   --snap-coral: #0BA5BE;
   --snap-cobalt: #0BA5BE;
+  --snap-cobalt-rgb: 11 165 190;
   --snap-amber: #B97816;
   --snap-violet: #7C3AED;
   --snap-error: #E0413E;
@@ -40,6 +41,7 @@
   --snap-outline: rgba(124, 140, 210, 0.18);
   --snap-coral: #2DE2E6;
   --snap-cobalt: #2DE2E6;
+  --snap-cobalt-rgb: 45 226 230;
   --snap-amber: #F3C969;
   --snap-violet: #B06BFF;
   --snap-error: #FF5D73;
@@ -168,3 +170,5 @@ body {
 .agent-diff-line--hunk { background: var(--snap-diff-hunk-bg); color: var(--snap-diff-hunk-text); }
 .agent-diff-line--header { color: var(--snap-muted); font-weight: 700; }
 .agent-diff-line--context { color: var(--snap-ink); }
+.agent-diff-count-add { color: var(--snap-diff-add-text); }
+.agent-diff-count-del { color: var(--snap-diff-del-text); }

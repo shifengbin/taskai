@@ -1673,6 +1673,126 @@ func waitForRealtimeTerminalStatus(t *testing.T, app *App, taskID, terminalID st
 	}
 }
 
+func TestAppStartAgentChatUsesSavedModel(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	created, err := app.CreateTask("代理聊天模型", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	if err := app.repository.SaveAgentModelPreference(settings.AgentKindClaude, "model-a"); err != nil {
+		t.Fatalf("保存模型偏好 error = %v", err)
+	}
+	argsPath := writeFakeClaudeScript(t, t.TempDir())
+
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	arguments := waitForAgentArgs(t, argsPath)
+	if !strings.Contains(arguments, "--model\nmodel-a") {
+		t.Fatalf("新建会话未使用保存的模型，启动参数 = %q", arguments)
+	}
+	if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
+		t.Fatalf("CloseAgentChat() error = %v", err)
+	}
+}
+
+func TestAppSetAgentModelSavesPreference(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	created, err := app.CreateTask("代理聊天模型", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeScript(t, t.TempDir())
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+
+	if err := app.SetAgentModel(created.ID, info.ID, "model-b"); err != nil {
+		t.Fatalf("SetAgentModel() error = %v", err)
+	}
+	current, err := app.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings() error = %v", err)
+	}
+	if got := current.AgentModels[settings.AgentKindClaude]; got != "model-b" {
+		t.Fatalf("保存的 Claude 模型 = %q，期望 model-b", got)
+	}
+	if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
+		t.Fatalf("CloseAgentChat() error = %v", err)
+	}
+}
+
+func TestAppSetAgentModelKeepsSessionWhenPreferenceSaveFails(t *testing.T) {
+	dataDirectory := t.TempDir()
+	app := newAppWithoutActiveTaskTemplate(t, dataDirectory)
+	created, err := app.CreateTask("代理聊天模型", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeScript(t, t.TempDir())
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+
+	// 把数据文件换成一个目录，模拟模型偏好保存失败。
+	dataPath := filepath.Join(dataDirectory, "tasks.json")
+	if err := os.Remove(dataPath); err != nil {
+		t.Fatalf("Remove(tasks.json) error = %v", err)
+	}
+	if err := os.Mkdir(dataPath, 0o700); err != nil {
+		t.Fatalf("Mkdir(tasks.json) error = %v", err)
+	}
+
+	if err := app.SetAgentModel(created.ID, info.ID, "model-b"); err != nil {
+		t.Fatalf("保存偏好失败时 SetAgentModel() error = %v", err)
+	}
+	current, err := app.GetAgentSession(created.ID, info.ID)
+	if err != nil {
+		t.Fatalf("GetAgentSession() error = %v", err)
+	}
+	if current.Model != "model-b" {
+		t.Fatalf("当前会话模型 = %q，期望 model-b", current.Model)
+	}
+	if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
+		t.Fatalf("CloseAgentChat() error = %v", err)
+	}
+}
+
+func writeFakeClaudeScript(t *testing.T, directory string) string {
+	t.Helper()
+	argsPath := filepath.Join(directory, "args.txt")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsPath + "'\n" +
+		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake-session\",\"slash_commands\":[],\"skills\":[]}'\n" +
+		"while IFS= read -r line; do :; done\n"
+	path := filepath.Join(directory, "claude")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(claude) error = %v", err)
+	}
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return argsPath
+}
+
+func waitForAgentArgs(t *testing.T, path string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		contents, err := os.ReadFile(path)
+		if err == nil {
+			return string(contents)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("读取代理启动参数 error = %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func startTaskAndWait(t *testing.T, app *App, taskID string) task.Task {
 	t.Helper()
 	if _, err := app.StartTask(taskID); err != nil {

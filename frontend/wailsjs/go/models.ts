@@ -784,6 +784,7 @@ export namespace settings {
 	    taskMenuItems: TaskMenuItem[];
 	    agentChatPermissionMode: string;
 	    agentChatBackground: string;
+	    agentModels?: Record<string, string>;
 	    activeTaskStatus: string;
 	    statusManagementMode: string;
 	    statusManagementHTTPPort: number;
@@ -817,6 +818,7 @@ export namespace settings {
 	        this.taskMenuItems = this.convertValues(source["taskMenuItems"], TaskMenuItem);
 	        this.agentChatPermissionMode = source["agentChatPermissionMode"];
 	        this.agentChatBackground = source["agentChatBackground"];
+	        this.agentModels = source["agentModels"];
 	        this.activeTaskStatus = source["activeTaskStatus"];
 	        this.statusManagementMode = source["statusManagementMode"];
 	        this.statusManagementHTTPPort = source["statusManagementHTTPPort"];

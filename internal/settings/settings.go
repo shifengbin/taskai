@@ -129,6 +129,28 @@ func NormalizeAgentChatBackground(name string) (string, error) {
 	return name, nil
 }
 
+const maxAgentModelLength = 200
+
+// NormalizeAgentModels 只保留 claude/codex 两个代理的模型偏好，
+// 去掉值两端空白，并丢弃空值或过长的模型名。
+func NormalizeAgentModels(models map[string]string) map[string]string {
+	if len(models) == 0 {
+		return nil
+	}
+	normalized := make(map[string]string, 2)
+	for _, agent := range []string{AgentKindClaude, AgentKindCodex} {
+		value := strings.TrimSpace(models[agent])
+		if value == "" || len(value) > maxAgentModelLength {
+			continue
+		}
+		normalized[agent] = value
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return normalized
+}
+
 type TaskScript struct {
 	Script    string   `json:"script,omitempty"`
 	Arguments []string `json:"arguments,omitempty"`
@@ -288,6 +310,7 @@ type Settings struct {
 	TaskMenuItems                []TaskMenuItem           `json:"taskMenuItems"`
 	AgentChatPermissionMode      AgentChatPermissionMode  `json:"agentChatPermissionMode"`
 	AgentChatBackground          string                   `json:"agentChatBackground"`
+	AgentModels                  map[string]string        `json:"agentModels,omitempty"`
 	ActiveTaskStatus             TaskStatus               `json:"activeTaskStatus"`
 	StatusManagementMode         StatusManagementMode     `json:"statusManagementMode"`
 	StatusManagementHTTPPort     int                      `json:"statusManagementHTTPPort"`
@@ -1032,6 +1055,7 @@ func Validate(next Settings) (Settings, error) {
 		return Settings{}, err
 	}
 	next.AgentChatBackground = background
+	next.AgentModels = NormalizeAgentModels(next.AgentModels)
 	next.TerminalFontFamily = strings.TrimSpace(next.TerminalFontFamily)
 	next.TerminalFontSize = NormalizeTerminalFontSize(next.TerminalFontSize)
 	next.TerminalTheme = NormalizeTerminalTheme(next.TerminalTheme)

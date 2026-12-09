@@ -23,7 +23,7 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
 
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "")
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -38,7 +38,7 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 		t.Fatalf("就绪事件会话 ID = %q，期望 %q", ready.SessionID, info.ID)
 	}
 
-	second, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "")
+	second, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
 	if err != nil {
 		t.Fatalf("第二次 Start() error = %v", err)
 	}
@@ -71,7 +71,7 @@ func TestManagerStartsClaudeSessionWithCustomCommand(t *testing.T) {
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, customPath)
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", customPath)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -89,7 +89,7 @@ func TestManagerStartsClaudeSessionWithCustomCommand(t *testing.T) {
 func TestManagerReportsMissingCustomCommand(t *testing.T) {
 	directory := t.TempDir()
 	manager := NewManager(func(Event) {})
-	if _, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, filepath.Join(directory, "missing-claude")); err == nil {
+	if _, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", filepath.Join(directory, "missing-claude")); err == nil {
 		t.Fatal("自定义命令不存在时未返回错误")
 	}
 }
@@ -110,7 +110,7 @@ done
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "")
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -179,6 +179,245 @@ done
 	manager.Close("task-1", info.ID)
 }
 
+func TestManagerStartsClaudeWithModelArguments(t *testing.T) {
+	const initJSON = `{"type":"system","subtype":"init","session_id":"test-session","model":"test-model","slash_commands":[],"skills":[]}`
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\nprintf '%s\\n' '" + initJSON + "'\nwhile IFS= read -r line; do :; done\n"
+
+	for _, testCase := range []struct {
+		name      string
+		model     string
+		wantModel bool
+	}{
+		{name: "带模型", model: "model-a", wantModel: true},
+		{name: "default 不传模型", model: "default"},
+		{name: "空模型不传", model: ""},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			directory := t.TempDir()
+			writeFakeAgent(t, directory, "claude", script)
+			events := make(chan Event, 100)
+			manager := NewManager(func(event Event) { events <- event })
+
+			info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, testCase.model, "")
+			if err != nil {
+				t.Fatalf("Start() error = %v", err)
+			}
+			waitForEvent(t, events, func(event Event) bool {
+				return event.Type == EventSessionReady && event.SessionID == info.ID
+			})
+			arguments := readFakeAgentArgs(t, directory)
+			if got := strings.Contains(arguments, "--model\nmodel-a"); got != testCase.wantModel {
+				t.Fatalf("启动参数 = %q，包含模型 = %v，期望 %v", arguments, got, testCase.wantModel)
+			}
+			if err := manager.Close("task-1", info.ID); err != nil {
+				t.Fatalf("Close() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestManagerResumeClaudeDoesNotPassModel(t *testing.T) {
+	const initJSON = `{"type":"system","subtype":"init","session_id":"resumed-session","model":"test-model","slash_commands":[],"skills":[]}`
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > args.txt\nprintf '%s\\n' '" + initJSON + "'\nwhile IFS= read -r line; do :; done\n"
+	directory := t.TempDir()
+	writeFakeAgent(t, directory, "claude", script)
+	events := make(chan Event, 100)
+	manager := NewManager(func(event Event) { events <- event })
+
+	info, err := manager.Resume("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "resume-session", "")
+	if err != nil {
+		t.Fatalf("Resume() error = %v", err)
+	}
+	waitForEvent(t, events, func(event Event) bool {
+		return event.Type == EventSessionReady && event.SessionID == info.ID
+	})
+	arguments := readFakeAgentArgs(t, directory)
+	if strings.Contains(arguments, "--model") {
+		t.Fatalf("恢复会话不应传模型，启动参数 = %q", arguments)
+	}
+	if !strings.Contains(arguments, "--resume\nresume-session") {
+		t.Fatalf("恢复会话缺少 --resume 参数，启动参数 = %q", arguments)
+	}
+	if err := manager.Close("task-1", info.ID); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestManagerStartsCodexWithAvailableModel(t *testing.T) {
+	directory := t.TempDir()
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> requests.txt
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"model/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[{\"id\":\"model-a\",\"model\":\"model-a\",\"displayName\":\"Model A\"}]}}" ;;
+    *'"method":"thread/start"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-test\",\"model\":\"model-a\"}}}" ;;
+    *'"method":"skills/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
+  esac
+done
+`
+	writeFakeAgent(t, directory, "codex", script)
+	manager := NewManager(func(Event) {})
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if info.Model != "model-a" {
+		t.Fatalf("会话模型 = %q，期望 model-a", info.Model)
+	}
+	requests := readFakeAgentRequests(t, directory)
+	assertModelListBeforeThreadStart(t, requests)
+	threadRequest := requestLineContaining(t, requests, `"method":"thread/start"`)
+	if !strings.Contains(threadRequest, `"model":"model-a"`) {
+		t.Fatalf("thread/start 未携带模型: %s", threadRequest)
+	}
+	manager.Close("task-1", info.ID)
+}
+
+func TestManagerStartsCodexWithoutUnavailableModel(t *testing.T) {
+	directory := t.TempDir()
+	script := codexScriptWithModelList(`{"jsonrpc":"2.0","id":$id,"result":{"data":[{"id":"model-b","model":"model-b","displayName":"Model B"}]}}`)
+	writeFakeAgent(t, directory, "codex", script)
+	manager := NewManager(func(Event) {})
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if info.Model != "model-b" {
+		t.Fatalf("会话模型 = %q，期望默认 model-b", info.Model)
+	}
+	requests := readFakeAgentRequests(t, directory)
+	assertModelListBeforeThreadStart(t, requests)
+	threadRequest := requestLineContaining(t, requests, `"method":"thread/start"`)
+	if strings.Contains(threadRequest, `"model"`) {
+		t.Fatalf("模型不可用时 thread/start 不应携带模型: %s", threadRequest)
+	}
+	manager.Close("task-1", info.ID)
+}
+
+func TestManagerStartsCodexWithoutModelWhenValidationFails(t *testing.T) {
+	directory := t.TempDir()
+	script := codexScriptWithModelList(`{"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"method not found"}}`)
+	writeFakeAgent(t, directory, "codex", script)
+	manager := NewManager(func(Event) {})
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	requests := readFakeAgentRequests(t, directory)
+	assertModelListBeforeThreadStart(t, requests)
+	threadRequest := requestLineContaining(t, requests, `"method":"thread/start"`)
+	if strings.Contains(threadRequest, `"model"`) {
+		t.Fatalf("模型校验失败时 thread/start 不应携带模型: %s", threadRequest)
+	}
+	manager.Close("task-1", info.ID)
+}
+
+func TestManagerResumeCodexDoesNotPassModel(t *testing.T) {
+	directory := t.TempDir()
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> requests.txt
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-resumed\",\"model\":\"model-b\"}}}" ;;
+    *'"method":"skills/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
+    *'"method":"model/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
+  esac
+done
+`
+	writeFakeAgent(t, directory, "codex", script)
+	manager := NewManager(func(Event) {})
+	info, err := manager.Resume("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "thread-resumed", "")
+	if err != nil {
+		t.Fatalf("Resume() error = %v", err)
+	}
+	requests := readFakeAgentRequests(t, directory)
+	threadIndex := strings.Index(requests, `"method":"thread/resume"`)
+	if threadIndex < 0 {
+		t.Fatalf("没有发送 thread/resume: %s", requests)
+	}
+	threadRequest := requestLineContaining(t, requests, `"method":"thread/resume"`)
+	if strings.Contains(threadRequest, `"model"`) {
+		t.Fatalf("恢复会话不应携带模型: %s", threadRequest)
+	}
+	if strings.Contains(requests[:threadIndex], `"method":"model/list"`) {
+		t.Fatalf("恢复会话不应在 thread/resume 前校验模型: %s", requests)
+	}
+	manager.Close("task-1", info.ID)
+}
+
+// codexScriptWithModelList 构造一个固定返回指定 model/list 结果的 Codex 假服务。
+func codexScriptWithModelList(modelListResult string) string {
+	return `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> requests.txt
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"model/list"'*) printf '%s\n' "` + modelListResult + `" ;;
+    *'"method":"thread/start"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-test\",\"model\":\"model-b\"}}}" ;;
+    *'"method":"skills/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
+  esac
+done
+`
+}
+
+func assertModelListBeforeThreadStart(t *testing.T, requests string) {
+	t.Helper()
+	modelListIndex := strings.Index(requests, `"method":"model/list"`)
+	threadIndex := strings.Index(requests, `"method":"thread/start"`)
+	if modelListIndex < 0 || threadIndex < 0 {
+		t.Fatalf("请求顺序不完整: %s", requests)
+	}
+	if modelListIndex > threadIndex {
+		t.Fatalf("model/list 应在 thread/start 之前: %s", requests)
+	}
+}
+
+func requestLineContaining(t *testing.T, requests, marker string) string {
+	t.Helper()
+	for _, line := range strings.Split(requests, "\n") {
+		if strings.Contains(line, marker) {
+			return line
+		}
+	}
+	t.Fatalf("请求中没有 %s: %s", marker, requests)
+	return ""
+}
+
+func readFakeAgentRequests(t *testing.T, directory string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		contents, err := os.ReadFile(filepath.Join(directory, "requests.txt"))
+		if err == nil && strings.Contains(string(contents), `"method":"thread/`) {
+			return string(contents)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("读取启动请求 error = %v，内容 = %q", err, contents)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func readFakeAgentArgs(t *testing.T, directory string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		contents, err := os.ReadFile(filepath.Join(directory, "args.txt"))
+		if err == nil {
+			return string(contents)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("读取启动参数 error = %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func writeFakeAgent(t *testing.T, directory, name, contents string) {
 	t.Helper()
 	path := filepath.Join(directory, name)
@@ -195,7 +434,7 @@ func TestManagerReportsUnexpectedAgentExit(t *testing.T) {
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "")
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}

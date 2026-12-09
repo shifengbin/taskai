@@ -1274,7 +1274,7 @@ func (app *App) StartAgentChat(taskID, agentKind, command string) (agent.Session
 	if err != nil {
 		return agent.SessionInfo{}, err
 	}
-	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode, command)
+	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode, current.AgentModels[agentKind], command)
 }
 
 func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef, command string) (agent.SessionInfo, error) {
@@ -1344,7 +1344,16 @@ func (app *App) SetAgentPermissionMode(taskID, sessionID, mode string) error {
 }
 
 func (app *App) SetAgentModel(taskID, sessionID, model string) error {
-	return app.agents.SetModel(taskID, sessionID, model)
+	if err := app.agents.SetModel(taskID, sessionID, model); err != nil {
+		return err
+	}
+	info, found := app.agents.Get(taskID, sessionID)
+	if !found || info.Model == "" {
+		return nil
+	}
+	// 保存偏好失败只影响下次新建会话，不回滚当前会话已经生效的模型切换。
+	_ = app.repository.SaveAgentModelPreference(info.Agent, info.Model)
+	return nil
 }
 
 func (app *App) RespondAgentApproval(taskID, sessionID, requestID, decision string) error {

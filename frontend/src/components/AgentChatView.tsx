@@ -125,6 +125,7 @@ export function AgentChatView({
   const [showJump, setShowJump] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const paletteRef = useRef<HTMLDivElement | null>(null)
   const prependRef = useRef<{height: number; top: number} | null>(null)
   const composingRef = useRef(false)
   const atBottomRef = useRef(true)
@@ -237,6 +238,15 @@ export function AgentChatView({
     ? paletteItems.filter((item) => item.name.toLocaleLowerCase().includes(slashToken.toLocaleLowerCase()))
     : []
 
+  // 键盘切换选中项时，让选中项保持在命令面板的可视区域内。
+  useEffect(() => {
+    if (!paletteOpen) {
+      return
+    }
+    const selected = paletteRef.current?.querySelector<HTMLElement>(`[data-palette-index="${paletteIndex}"]`)
+    selected?.scrollIntoView?.({block: 'nearest'})
+  }, [paletteIndex, paletteOpen])
+
   const scrollToBottom = () => {
     const element = scrollRef.current
     if (element) {
@@ -263,7 +273,8 @@ export function AgentChatView({
     onLoadOlderHistory()
   }
 
-  const captureSelection = () => {
+  // 鼠标选中时把按钮放在松开位置附近；键盘选中时退回选区位置。
+  const captureSelection = (anchor?: {x: number; y: number}) => {
     const element = scrollRef.current
     const selection = window.getSelection()
     const original = selection?.toString().trim() ?? ''
@@ -276,10 +287,11 @@ export function AgentChatView({
       setSelectionNote(undefined)
       return
     }
+    const position = anchor ?? {x: rect.left, y: rect.bottom}
     setSelectionNote({
       original,
-      left: Math.min(Math.max(rect.left + 8, 8), Math.max(8, window.innerWidth - 48)),
-      top: Math.min(Math.max(rect.bottom + 8, 8), Math.max(8, window.innerHeight - 48)),
+      left: Math.min(Math.max(position.x + 8, 8), Math.max(8, window.innerWidth - 48)),
+      top: Math.min(Math.max(position.y + 8, 8), Math.max(8, window.innerHeight - 48)),
     })
   }
 
@@ -724,16 +736,16 @@ export function AgentChatView({
       {session.agent === 'codex' && session.mode === 'approval' && (
         <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
       )}
-      {(session.agent === 'codex' && session.mode === 'approval') && (
-        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
-      )}
 
       <div
         ref={scrollRef}
         onScroll={handleScroll}
         onMouseDown={() => setSelectionNote(undefined)}
-        onMouseUp={() => requestAnimationFrame(captureSelection)}
-        onKeyUp={() => requestAnimationFrame(captureSelection)}
+        onMouseUp={(event) => {
+          const anchor = {x: event.clientX, y: event.clientY}
+          requestAnimationFrame(() => captureSelection(anchor))
+        }}
+        onKeyUp={() => requestAnimationFrame(() => captureSelection())}
         className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
         data-testid="agent-chat-timeline"
       >
@@ -848,11 +860,12 @@ export function AgentChatView({
         )}
 
         {paletteOpen && filteredPalette.length > 0 && (
-          <div className="absolute bottom-full left-3 right-3 z-30 mb-2 max-h-48 overflow-y-auto rounded-snap border-2 border-snap-outline bg-snap-surface shadow-snap" data-testid="agent-command-palette">
+          <div ref={paletteRef} className="absolute bottom-full left-3 right-3 z-30 mb-2 max-h-48 overflow-y-auto rounded-snap border-2 border-snap-outline bg-snap-surface shadow-snap" data-testid="agent-command-palette">
             {filteredPalette.map((item, index) => (
               <button
                 key={`${item.kind}-${item.name}`}
                 type="button"
+                data-palette-index={index}
                 aria-selected={index === paletteIndex}
                 onMouseEnter={() => setPaletteIndex(index)}
                 onMouseDown={(event) => {
@@ -1151,7 +1164,7 @@ function ToolExecutionCard({thinking, tools, reducedMotion}: {
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((current) => !current)}
-            className="flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-left text-sm"
+            className={cn('flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-left text-sm', tools.length === 0 && 'pb-2')}
           >
             {thinkingHeader}
           </button>
@@ -1165,7 +1178,7 @@ function ToolExecutionCard({thinking, tools, reducedMotion}: {
           type="button"
           aria-expanded={expanded}
           onClick={() => setExpanded((current) => !current)}
-          className="flex w-full min-w-0 items-end gap-2 px-3 py-2 text-left text-sm"
+          className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm"
         >
           {expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
           {execution}
@@ -1264,25 +1277,76 @@ function ToolCard({item}: {item: AgentChatItem}) {
 }
 
 function DiffCard({item}: {item: AgentChatItem}) {
+  const [expanded, setExpanded] = useState(false)
   const lines = diffLines(item.diff ?? '')
+  const derived = diffCounts(lines)
+  const additions = item.additions ?? derived.additions
+  const deletions = item.deletions ?? derived.deletions
+  const fullPath = item.filePath || item.title || ''
+  const fileCount = Math.max(diffFileCount(item.diff ?? ''), 1)
+  const title = fileCount > 1 ? `${fileCount} 个文件` : fileName(fullPath)
   const status = item.status === 'error' ? '失败' : item.status === 'running' ? '执行中' : '完成'
   return (
     <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline" data-testid={`agent-diff-${item.id}`}>
-      <div className="flex min-w-0 items-center gap-2 border-b border-snap-outline/40 px-3 py-2 text-sm">
-        <FileText className="h-4 w-4 shrink-0 text-snap-cobalt"/>
-        <span className="shrink-0 font-bold">文件修改</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={item.title}>{item.title || item.filePath || ''}</span>
-        {item.additions !== undefined && <span className="shrink-0 text-xs font-bold" style={{color: 'var(--snap-diff-add-text)'}}>+{item.additions}</span>}
-        {item.deletions !== undefined && <span className="shrink-0 text-xs font-bold" style={{color: 'var(--snap-diff-del-text)'}}>-{item.deletions}</span>}
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((current) => !current)}
+        className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm"
+      >
+        {expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
+        <span className="shrink-0 font-bold text-snap-cobalt">[文件变更]</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={fullPath}>{title}</span>
+        <span className="agent-diff-count-add shrink-0 text-xs font-bold">+{additions}</span>
+        <span className="agent-diff-count-del shrink-0 text-xs font-bold">-{deletions}</span>
         <span className={cn('shrink-0 text-xs', item.status === 'error' ? 'text-snap-error' : 'text-snap-muted')}>{status}</span>
-      </div>
-      <div className="agent-diff max-h-[28rem] overflow-auto py-1 font-mono text-xs">
-        {lines.map((line, index) => (
-          <div key={index} className={cn('agent-diff-line', `agent-diff-line--${line.kind}`)}>{line.text || ' '}</div>
-        ))}
-      </div>
+      </button>
+      {expanded && (
+        <div className="border-t border-snap-outline/40">
+          {fullPath && <div className="break-all px-3 py-1 font-mono text-[11px] text-snap-muted">{fullPath}</div>}
+          <div className="agent-diff max-h-[28rem] overflow-auto py-1 font-mono text-xs">
+            {lines.map((line, index) => (
+              <div key={index} className={cn('agent-diff-line', `agent-diff-line--${line.kind}`)}>{line.text || ' '}</div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   )
+}
+
+// 文件变更标题只显示文件名，展开后再显示完整路径。
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? path
+}
+
+function diffCounts(lines: Array<{kind: DiffLineKind}>): {additions: number; deletions: number} {
+  let additions = 0
+  let deletions = 0
+  for (const line of lines) {
+    if (line.kind === 'add') {
+      additions += 1
+    } else if (line.kind === 'del') {
+      deletions += 1
+    }
+  }
+  return {additions, deletions}
+}
+
+// 从 diff 的 +++ 头统计涉及的文件数量；解析失败时按一个文件处理。
+function diffFileCount(diff: string): number {
+  const files = new Set<string>()
+  for (const line of diff.split('\n')) {
+    if (!line.startsWith('+++ ')) {
+      continue
+    }
+    const path = line.slice(4).split('\t')[0].replace(/^b\//, '').trim()
+    if (path && path !== '/dev/null') {
+      files.add(path)
+    }
+  }
+  return files.size
 }
 
 type DiffLineKind = 'add' | 'del' | 'hunk' | 'header' | 'context'
@@ -1358,7 +1422,7 @@ function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId
               {question.header && <span className="text-xs font-bold text-snap-muted">{question.header}</span>}
               <span className="break-words text-sm font-bold">{question.question}</span>
               {question.options && question.options.length > 0 && (
-                <div className="flex flex-wrap gap-1">
+                <div className="grid gap-1">
                   {question.options.map((option, index) => {
                     const isSelected = selected.includes(option)
                     return (
@@ -1366,9 +1430,11 @@ function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId
                         key={option}
                         type="button"
                         disabled={submitted}
-                        title={question.optionDescriptions?.[index]}
                         aria-pressed={isSelected}
-                        className={cn('max-w-full break-words rounded border px-2 py-1 text-xs disabled:opacity-40', isSelected ? 'border-snap-cobalt bg-snap-cobalt/10 font-bold text-snap-cobalt' : 'border-snap-outline')}
+                        className={cn(
+                          'grid grid-cols-[minmax(0,40%)_minmax(0,1fr)] items-start gap-2 rounded border px-2 py-1.5 text-left text-xs disabled:opacity-40',
+                          isSelected ? 'border-snap-cobalt bg-snap-cobalt/10 font-bold text-snap-cobalt' : 'border-snap-outline',
+                        )}
                         onClick={() => {
                           if (question.multiSelect) {
                             const next = isSelected ? selected.filter((value) => value !== option) : [...selected, option]
@@ -1378,7 +1444,8 @@ function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId
                           }
                         }}
                       >
-                        {option}
+                        <span className="min-w-0 break-words font-bold">{option}</span>
+                        <span className="min-w-0 break-words text-snap-muted">{question.optionDescriptions?.[index] ?? ''}</span>
                       </button>
                     )
                   })}

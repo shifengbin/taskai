@@ -17,7 +17,7 @@ module.exports = {
           muted: 'var(--snap-muted)',
           outline: 'var(--snap-outline)',
           coral: 'var(--snap-coral)',
-          cobalt: 'var(--snap-cobalt)',
+          cobalt: 'rgb(var(--snap-cobalt-rgb) / <alpha-value>)',
           amber: 'var(--snap-amber)',
           violet: 'var(--snap-violet)',
           error: 'var(--snap-error)',

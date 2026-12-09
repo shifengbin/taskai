@@ -28,9 +28,14 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
   while (index < items.length) {
     const item = items[index]
     if (item.kind === 'tool') {
+      if (isFileChangeTool(item)) {
+        entries.push({kind: 'item', key: `item-${item.id}`, item})
+        index += 1
+        continue
+      }
       const tools: AgentChatItem[] = []
       let next = index
-      while (next < items.length && items[next].kind === 'tool') {
+      while (next < items.length && items[next].kind === 'tool' && !isFileChangeTool(items[next])) {
         tools.push(items[next])
         next += 1
       }
@@ -45,7 +50,7 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
     }
     const tools: AgentChatItem[] = []
     let next = index + 1
-    while (next < items.length && items[next].kind === 'tool') {
+    while (next < items.length && items[next].kind === 'tool' && !isFileChangeTool(items[next])) {
       tools.push(items[next])
       next += 1
     }
@@ -58,6 +63,11 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
     index = next
   }
   return entries
+}
+
+/** 带 diff 的文件修改工具必须脱离思考/工具分组，按原顺序单独展示。 */
+function isFileChangeTool(item: AgentChatItem): boolean {
+  return item.kind === 'tool' && Boolean(item.diff?.trim())
 }
 
 function appendToolEntries(entries: AgentChatEntry[], tools: AgentChatItem[]) {
