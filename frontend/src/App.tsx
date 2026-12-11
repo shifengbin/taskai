@@ -51,11 +51,11 @@ import {TaskTree, type TaskStartFeedback} from './components/TaskTree'
 import {GitLabImportDialog} from './components/GitLabImportDialog'
 import {TerminalShortcutSettings} from './components/TerminalShortcutSettings'
 import {TerminalView} from './components/TerminalView'
-import {AgentChatView} from './components/AgentChatView'
+import {SelectedAgentChatView} from './components/AgentChatView'
 import {
 	appendUserMessage,
 	applyAgentEvent,
-	applyAgentSessionEvent,
+	applyAgentSessionEventToSessions,
 	createAgentChatState,
 	createAgentSessionRecord,
 	queuedMessageToSend,
@@ -487,16 +487,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
         ...current,
         [event.sessionId]: applyAgentEvent(current[event.sessionId] ?? createAgentChatState(), event),
       }))
-      setAgentSessions((current) => current.map((session) => {
-        if (session.id !== event.sessionId) {
-          return session
-        }
-        const updated = applyAgentSessionEvent(session, event)
-        if (event.type === 'turn.completed' && !event.data?.queued && selectedAgentSessionIDRef.current !== session.id) {
-          return {...updated, status: updated.status === 'error' ? 'error' : 'unread'}
-        }
-        return updated
-      }))
+      setAgentSessions((current) => applyAgentSessionEventToSessions(current, event, selectedAgentSessionIDRef.current))
       if (event.type === 'tool.completed') {
         drainQueuedMessage(event.sessionId)
       }
@@ -621,6 +612,22 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const selectedTerminal = terminals.find((terminal) => terminal.id === selectedTerminalID)
   const selectedAgentSession = agentSessions.find((session) => session.id === selectedAgentSessionID)
   const selectedAgentNoteKey = selectedAgentSession ? terminalEventKey(selectedAgentSession.taskId, selectedAgentSession.id) : undefined
+  // 稳定传给 AgentChatView 的数据引用，配合 memo 避免后台会话事件触发聊天窗口重渲染。
+  const selectedAgentNotes = useMemo(
+    () => selectedAgentNoteKey ? terminalNotesForSession(terminalNotes, selectedAgentNoteKey) : [],
+    [selectedAgentNoteKey, terminalNotes],
+  )
+  const selectedAgentExternalSessions = useMemo(() => {
+    if (!selectedAgentSession) {
+      return []
+    }
+    return externalAgentSessions
+      .filter((session) => !agentSessions.some((open) => open.taskId === selectedAgentSession.taskId && open.agent === session.agent && open.sessionRef === session.sessionRef))
+      .map((session) => {
+        const meta = agentHistories.find((history) => history.taskId === selectedAgentSession.taskId && history.agent === session.agent && history.sessionRef === session.sessionRef)
+        return {...session, title: meta?.alias?.trim() || meta?.title?.trim() || session.title, alias: meta?.alias}
+      })
+  }, [agentHistories, agentSessions, externalAgentSessions, selectedAgentSession])
 	const taskMenuItems = settings?.taskMenuItems?.length ? settings.taskMenuItems : defaultTaskMenuItems
 	const activeTaskTemplate = settings?.taskTemplates?.find((template) => template.id === settings.activeTaskTemplateId)
 	const selectedTaskTemplate = taskTemplateForRecord(settings, selectedTask, activeTaskTemplate)
@@ -2205,7 +2212,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
           />
           <div className="taskai-content-pane" style={{minWidth: 0, minHeight: 0}}>
             {selectedAgentSession ? (
-              <AgentChatView
+              <SelectedAgentChatView
                 key={selectedAgentSession.id}
                 session={selectedAgentSession}
                 chat={agentChatStates[selectedAgentSession.id] ?? createAgentChatState()}
@@ -2225,12 +2232,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onClose={() => void closeAgentChat(selectedAgentSession)}
                 onSetMode={(mode) => void setAgentMode(selectedAgentSession, mode)}
                 onSetModel={(model) => void setAgentModel(selectedAgentSession, model)}
-                externalSessions={externalAgentSessions
-                  .filter((session) => !agentSessions.some((open) => open.taskId === selectedAgentSession.taskId && open.agent === session.agent && open.sessionRef === session.sessionRef))
-                  .map((session) => {
-                    const meta = agentHistories.find((history) => history.taskId === selectedAgentSession.taskId && history.agent === session.agent && history.sessionRef === session.sessionRef)
-                    return {...session, title: meta?.alias?.trim() || meta?.title?.trim() || session.title, alias: meta?.alias}
-                  })}
+                externalSessions={selectedAgentExternalSessions}
                 externalSessionsLoading={externalAgentSessionsLoading}
                 externalSessionsError={externalAgentSessionsError}
                 onLoadExternalSessions={() => void listExternalAgentSessions(selectedAgentSession.taskId)}
@@ -2252,7 +2254,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onAddAttachmentData={(name, mediaType, data) => addAgentAttachmentData(selectedAgentSession, name, mediaType, data)}
                 onRemoveAttachment={(attachmentID) => void removeAgentAttachment(selectedAgentSession, attachmentID)}
                 onCompact={() => void compactAgentChat(selectedAgentSession)}
-                notes={selectedAgentNoteKey ? terminalNotesForSession(terminalNotes, selectedAgentNoteKey) : []}
+                notes={selectedAgentNotes}
                 noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
                 clearNotesAfterAction={selectedAgentNoteKey ? terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, selectedAgentNoteKey) : true}
                 onAddNote={(note) => {

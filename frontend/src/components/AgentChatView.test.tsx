@@ -1,9 +1,9 @@
-import {useState} from 'react'
+import {cloneElement, useState, type ComponentType} from 'react'
 import {act, cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
-import {AgentChatView} from './AgentChatView'
+import {AgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type QueuedAgentMessage} from '../agent-chat'
 
 const runtime = vi.hoisted(() => ({
@@ -15,6 +15,21 @@ const runtime = vi.hoisted(() => ({
 }))
 
 vi.mock('../../wailsjs/runtime/runtime', () => runtime)
+
+const markdownRenderCounter = vi.hoisted(() => ({count: 0}))
+
+// 统计 Markdown 解析次数：memo 生效时，未变化的文本不应触发该组件渲染。
+vi.mock('react-markdown', async (importOriginal) => {
+  const actual = (await importOriginal()) as typeof import('react-markdown')
+  const ActualMarkdown = actual.default
+  return {
+    ...actual,
+    default: (props: Parameters<typeof ActualMarkdown>[0]) => {
+      markdownRenderCounter.count += 1
+      return ActualMarkdown(props)
+    },
+  }
+})
 
 beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
@@ -76,6 +91,7 @@ function renderView(overrides: {
   onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
+  view?: ComponentType<AgentChatViewProps>
 } = {}) {
   const onSend = overrides.onSend ?? vi.fn()
   const onQueue = overrides.onQueue ?? vi.fn()
@@ -96,8 +112,9 @@ function renderView(overrides: {
   const onCheckAttachmentPaths = overrides.onCheckAttachmentPaths ?? vi.fn().mockImplementation(async (paths: string[]) => paths.map((path) => ({path, kind: 'file', size: 1})) as AgentAttachmentPathCheck[])
   const onClearChat = overrides.onClearChat ?? vi.fn()
   const onRetryLastMessage = overrides.onRetryLastMessage ?? vi.fn()
-  render(
-    <AgentChatView
+  const View = overrides.view ?? AgentChatView
+  const element = (
+    <View
       session={overrides.session ?? session()}
       chat={overrides.chat ?? chatState()}
       queuedMessages={overrides.queuedMessages ?? []}
@@ -134,9 +151,10 @@ function renderView(overrides: {
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
       notes={overrides.notes ?? []}
-    />,
+    />
   )
-  return {onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
+  const result = render(element)
+  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
 }
 
 /** 无思考工具组切换测试用的可控聊天视图。 */
@@ -909,29 +927,47 @@ describe('AgentChatView', () => {
     }
   })
 
-  it('pauses the background video while the agent is working', () => {
+  it('keeps the background video playing while the agent is working', () => {
     const media = mockVideoPlayback()
     try {
       renderView({
         session: session({state: 'working'}),
         backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
       })
-      expect(media.pause).toHaveBeenCalled()
-      expect(media.play).not.toHaveBeenCalled()
+      expect(media.play).toHaveBeenCalled()
+      expect(media.pause).not.toHaveBeenCalled()
     } finally {
       media.restore()
     }
   })
 
-  it('keeps the background video paused while waiting for a question', () => {
+  it('keeps the background video playing while waiting for a question', () => {
     const media = mockVideoPlayback()
     try {
       renderView({
         session: session({state: 'idle', status: 'question'}),
         backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
       })
-      expect(media.pause).toHaveBeenCalled()
-      expect(media.play).not.toHaveBeenCalled()
+      expect(media.play).toHaveBeenCalled()
+      expect(media.pause).not.toHaveBeenCalled()
+    } finally {
+      media.restore()
+    }
+  })
+
+  it('does not pause when the session state changes during a turn', () => {
+    const media = mockVideoPlayback()
+    try {
+      const view = renderView({
+        session: session({state: 'idle'}),
+        backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
+      })
+      media.play.mockClear()
+      media.pause.mockClear()
+      view.rerender(cloneElement(view.element, {
+        session: session({state: 'working', status: 'working'}),
+      }))
+      expect(media.pause).not.toHaveBeenCalled()
     } finally {
       media.restore()
     }
@@ -1280,5 +1316,124 @@ describe('AgentChatView', () => {
       }]),
     })
     expect(screen.getByRole('button', {name: /\[文件变更\]/})).toHaveTextContent('only.ts')
+  })
+
+  it('does not re-parse unchanged Markdown when the parent re-renders', () => {
+    markdownRenderCounter.count = 0
+    const items: AgentChatItem[] = [
+      {id: 'm1', kind: 'assistant', text: '普通文本 **加粗**'},
+      {id: 'm2', kind: 'assistant', text: '```js\nconst value = 1\n```'},
+    ]
+    const chat = chatState(items)
+    const view = renderView({chat})
+    expect(markdownRenderCounter.count).toBe(2)
+
+    // 相同 chat 引用的父组件重渲染：两条 Markdown 都应跳过解析。
+    view.rerender(cloneElement(view.element))
+    expect(markdownRenderCounter.count).toBe(2)
+
+    // 只有第二条文本变化：只应重新解析这一条。
+    const changed: AgentChatState = {
+      ...chat,
+      items: [chat.items[0], {...chat.items[1], text: '```js\nconst value = 2\n```'}],
+    }
+    view.rerender(cloneElement(view.element, {chat: changed}))
+    expect(markdownRenderCounter.count).toBe(3)
+  })
+
+  it('only re-parses the message whose text changed', () => {
+    markdownRenderCounter.count = 0
+    const items: AgentChatItem[] = [
+      {id: 'm1', kind: 'assistant', text: '第一条'},
+      {id: 'm2', kind: 'assistant', text: '第二条'},
+      {id: 'm3', kind: 'assistant', text: '第三条'},
+    ]
+    const chat = chatState(items)
+    const view = renderView({chat})
+    expect(markdownRenderCounter.count).toBe(3)
+
+    const changed: AgentChatState = {
+      ...chat,
+      items: chat.items.map((item) => item.id === 'm2' ? {...item, text: `${item.text}，继续输出`} : item),
+    }
+    view.rerender(cloneElement(view.element, {chat: changed}))
+    expect(markdownRenderCounter.count).toBe(4)
+  })
+
+  it('skips tool groups when item references are unchanged', () => {
+    const toolA: AgentChatItem = {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'}
+    const toolB: AgentChatItem = {id: 't2', kind: 'tool', name: 'Bash', title: 'cat README.md', status: 'success'}
+    const thinking: AgentChatItem = {id: 'r1', kind: 'reasoning', text: '检查目录'}
+    const props = {thinking, tools: [toolB, toolA], reducedMotion: false}
+    expect(toolExecutionCardPropsEqual(props, {...props, tools: [toolB, toolA]})).toBe(true)
+    expect(toolExecutionCardPropsEqual(props, {...props, tools: [toolB, {...toolA}]})).toBe(false)
+    expect(toolExecutionCardPropsEqual(props, {...props, thinking: {...thinking}})).toBe(false)
+    expect(toolExecutionCardPropsEqual(props, {...props, reducedMotion: true})).toBe(false)
+  })
+
+  it('skips item renders when only parent callbacks change', () => {
+    let textReads = 0
+    const item = {
+      id: 'm1', kind: 'assistant',
+      get text() { textReads += 1; return '稳定消息' },
+    } as AgentChatItem
+    const chat = chatState([item])
+    const view = renderView({chat})
+    const initialReads = textReads
+    expect(initialReads).toBeGreaterThan(0)
+
+    view.rerender(cloneElement(view.element, {
+      onRespondApproval: vi.fn(),
+      onAnswerQuestion: vi.fn(),
+      onRetryLastMessage: vi.fn(),
+    }))
+    expect(textReads).toBe(initialReads)
+  })
+
+  it('delegates approval actions to the latest parent handler', () => {
+    const chat = chatState([{
+      id: 'a1', kind: 'approval',
+      request: {requestId: 'a1', kind: 'tool', title: 'Bash', options: ['allow-once']},
+    }])
+    const view = renderView({chat})
+    const onRespondApproval = vi.fn()
+    view.rerender(cloneElement(view.element, {onRespondApproval}))
+    fireEvent.click(screen.getByRole('button', {name: '允许一次'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('a1', 'allow-once')
+  })
+
+  it('does not re-render the timeline while typing in the composer', () => {
+    let textReads = 0
+    const item = {
+      id: 'm1', kind: 'assistant',
+      get text() { textReads += 1; return '稳定消息' },
+    } as AgentChatItem
+    renderView({chat: chatState([item])})
+    const initialReads = textReads
+
+    const textarea = screen.getByRole('textbox', {name: '代理聊天输入框'})
+    fireEvent.change(textarea, {target: {value: '正在输入'}})
+    expect(textReads).toBe(initialReads)
+    expect(textarea).toHaveValue('正在输入')
+  })
+
+  it('skips the chat view when only parent callbacks change', () => {
+    let textReads = 0
+    const item = {
+      id: 'm1', kind: 'assistant',
+      get text() { textReads += 1; return '稳定消息' },
+    } as AgentChatItem
+    const view = renderView({chat: chatState([item]), view: SelectedAgentChatView})
+    const initialReads = textReads
+    expect(initialReads).toBeGreaterThan(0)
+
+    // 新的内联回调身份；外层应保持传给聊天窗口的引用稳定，数据未变则不重渲染。
+    view.rerender(cloneElement(view.element, {
+      onRespondApproval: vi.fn(),
+      onAnswerQuestion: vi.fn(),
+      onRetryLastMessage: vi.fn(),
+      onClose: vi.fn(),
+    }))
+    expect(textReads).toBe(initialReads)
   })
 })

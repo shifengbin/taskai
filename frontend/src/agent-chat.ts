@@ -335,6 +335,30 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
   }
 }
 
+/** 应用事件更新会话列表；没有任何会话变化时返回原数组，避免无关重渲染。 */
+export function applyAgentSessionEventToSessions(
+  sessions: AgentSessionRecord[],
+  event: AgentEvent,
+  selectedSessionID?: string,
+): AgentSessionRecord[] {
+  let changed = false
+  const next = sessions.map((session): AgentSessionRecord => {
+    if (session.id !== event.sessionId) {
+      return session
+    }
+    const updated = applyAgentSessionEvent(session, event)
+    if (event.type === 'turn.completed' && !event.data?.queued && selectedSessionID !== session.id) {
+      changed = true
+      return {...updated, status: updated.status === 'error' ? 'error' : 'unread'}
+    }
+    if (updated !== session) {
+      changed = true
+    }
+    return updated
+  })
+  return changed ? next : sessions
+}
+
 export function agentStatusDotStatus(status: AgentSessionStatus): RealtimeStatus {
   return status === 'question' ? 'unread' : status
 }

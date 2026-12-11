@@ -1,5 +1,5 @@
-import {useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
-import ReactMarkdown from 'react-markdown'
+import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
+import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {AlertCircle, Bell, Bot, Check, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
@@ -31,7 +31,7 @@ import {
   cn,
 } from './ui'
 
-interface AgentChatViewProps {
+export interface AgentChatViewProps {
   session: AgentSessionRecord
   chat: AgentChatState
   queuedMessages: QueuedAgentMessage[]
@@ -75,7 +75,7 @@ interface AgentChatViewProps {
   onClearNotesAfterActionChange?(clearAfterAction: boolean): void
 }
 
-export function AgentChatView({
+function AgentChatViewImpl({
   session,
   chat,
   queuedMessages,
@@ -118,74 +118,40 @@ export function AgentChatView({
   onClearNotes = () => {},
   onClearNotesAfterActionChange = () => {},
 }: AgentChatViewProps) {
-  const [input, setInput] = useState('')
-  const [attachments, setAttachments] = useState<AgentAttachment[]>([])
-  const [paletteIndex, setPaletteIndex] = useState(0)
-  const [paletteDismissed, setPaletteDismissed] = useState(false)
   const [showJump, setShowJump] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const inputRef = useRef<HTMLTextAreaElement | null>(null)
-  const paletteRef = useRef<HTMLDivElement | null>(null)
+  const composerRef = useRef<AgentComposerHandle | null>(null)
   const prependRef = useRef<{height: number; top: number} | null>(null)
-  const composingRef = useRef(false)
   const atBottomRef = useRef(true)
-  const addPathsRef = useRef(onAddAttachmentPaths)
   const [notesPanelOpen, setNotesPanelOpen] = useState(false)
   const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
-  const [modelDialogOpen, setModelDialogOpen] = useState(false)
-  const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
   const [videoFailed, setVideoFailed] = useState(false)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const reducedMotion = usePrefersReducedMotion()
   const entries = useMemo(() => groupThinkingWithTools(chat.items), [chat.items])
+  // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
+  const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRetryLastMessage})
+  chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRetryLastMessage}
+  const chatItemHandlers = useMemo(() => ({
+    onRespondApproval: (requestId: string, decision: string) => chatHandlersRef.current.onRespondApproval(requestId, decision),
+    onAnswerQuestion: (requestId: string, answers: AgentQuestionAnswer[]) => chatHandlersRef.current.onAnswerQuestion(requestId, answers),
+    onRetryLastMessage: () => chatHandlersRef.current.onRetryLastMessage(),
+  }), [])
 
   useEffect(() => {
-    addPathsRef.current = onAddAttachmentPaths
-  }, [onAddAttachmentPaths])
-
-  useEffect(() => {
-    if (typeof OnFileDrop !== 'function') {
+    if (!atBottomRef.current) {
       return
     }
-    OnFileDrop((_x, _y, paths) => {
-      if (!paths || paths.length === 0) {
-        return
+    // 同一帧内的多个增量只滚动一次；执行前再确认用户仍在底部。
+    const frame = requestAnimationFrame(() => {
+      if (atBottomRef.current) {
+        scrollToBottom()
       }
-      void addPathsRef.current(paths)
-        .then((added) => setAttachments((current) => [...current, ...added]))
-        .catch(() => {})
-    }, true)
-    return () => OnFileDropOff()
-  }, [])
-
-  useEffect(() => {
-    setPaletteIndex(0)
-    setPaletteDismissed(false)
-  }, [input])
-
-  // 输入框随内容自动增高，最多显示 10 行，超过后在框内滚动。
-  useEffect(() => {
-    const textarea = inputRef.current
-    if (!textarea) {
-      return
-    }
-    textarea.style.height = 'auto'
-    const computed = window.getComputedStyle(textarea)
-    const lineHeight = parseFloat(computed.lineHeight) || 20
-    const padding = (parseFloat(computed.paddingTop) || 0) + (parseFloat(computed.paddingBottom) || 0)
-    const border = (parseFloat(computed.borderTopWidth) || 0) + (parseFloat(computed.borderBottomWidth) || 0)
-    const maxHeight = lineHeight * 10 + padding + border
-    textarea.style.height = `${Math.min(textarea.scrollHeight + border, maxHeight)}px`
-    textarea.style.overflowY = textarea.scrollHeight + border > maxHeight ? 'auto' : 'hidden'
-  }, [input])
-
-  useEffect(() => {
-    if (atBottomRef.current) {
-      scrollToBottom()
-    }
+    })
+    return () => cancelAnimationFrame(frame)
   }, [chat.items, session.state, session.status])
 
   useLayoutEffect(() => {
@@ -209,14 +175,14 @@ export function AgentChatView({
     setVideoFailed(false)
   }, [backgroundVideo])
 
-  // 代理执行中暂停背景视频，回合结束或查看历史时继续播放。
+  // 背景视频持续循环播放；仅页面隐藏时暂停，恢复可见后继续。
   useEffect(() => {
     const video = videoRef.current
     if (!video || !backgroundVideo || reducedMotion || videoFailed) {
       return
     }
     const sync = () => {
-      if (document.hidden || session.state === 'starting' || session.state === 'working' || session.status === 'question') {
+      if (document.hidden) {
         video.pause()
         return
       }
@@ -228,46 +194,11 @@ export function AgentChatView({
     sync()
     document.addEventListener('visibilitychange', sync)
     return () => document.removeEventListener('visibilitychange', sync)
-  }, [backgroundVideo, reducedMotion, videoFailed, session.state, session.status])
+  }, [backgroundVideo, reducedMotion, videoFailed])
 
-  useEffect(() => {
-    if (focusRequest <= 0) {
-      return
-    }
-    const textarea = inputRef.current
-    if (!textarea || textarea.disabled) {
-      return
-    }
-    textarea.focus()
-  }, [focusRequest, session.id])
-
-  const paletteItems = useMemo(() => {
-    const appCommands: AgentCommand[] = [
-      {name: 'resume', description: '恢复历史会话', kind: 'command'},
-      {name: 'clear', description: '清空当前对话', kind: 'command'},
-    ]
-    if ((session.models?.length ?? 0) > 0) {
-      appCommands.push({name: 'model', description: '切换模型', kind: 'command'})
-    }
-    return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
-  }, [session.commands, session.skills, session.models])
   const sessionTitle = session.alias?.trim() || session.title?.trim() || (session.agent === 'codex' ? 'Codex 聊天' : 'Claude 聊天')
   const activity = workingActivity(session, chat)
   const showVideo = Boolean(backgroundVideo) && !reducedMotion && !videoFailed
-  const slashToken = slashQuery(input)
-  const paletteOpen = slashToken !== undefined && !paletteDismissed
-  const filteredPalette = slashToken !== undefined && paletteOpen
-    ? paletteItems.filter((item) => item.name.toLocaleLowerCase().includes(slashToken.toLocaleLowerCase()))
-    : []
-
-  // 键盘切换选中项时，让选中项保持在命令面板的可视区域内。
-  useEffect(() => {
-    if (!paletteOpen) {
-      return
-    }
-    const selected = paletteRef.current?.querySelector<HTMLElement>(`[data-palette-index="${paletteIndex}"]`)
-    selected?.scrollIntoView?.({block: 'nearest'})
-  }, [paletteIndex, paletteOpen])
 
   const scrollToBottom = () => {
     const element = scrollRef.current
@@ -351,9 +282,428 @@ export function AgentChatView({
     if (notes.length === 0 || session.state === 'starting' || session.state === 'exited') {
       return
     }
-    insertTextAtCursor(formatTerminalNotes(notes, noteTemplate).trim())
+    composerRef.current?.insertText(formatTerminalNotes(notes, noteTemplate).trim())
     completeNotesAction()
   }
+
+  return (
+    <div
+      className={cn('relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink', backgroundImage && 'agent-chat-view-with-background')}
+      data-testid="agent-chat-view"
+      style={{
+        '--wails-drop-target': 'drop',
+        ...(backgroundImage ? {'--agent-chat-background-image': `url("${backgroundImage}")`} : {}),
+      } as CSSProperties}
+      onPaste={(event) => composerRef.current?.handlePaste(event)}
+    >
+      {showVideo && (
+        <>
+          <video
+            ref={videoRef}
+            className={cn('pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300', videoReady ? 'opacity-100' : 'opacity-0')}
+            src={backgroundVideo}
+            autoPlay
+            loop
+            muted
+            playsInline
+            aria-hidden="true"
+            tabIndex={-1}
+            onCanPlay={() => setVideoReady(true)}
+            onError={() => setVideoFailed(true)}
+          />
+          <div className="pointer-events-none absolute inset-0" style={{backgroundColor: 'var(--snap-surface)'}}/>
+        </>
+      )}
+      {/* 内容层始终位于视频和遮罩之上。 */}
+      <div className="relative z-10 flex h-full min-h-0 min-w-0 flex-col">
+      <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
+        <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
+        <div className="min-w-0 flex-1">
+          <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
+          <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}{session.model ? ` · ${session.model}` : ''}</span>
+        </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="代理权限模式"
+              disabled={session.readOnly}
+              className="flex items-center gap-1 rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
+            >
+              <span>{session.mode === 'approval' ? '需要审批' : '跳过权限'}</span>
+              <ChevronDown className="h-3.5 w-3.5"/>
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => onSetMode(value === 'approval' ? 'approval' : 'bypass')}>
+              <DropdownMenuRadioItem value="bypass">跳过权限</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="approval">需要审批</DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
+          <SnapPopoverTrigger asChild>
+            <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
+              <MessageSquarePlus className="h-4 w-4"/>
+              {notes.length > 0 && <span aria-hidden className="absolute -right-1 -top-1 min-w-4 rounded-full bg-snap-cobalt px-1 text-[10px] font-bold leading-4 text-snap-surface">{notes.length}</span>}
+            </IconButton>
+          </SnapPopoverTrigger>
+          <SnapPopoverContent align="end" className="w-96 p-3">
+            <div className="grid gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-display text-sm font-bold text-snap-ink">对话备注</span>
+                <span className="text-xs text-snap-muted">{notes.length} 条</span>
+              </div>
+              {notes.length === 0 ? <p className="py-3 text-sm text-snap-muted">还没有备注。选中聊天内容后点出现的备注按钮。</p> : <div className="grid max-h-64 gap-2 overflow-y-auto pr-1">
+                {notes.map((note, index) => <div key={`${note.original}-${note.note}-${index}`} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm">
+                  <p className="whitespace-pre-wrap break-words text-snap-ink">原文：{note.original}</p>
+                  <p className="whitespace-pre-wrap break-words text-snap-muted">备注：{note.note}</p>
+                </div>)}
+              </div>}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs font-bold text-snap-ink">
+                  <SnapCheckbox id={`agent-note-clear-${session.id}`} checked={clearNotesAfterAction} onCheckedChange={(checked) => onClearNotesAfterActionChange(checked === true)}/>
+                  <span>操作后清空</span>
+                </label>
+                <SnapButton variant="secondary" size="sm" disabled={notes.length === 0} onClick={() => void copyNotes()}><ClipboardCopy className="h-4 w-4"/>复制</SnapButton>
+                <SnapButton variant="primary" size="sm" disabled={notes.length === 0 || session.state === 'starting' || session.state === 'exited'} onClick={insertNotesToInput}><TextCursorInput className="h-4 w-4"/>填入输入框</SnapButton>
+              </div>
+            </div>
+          </SnapPopoverContent>
+        </SnapPopover>
+        {session.sessionRef && (
+          <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void ClipboardSetText(session.sessionRef ?? '')}>
+            <Copy className="h-4 w-4"/>
+          </IconButton>
+        )}
+        <IconButton title="关闭会话" aria-label="关闭会话" size="sm" onClick={onClose}>
+          <X className="h-4 w-4"/>
+        </IconButton>
+      </div>
+      {session.readOnly && (
+        <div className="flex items-center gap-2 border-b border-snap-outline/40 bg-snap-error/5 px-3 py-2 text-xs text-snap-error" data-testid="agent-read-only-banner">
+          <AlertCircle className="h-4 w-4 shrink-0"/>
+          <span className="min-w-0 flex-1">无法恢复实时会话，当前只显示历史记录。{session.error ? ` ${session.error}` : ''}</span>
+          {onRetryRestore && <button type="button" className="shrink-0 font-bold underline" onClick={onRetryRestore}>重试恢复</button>}
+        </div>
+      )}
+      {session.agent === 'codex' && session.mode === 'approval' && (
+        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
+      )}
+
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onMouseDown={() => setSelectionNote(undefined)}
+        onMouseUp={(event) => {
+          const anchor = {x: event.clientX, y: event.clientY}
+          requestAnimationFrame(() => captureSelection(anchor))
+        }}
+        onKeyUp={() => requestAnimationFrame(() => captureSelection())}
+        className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
+        data-testid="agent-chat-timeline"
+      >
+        {chat.items.length === 0 && (
+          <div className="flex h-full items-center justify-center text-sm text-snap-muted">
+            输入消息开始与 {session.agent === 'codex' ? 'Codex' : 'Claude'} 对话
+          </div>
+        )}
+        {historyHasMore && (
+          <div className="mb-3 flex justify-center">
+            <button
+              type="button"
+              disabled={historyLoading}
+              onClick={loadOlderHistory}
+              className="rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap disabled:opacity-50"
+            >
+              {historyLoading ? '正在加载更早消息…' : '加载更早消息'}
+            </button>
+          </div>
+        )}
+        <div className="grid min-w-0 gap-3">
+          {entries.map((entry) => {
+            if (entry.kind === 'thinking-tools') {
+              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion}/>
+            }
+            if (entry.kind === 'tool-group') {
+              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion}/>
+            }
+            return <ChatItemView
+              key={entry.key}
+              item={entry.item}
+              onRespondApproval={chatItemHandlers.onRespondApproval}
+              onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
+              onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
+            />
+          })}
+        </div>
+        {showJump && (
+          <button
+            type="button"
+            onClick={() => {
+              atBottomRef.current = true
+              scrollToBottom()
+              setShowJump(false)
+            }}
+            className="sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap"
+          >
+            回到底部
+          </button>
+        )}
+      </div>
+
+      {selectionNote && (
+        <IconButton
+          aria-label="添加备注"
+          title="添加备注"
+          className="fixed z-40 h-8 w-8 border-snap-cobalt bg-snap-overlay text-snap-cobalt shadow-snap"
+          style={{left: selectionNote.left, top: selectionNote.top}}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => setNoteDialogOpen(true)}
+        >
+          <MessageSquarePlus className="h-4 w-4"/>
+        </IconButton>
+      )}
+
+      {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
+        <div
+          className={cn('flex min-w-0 shrink-0 items-center gap-2 px-4 py-1.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
+          data-testid="agent-working-status"
+        >
+          {session.status === 'question' ? (
+            <span className="shrink-0 font-bold">
+              {chat.items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
+            </span>
+          ) : (
+            <>
+              <span className="agent-thinking-dots" aria-hidden><span/><span/><span/></span>
+              <span className="min-w-0 truncate">{activity}</span>
+            </>
+          )}
+        </div>
+      )}
+
+      <AgentComposer
+        apiRef={composerRef}
+        session={session}
+        queuedMessages={queuedMessages}
+        onSend={onSend}
+        onQueue={onQueue}
+        onEditQueued={onEditQueued}
+        onRemoveQueued={onRemoveQueued}
+        onSteerQueued={onSteerQueued}
+        onStop={onStop}
+        onNewSession={onNewSession}
+        onCompact={onCompact}
+        onSelectAttachments={onSelectAttachments}
+        onAddAttachmentPaths={onAddAttachmentPaths}
+        onAddAttachmentData={onAddAttachmentData}
+        onRemoveAttachment={onRemoveAttachment}
+        onCheckAttachmentPaths={onCheckAttachmentPaths}
+        onLoadExternalSessions={onLoadExternalSessions}
+        onRestoreExternalSession={onRestoreExternalSession}
+        externalSessions={externalSessions}
+        externalSessionsLoading={externalSessionsLoading}
+        externalSessionsError={externalSessionsError}
+        onSetModel={onSetModel}
+        onClearChat={onClearChat}
+        focusRequest={focusRequest}
+      />
+
+      <SnapDialog open={noteDialogOpen} onOpenChange={(open) => { if (!open) closeNoteDialog() }}>
+        <SnapDialogContent onPointerDown={(event) => event.stopPropagation()}>
+          <SnapDialogHeader>
+            <SnapDialogTitle>添加对话备注</SnapDialogTitle>
+          </SnapDialogHeader>
+          <div className="grid gap-2">
+            <span className="text-xs font-bold uppercase tracking-wide text-snap-muted">原文</span>
+            <pre className="max-h-40 max-w-full overflow-auto whitespace-pre-wrap rounded-snap border border-snap-outline bg-snap-surface p-3 font-mono text-sm text-snap-ink">{selectionNote?.original}</pre>
+            <SnapTextarea aria-label="备注内容" rows={4} placeholder="输入备注…" value={noteText} onChange={(event) => setNoteText(event.target.value)}/>
+          </div>
+          <SnapDialogFooter>
+            <SnapButton variant="secondary" onClick={closeNoteDialog}>取消</SnapButton>
+            <SnapButton variant="primary" disabled={!noteText.trim()} onClick={saveNote}>保存备注</SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
+      </div>
+    </div>
+  )
+}
+
+// 回调由外层替换成稳定引用，数据未变化时不重渲染聊天窗口。
+export const AgentChatView = memo(AgentChatViewImpl)
+
+/** 把 props 中的函数替换为稳定引用，调用时总是执行最新一次渲染的实现。 */
+function useStableHandlers<T extends object>(props: T): Partial<T> {
+  const propsRef = useRef(props)
+  propsRef.current = props
+  return useMemo(() => {
+    const handlers: Record<string, unknown> = {}
+    for (const key of Object.keys(props)) {
+      if (typeof (props as Record<string, unknown>)[key] !== 'function') {
+        continue
+      }
+      handlers[key] = (...args: unknown[]) => {
+        const handler = (propsRef.current as Record<string, unknown>)[key]
+        return typeof handler === 'function' ? (handler as (...args: unknown[]) => unknown)(...args) : undefined
+      }
+    }
+    return handlers as Partial<T>
+  }, [])
+}
+
+/** 让聊天窗口只接收稳定的回调引用，后台会话事件不会触发其重渲染。 */
+export function SelectedAgentChatView(props: AgentChatViewProps) {
+  const handlers = useStableHandlers(props)
+  return <AgentChatView {...props} {...handlers} />
+}
+
+type AgentComposerHandle = {
+  handlePaste(event: React.ClipboardEvent<HTMLElement>): void
+  insertText(text: string): void
+}
+
+type AgentComposerProps = {
+  apiRef: React.MutableRefObject<AgentComposerHandle | null>
+  session: AgentSessionRecord
+  queuedMessages: QueuedAgentMessage[]
+  onSend(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
+  onQueue(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
+  onEditQueued(messageID: string, text: string): void
+  onRemoveQueued(messageID: string): void
+  onSteerQueued(messageID: string): void
+  onStop(): void
+  onNewSession(): void
+  onCompact(): void
+  onSelectAttachments(): Promise<AgentAttachment[]>
+  onAddAttachmentPaths(paths: string[]): Promise<AgentAttachment[]>
+  onAddAttachmentData(name: string, mediaType: string, data: string): Promise<AgentAttachment[]>
+  onRemoveAttachment(attachmentId: string): void
+  onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
+  onLoadExternalSessions(): void
+  onRestoreExternalSession(session: AgentHistorySummary): void
+  externalSessions: AgentHistorySummary[]
+  externalSessionsLoading: boolean
+  externalSessionsError?: string
+  onSetModel(model: string): void
+  onClearChat(): void
+  focusRequest?: number
+}
+
+// 输入区独立组件：输入、附件和命令面板的状态只影响自身，不重渲染消息时间线。
+function AgentComposer({
+  apiRef,
+  session,
+  queuedMessages,
+  onSend,
+  onQueue,
+  onEditQueued,
+  onRemoveQueued,
+  onSteerQueued,
+  onStop,
+  onNewSession,
+  onCompact,
+  onSelectAttachments,
+  onAddAttachmentPaths,
+  onAddAttachmentData,
+  onRemoveAttachment,
+  onCheckAttachmentPaths,
+  onLoadExternalSessions,
+  onRestoreExternalSession,
+  externalSessions,
+  externalSessionsLoading,
+  externalSessionsError,
+  onSetModel,
+  onClearChat,
+  focusRequest = 0,
+}: AgentComposerProps) {
+  const [input, setInput] = useState('')
+  const [attachments, setAttachments] = useState<AgentAttachment[]>([])
+  const [paletteIndex, setPaletteIndex] = useState(0)
+  const [paletteDismissed, setPaletteDismissed] = useState(false)
+  const [modelDialogOpen, setModelDialogOpen] = useState(false)
+  const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const paletteRef = useRef<HTMLDivElement | null>(null)
+  const composingRef = useRef(false)
+  const addPathsRef = useRef(onAddAttachmentPaths)
+
+  useEffect(() => {
+    addPathsRef.current = onAddAttachmentPaths
+  }, [onAddAttachmentPaths])
+
+  useEffect(() => {
+    if (typeof OnFileDrop !== 'function') {
+      return
+    }
+    OnFileDrop((_x, _y, paths) => {
+      if (!paths || paths.length === 0) {
+        return
+      }
+      void addPathsRef.current(paths)
+        .then((added) => setAttachments((current) => [...current, ...added]))
+        .catch(() => {})
+    }, true)
+    return () => OnFileDropOff()
+  }, [])
+
+  useEffect(() => {
+    setPaletteIndex(0)
+    setPaletteDismissed(false)
+  }, [input])
+
+  // 输入框随内容自动增高，最多显示 10 行，超过后在框内滚动。
+  useEffect(() => {
+    const textarea = inputRef.current
+    if (!textarea) {
+      return
+    }
+    textarea.style.height = 'auto'
+    const computed = window.getComputedStyle(textarea)
+    const lineHeight = parseFloat(computed.lineHeight) || 20
+    const padding = (parseFloat(computed.paddingTop) || 0) + (parseFloat(computed.paddingBottom) || 0)
+    const border = (parseFloat(computed.borderTopWidth) || 0) + (parseFloat(computed.borderBottomWidth) || 0)
+    const maxHeight = lineHeight * 10 + padding + border
+    textarea.style.height = `${Math.min(textarea.scrollHeight + border, maxHeight)}px`
+    textarea.style.overflowY = textarea.scrollHeight + border > maxHeight ? 'auto' : 'hidden'
+  }, [input])
+
+  useEffect(() => {
+    if (focusRequest <= 0) {
+      return
+    }
+    const textarea = inputRef.current
+    if (!textarea || textarea.disabled) {
+      return
+    }
+    textarea.focus()
+  }, [focusRequest, session.id])
+
+  const paletteItems = useMemo(() => {
+    const appCommands: AgentCommand[] = [
+      {name: 'resume', description: '恢复历史会话', kind: 'command'},
+      {name: 'clear', description: '清空当前对话', kind: 'command'},
+    ]
+    if ((session.models?.length ?? 0) > 0) {
+      appCommands.push({name: 'model', description: '切换模型', kind: 'command'})
+    }
+    return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
+  }, [session.commands, session.skills, session.models])
+  const slashToken = slashQuery(input)
+  const paletteOpen = slashToken !== undefined && !paletteDismissed
+  const filteredPalette = slashToken !== undefined && paletteOpen
+    ? paletteItems.filter((item) => item.name.toLocaleLowerCase().includes(slashToken.toLocaleLowerCase()))
+    : []
+
+  // 键盘切换选中项时，让选中项保持在命令面板的可视区域内。
+  useEffect(() => {
+    if (!paletteOpen) {
+      return
+    }
+    const selected = paletteRef.current?.querySelector<HTMLElement>(`[data-palette-index="${paletteIndex}"]`)
+    selected?.scrollIntoView?.({block: 'nearest'})
+  }, [paletteIndex, paletteOpen])
 
   const selectPaletteItem = (item: AgentCommand) => {
     const token = slashToken ?? ''
@@ -646,203 +996,13 @@ export function AgentChatView({
     })()
   }
 
+  // 把输入区的粘贴和插入能力暴露给聊天窗口根节点和备注面板。
+  useEffect(() => {
+    apiRef.current = {handlePaste, insertText: insertTextAtCursor}
+  })
+
   return (
-    <div
-      className={cn('relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink', backgroundImage && 'agent-chat-view-with-background')}
-      data-testid="agent-chat-view"
-      style={{
-        '--wails-drop-target': 'drop',
-        ...(backgroundImage ? {'--agent-chat-background-image': `url("${backgroundImage}")`} : {}),
-      } as CSSProperties}
-      onPaste={handlePaste}
-    >
-      {showVideo && (
-        <>
-          <video
-            ref={videoRef}
-            className={cn('pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300', videoReady ? 'opacity-100' : 'opacity-0')}
-            src={backgroundVideo}
-            autoPlay
-            loop
-            muted
-            playsInline
-            aria-hidden="true"
-            tabIndex={-1}
-            onCanPlay={() => setVideoReady(true)}
-            onError={() => setVideoFailed(true)}
-          />
-          <div className="pointer-events-none absolute inset-0" style={{backgroundColor: 'var(--snap-surface)'}}/>
-        </>
-      )}
-      {/* 内容层始终位于视频和遮罩之上。 */}
-      <div className="relative z-10 flex h-full min-h-0 min-w-0 flex-col">
-      <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
-        <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
-        <div className="min-w-0 flex-1">
-          <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
-          <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}{session.model ? ` · ${session.model}` : ''}</span>
-        </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              aria-label="代理权限模式"
-              disabled={session.readOnly}
-              className="flex items-center gap-1 rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
-            >
-              <span>{session.mode === 'approval' ? '需要审批' : '跳过权限'}</span>
-              <ChevronDown className="h-3.5 w-3.5"/>
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => onSetMode(value === 'approval' ? 'approval' : 'bypass')}>
-              <DropdownMenuRadioItem value="bypass">跳过权限</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="approval">需要审批</DropdownMenuRadioItem>
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
-        <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
-          <SnapPopoverTrigger asChild>
-            <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
-              <MessageSquarePlus className="h-4 w-4"/>
-              {notes.length > 0 && <span aria-hidden className="absolute -right-1 -top-1 min-w-4 rounded-full bg-snap-cobalt px-1 text-[10px] font-bold leading-4 text-snap-surface">{notes.length}</span>}
-            </IconButton>
-          </SnapPopoverTrigger>
-          <SnapPopoverContent align="end" className="w-96 p-3">
-            <div className="grid gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-display text-sm font-bold text-snap-ink">对话备注</span>
-                <span className="text-xs text-snap-muted">{notes.length} 条</span>
-              </div>
-              {notes.length === 0 ? <p className="py-3 text-sm text-snap-muted">还没有备注。选中聊天内容后点出现的备注按钮。</p> : <div className="grid max-h-64 gap-2 overflow-y-auto pr-1">
-                {notes.map((note, index) => <div key={`${note.original}-${note.note}-${index}`} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm">
-                  <p className="whitespace-pre-wrap break-words text-snap-ink">原文：{note.original}</p>
-                  <p className="whitespace-pre-wrap break-words text-snap-muted">备注：{note.note}</p>
-                </div>)}
-              </div>}
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs font-bold text-snap-ink">
-                  <SnapCheckbox id={`agent-note-clear-${session.id}`} checked={clearNotesAfterAction} onCheckedChange={(checked) => onClearNotesAfterActionChange(checked === true)}/>
-                  <span>操作后清空</span>
-                </label>
-                <SnapButton variant="secondary" size="sm" disabled={notes.length === 0} onClick={() => void copyNotes()}><ClipboardCopy className="h-4 w-4"/>复制</SnapButton>
-                <SnapButton variant="primary" size="sm" disabled={notes.length === 0 || session.state === 'starting' || session.state === 'exited'} onClick={insertNotesToInput}><TextCursorInput className="h-4 w-4"/>填入输入框</SnapButton>
-              </div>
-            </div>
-          </SnapPopoverContent>
-        </SnapPopover>
-        {session.sessionRef && (
-          <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void ClipboardSetText(session.sessionRef ?? '')}>
-            <Copy className="h-4 w-4"/>
-          </IconButton>
-        )}
-        <IconButton title="关闭会话" aria-label="关闭会话" size="sm" onClick={onClose}>
-          <X className="h-4 w-4"/>
-        </IconButton>
-      </div>
-      {session.readOnly && (
-        <div className="flex items-center gap-2 border-b border-snap-outline/40 bg-snap-error/5 px-3 py-2 text-xs text-snap-error" data-testid="agent-read-only-banner">
-          <AlertCircle className="h-4 w-4 shrink-0"/>
-          <span className="min-w-0 flex-1">无法恢复实时会话，当前只显示历史记录。{session.error ? ` ${session.error}` : ''}</span>
-          {onRetryRestore && <button type="button" className="shrink-0 font-bold underline" onClick={onRetryRestore}>重试恢复</button>}
-        </div>
-      )}
-      {session.agent === 'codex' && session.mode === 'approval' && (
-        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
-      )}
-
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        onMouseDown={() => setSelectionNote(undefined)}
-        onMouseUp={(event) => {
-          const anchor = {x: event.clientX, y: event.clientY}
-          requestAnimationFrame(() => captureSelection(anchor))
-        }}
-        onKeyUp={() => requestAnimationFrame(() => captureSelection())}
-        className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
-        data-testid="agent-chat-timeline"
-      >
-        {chat.items.length === 0 && (
-          <div className="flex h-full items-center justify-center text-sm text-snap-muted">
-            输入消息开始与 {session.agent === 'codex' ? 'Codex' : 'Claude'} 对话
-          </div>
-        )}
-        {historyHasMore && (
-          <div className="mb-3 flex justify-center">
-            <button
-              type="button"
-              disabled={historyLoading}
-              onClick={loadOlderHistory}
-              className="rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap disabled:opacity-50"
-            >
-              {historyLoading ? '正在加载更早消息…' : '加载更早消息'}
-            </button>
-          </div>
-        )}
-        <div className="grid min-w-0 gap-3">
-          {entries.map((entry) => {
-            if (entry.kind === 'thinking-tools') {
-              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion}/>
-            }
-            if (entry.kind === 'tool-group') {
-              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion}/>
-            }
-            return <ChatItemView
-              key={entry.key}
-              item={entry.item}
-              onRespondApproval={onRespondApproval}
-              onAnswerQuestion={onAnswerQuestion}
-              onRetryLastMessage={onRetryLastMessage}
-            />
-          })}
-        </div>
-        {showJump && (
-          <button
-            type="button"
-            onClick={() => {
-              atBottomRef.current = true
-              scrollToBottom()
-              setShowJump(false)
-            }}
-            className="sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap"
-          >
-            回到底部
-          </button>
-        )}
-      </div>
-
-      {selectionNote && (
-        <IconButton
-          aria-label="添加备注"
-          title="添加备注"
-          className="fixed z-40 h-8 w-8 border-snap-cobalt bg-snap-overlay text-snap-cobalt shadow-snap"
-          style={{left: selectionNote.left, top: selectionNote.top}}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={() => setNoteDialogOpen(true)}
-        >
-          <MessageSquarePlus className="h-4 w-4"/>
-        </IconButton>
-      )}
-
-      {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
-        <div
-          className={cn('flex min-w-0 shrink-0 items-center gap-2 px-4 py-1.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
-          data-testid="agent-working-status"
-        >
-          {session.status === 'question' ? (
-            <span className="shrink-0 font-bold">
-              {chat.items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
-            </span>
-          ) : (
-            <>
-              <span className="agent-thinking-dots" aria-hidden><span/><span/><span/></span>
-              <span className="min-w-0 truncate">{activity}</span>
-            </>
-          )}
-        </div>
-      )}
-
+    <>
       <div className="relative border-t-2 border-snap-outline p-3" data-testid="agent-chat-composer">
         {attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
@@ -1012,25 +1172,7 @@ export function AgentChatView({
           )}
         </SnapDialogContent>
       </SnapDialog>
-
-      <SnapDialog open={noteDialogOpen} onOpenChange={(open) => { if (!open) closeNoteDialog() }}>
-        <SnapDialogContent onPointerDown={(event) => event.stopPropagation()}>
-          <SnapDialogHeader>
-            <SnapDialogTitle>添加对话备注</SnapDialogTitle>
-          </SnapDialogHeader>
-          <div className="grid gap-2">
-            <span className="text-xs font-bold uppercase tracking-wide text-snap-muted">原文</span>
-            <pre className="max-h-40 max-w-full overflow-auto whitespace-pre-wrap rounded-snap border border-snap-outline bg-snap-surface p-3 font-mono text-sm text-snap-ink">{selectionNote?.original}</pre>
-            <SnapTextarea aria-label="备注内容" rows={4} placeholder="输入备注…" value={noteText} onChange={(event) => setNoteText(event.target.value)}/>
-          </div>
-          <SnapDialogFooter>
-            <SnapButton variant="secondary" onClick={closeNoteDialog}>取消</SnapButton>
-            <SnapButton variant="primary" disabled={!noteText.trim()} onClick={saveNote}>保存备注</SnapButton>
-          </SnapDialogFooter>
-        </SnapDialogContent>
-      </SnapDialog>
-      </div>
-    </div>
+    </>
   )
 }
 
@@ -1075,7 +1217,7 @@ function QueuedMessageRow({message, onEdit, onRemove, onSteer}: {
   )
 }
 
-function ChatItemView({
+function ChatItemViewComponent({
   item,
   onRespondApproval,
   onAnswerQuestion,
@@ -1136,11 +1278,10 @@ function ChatItemView({
   return null
 }
 
-function ToolExecutionCard({thinking, tools, reducedMotion}: {
-  thinking?: AgentChatItem
-  tools: AgentChatItem[]
-  reducedMotion: boolean
-}) {
+// 未变化的消息条目保持原 item 引用，memo 可直接跳过渲染。
+const ChatItemView = memo(ChatItemViewComponent)
+
+function ToolExecutionCardComponent({thinking, tools, reducedMotion}: ToolExecutionCardProps) {
   const [expanded, setExpanded] = useState(false)
   const activeIndex = tools.length > 0 ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
   const shownIndex = tools.length > 0 ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
@@ -1212,6 +1353,25 @@ function ToolExecutionCard({thinking, tools, reducedMotion}: {
       )}
     </div>
   )
+}
+
+type ToolExecutionCardProps = {
+  thinking?: AgentChatItem
+  tools: AgentChatItem[]
+  reducedMotion: boolean
+}
+
+// 分组每次都会生成新的 tools 数组，按元素引用比较，避免无关的工具组重渲染。
+export function toolExecutionCardPropsEqual(previous: ToolExecutionCardProps, next: ToolExecutionCardProps): boolean {
+  return previous.thinking === next.thinking
+    && previous.reducedMotion === next.reducedMotion
+    && sameToolItems(previous.tools, next.tools)
+}
+
+const ToolExecutionCard = memo(ToolExecutionCardComponent, toolExecutionCardPropsEqual)
+
+function sameToolItems(previous: AgentChatItem[], next: AgentChatItem[]): boolean {
+  return previous.length === next.length && previous.every((tool, index) => tool === next[index])
 }
 
 function RollingExecutionText({tool, reducedMotion}: {tool: AgentChatItem; reducedMotion: boolean}) {
@@ -1496,24 +1656,27 @@ function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId
   )
 }
 
-function Markdown({text}: {text: string}) {
+// 模块级常量：避免每次渲染都创建新的插件列表和组件类型，导致链接/代码块被卸载重建。
+const markdownRemarkPlugins = [remarkGfm]
+
+const markdownComponents: Components = {
+  a: ({href, children}) => (
+    <a href={href} onClick={(event) => { event.preventDefault(); if (href) BrowserOpenURL(href) }}>{children}</a>
+  ),
+  pre: ({children}) => <CodeBlock>{children}</CodeBlock>,
+  table: ({children}) => <div className="agent-table-wrap"><table>{children}</table></div>,
+}
+
+// 文本未变化时跳过 Markdown 解析，长对话中只有正在流式输出的那一条会重新解析。
+const Markdown = memo(function Markdown({text}: {text: string}) {
   return (
     <div className="agent-markdown">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({href, children}) => (
-            <a href={href} onClick={(event) => { event.preventDefault(); if (href) BrowserOpenURL(href) }}>{children}</a>
-          ),
-          pre: ({children}) => <CodeBlock>{children}</CodeBlock>,
-          table: ({children}) => <div className="agent-table-wrap"><table>{children}</table></div>,
-        }}
-      >
+      <ReactMarkdown remarkPlugins={markdownRemarkPlugins} components={markdownComponents}>
         {text}
       </ReactMarkdown>
     </div>
   )
-}
+})
 
 function CodeBlock({children}: {children: ReactNode}) {
   const ref = useRef<HTMLPreElement | null>(null)

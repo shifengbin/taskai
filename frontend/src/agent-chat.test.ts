@@ -4,6 +4,7 @@ import {
   agentStatusDotStatus,
   applyAgentEvent,
   applyAgentSessionEvent,
+  applyAgentSessionEventToSessions,
   createAgentChatState,
   createAgentSessionRecord,
   queuedMessageToSend,
@@ -45,6 +46,15 @@ describe('agent chat reducer', () => {
     const streamed = applyAgentEvent(createAgentChatState(), event('message.delta', {itemId: 'm1', text: '你'}))
     const completed = applyAgentEvent(streamed, event('message.completed', {itemId: 'm1', text: '你好'}))
     expect(completed.items[0]).toMatchObject({text: '你好', streaming: false})
+  })
+
+  it('keeps unchanged items by reference when applying a delta', () => {
+    const first = applyAgentEvent(createAgentChatState(), event('message.completed', {itemId: 'm1', text: '第一条'}))
+    const second = applyAgentEvent(first, event('message.completed', {itemId: 'm2', text: '第二条'}))
+    const streamed = applyAgentEvent(second, event('message.delta', {itemId: 'm2', text: '，继续'}))
+    expect(streamed.items[0]).toBe(second.items[0])
+    expect(streamed.items[1]).not.toBe(second.items[1])
+    expect(streamed.items[1].text).toBe('第二条，继续')
   })
 
   it('reuses a streamed item when the completed event uses another id', () => {
@@ -128,6 +138,23 @@ describe('agent session reducer', () => {
     expect(completed).toMatchObject({state: 'working', status: 'working'})
     const finished = applyAgentSessionEvent(completed, event('turn.completed'))
     expect(finished).toMatchObject({state: 'idle', status: 'idle'})
+  })
+
+  it('keeps the session array by reference for chat deltas', () => {
+    const sessions = [createAgentSessionRecord(baseSession)]
+    const next = applyAgentSessionEventToSessions(sessions, event('message.delta', {itemId: 'm1', text: '你'}), 'session-1')
+    expect(next).toBe(sessions)
+  })
+
+  it('updates sessions on state events and marks unselected completions unread', () => {
+    const sessions = [createAgentSessionRecord(baseSession)]
+    const working = applyAgentSessionEventToSessions(sessions, event('session.state', {state: 'working'}), 'session-1')
+    expect(working).not.toBe(sessions)
+    expect(working[0].state).toBe('working')
+
+    const unread = applyAgentSessionEventToSessions(working, event('turn.completed'), 'other-session')
+    expect(unread).not.toBe(working)
+    expect(unread[0].status).toBe('unread')
   })
 })
 
