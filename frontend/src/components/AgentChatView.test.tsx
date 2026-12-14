@@ -825,7 +825,6 @@ describe('AgentChatView', () => {
   })
 
   it('keeps the scroll position when older history is prepended', async () => {
-    const user = userEvent.setup()
     let height = 1000
     function HistoryPager() {
       const [items, setItems] = useState<AgentChatItem[]>([{id: 'n', kind: 'user', text: '新消息'}])
@@ -873,16 +872,68 @@ describe('AgentChatView', () => {
     Object.defineProperty(timeline, 'clientHeight', {configurable: true, get: () => 0})
     timeline.scrollTop = 100
     fireEvent.scroll(timeline)
-    await user.click(screen.getByRole('button', {name: '加载更早消息'}))
-    await waitFor(() => expect(timeline.scrollTop).toBe(600))
+    timeline.scrollTop = 40
+    fireEvent.scroll(timeline)
+    await waitFor(() => expect(timeline.scrollTop).toBe(540))
   })
 
-  it('loads older history', async () => {
-    const user = userEvent.setup()
+  it('loads older history when scrolling up near the top', () => {
     const onLoadOlderHistory = vi.fn()
     renderView({historyHasMore: true, onLoadOlderHistory})
-    await user.click(screen.getByRole('button', {name: '加载更早消息'}))
-    expect(onLoadOlderHistory).toHaveBeenCalled()
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    timeline.scrollTop = 100
+    fireEvent.scroll(timeline)
+    timeline.scrollTop = 40
+    fireEvent.scroll(timeline)
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('loads older history when wheeling up at the top', () => {
+    const onLoadOlderHistory = vi.fn()
+    renderView({historyHasMore: true, onLoadOlderHistory})
+    fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not request older history twice while the first request is pending', () => {
+    const onLoadOlderHistory = vi.fn()
+    renderView({historyHasMore: true, onLoadOlderHistory})
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    fireEvent.wheel(timeline, {deltaY: -120})
+    fireEvent.wheel(timeline, {deltaY: -120})
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not request older history while loading', () => {
+    const onLoadOlderHistory = vi.fn()
+    renderView({historyHasMore: true, historyLoading: true, onLoadOlderHistory})
+    fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
+    expect(onLoadOlderHistory).not.toHaveBeenCalled()
+  })
+
+  it('shows a non-clickable loading hint and no load button', () => {
+    renderView({historyHasMore: true, historyLoading: true})
+    expect(screen.queryByRole('button', {name: '加载更早消息'})).not.toBeInTheDocument()
+    expect(screen.getByText('正在加载更早消息…')).toBeInTheDocument()
+  })
+
+  it('resets the automatic history request state when switching sessions', () => {
+    const onLoadOlderHistory = vi.fn()
+    function SessionSwitcher(props: AgentChatViewProps) {
+      const [sessionID, setSessionID] = useState(props.session.id)
+      return (
+        <>
+          <button type="button" onClick={() => setSessionID('session-2')}>切换会话</button>
+          <AgentChatView {...props} session={{...props.session, id: sessionID}}/>
+        </>
+      )
+    }
+    renderView({view: SessionSwitcher, historyHasMore: true, onLoadOlderHistory})
+    fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', {name: '切换会话'}))
+    fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
+    expect(onLoadOlderHistory).toHaveBeenCalledTimes(2)
   })
 
   it('applies the chat background image with a theme scrim', () => {
@@ -1136,19 +1187,62 @@ describe('AgentChatView', () => {
     expect(input.value).toBe('/clear ')
   })
 
-  it('opens the model picker and switches model', async () => {
+  it('shows the current model in the header and switches from the dropdown', async () => {
     const user = userEvent.setup()
     const onSetModel = vi.fn()
     renderView({
-      session: session({models: [{value: 'model-a', displayName: 'Model A'}, {value: 'model-b', displayName: 'Model B'}]}),
+      session: session({model: 'model-a', models: [{value: 'model-a', displayName: 'Model A'}, {value: 'model-b', displayName: 'Model B'}]}),
       onSetModel,
     })
-    const input = screen.getByLabelText('代理聊天输入框')
-    await user.type(input, '/model ')
-    await user.keyboard('{Enter}')
-    expect(screen.getByText('切换模型')).toBeInTheDocument()
-    await user.click(screen.getByText('Model B'))
+    const trigger = screen.getByRole('button', {name: '切换模型'})
+    expect(trigger).toHaveTextContent('Model A')
+    await user.click(trigger)
+    expect(screen.getByRole('menuitemradio', {name: 'Model A'})).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('menuitemradio', {name: 'Model B'}))
     expect(onSetModel).toHaveBeenCalledWith('model-b')
+  })
+
+  it('matches the resolved model name in the header', () => {
+    renderView({session: session({model: 'resolved-a', models: [{value: 'model-a', displayName: 'Model A', resolvedModel: 'resolved-a'}]})})
+    expect(screen.getByRole('button', {name: '切换模型'})).toHaveTextContent('Model A')
+  })
+
+  it('shows the raw model name when no list item matches', async () => {
+    const user = userEvent.setup()
+    renderView({session: session({model: 'unknown-model', models: [{value: 'model-a', displayName: 'Model A'}]})})
+    const trigger = screen.getByRole('button', {name: '切换模型'})
+    expect(trigger).toHaveTextContent('unknown-model')
+    await user.click(trigger)
+    expect(screen.getByRole('menuitemradio', {name: 'Model A'})).not.toHaveAttribute('aria-checked', 'true')
+  })
+
+  it.each([
+    ['没有模型列表', session({model: 'model-a', models: []})],
+    ['只读会话', session({readOnly: true, models: [{value: 'model-a', displayName: 'Model A'}]})],
+    ['已退出会话', session({state: 'exited', models: [{value: 'model-a', displayName: 'Model A'}]})],
+  ])('模型下拉在%s时不可用', (_name, currentSession) => {
+    renderView({session: currentSession})
+    expect(screen.getByRole('button', {name: '切换模型'})).toBeDisabled()
+  })
+
+  it('does not offer the model command in the slash palette', async () => {
+    const user = userEvent.setup()
+    renderView({session: session({models: [{value: 'model-a', displayName: 'Model A'}]})})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    expect(screen.queryByText('切换模型')).not.toBeInTheDocument()
+  })
+
+  it('sends /model as a normal message instead of opening a picker', async () => {
+    const user = userEvent.setup()
+    const result = renderView({session: session({models: [{value: 'model-a', displayName: 'Model A'}]})})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/model ')
+    await user.keyboard('{Enter}')
+    expect(result.onSend).toHaveBeenCalledWith([{type: 'text', text: '/model'}], '/model', [])
+  })
+
+  it('does not repeat the model name below the session title', () => {
+    renderView({session: session({model: 'model-a', models: [{value: 'model-a', displayName: 'Model A'}]})})
+    expect(screen.getByText('空闲')).not.toHaveTextContent('Model A')
   })
 
   it('opens the resume picker and restores a native history session', async () => {
@@ -1435,5 +1529,75 @@ describe('AgentChatView', () => {
       onClose: vi.fn(),
     }))
     expect(textReads).toBe(initialReads)
+  })
+
+  it('throttles streaming Markdown and renders the completed message immediately', () => {
+    vi.useFakeTimers()
+    markdownRenderCounter.count = 0
+    const first = '流式内容'
+    const chat = chatState([{id: 'm1', kind: 'assistant', text: first, streaming: true}])
+    const view = renderView({chat})
+    expect(markdownRenderCounter.count).toBe(1)
+
+    for (let index = 0; index < 5; index += 1) {
+      view.rerender(cloneElement(view.element, {
+        chat: {...chat, items: [{...chat.items[0], text: `${first}${'b'.repeat(index + 1)}`}]},
+      }))
+    }
+    expect(markdownRenderCounter.count).toBe(1)
+
+    act(() => {
+      vi.advanceTimersByTime(100)
+    })
+    expect(markdownRenderCounter.count).toBe(2)
+
+    const completed = `${first}完成`
+    view.rerender(cloneElement(view.element, {
+      chat: {...chat, items: [{...chat.items[0], text: completed, streaming: false}]},
+    }))
+    expect(markdownRenderCounter.count).toBe(3)
+    expect(screen.getByText(completed)).toBeInTheDocument()
+  })
+
+  it('uses a longer interval for long streaming messages', () => {
+    vi.useFakeTimers()
+    markdownRenderCounter.count = 0
+    const chat = chatState([{id: 'm1', kind: 'assistant', text: 'x'.repeat(9000), streaming: true}])
+    const view = renderView({chat})
+    expect(markdownRenderCounter.count).toBe(1)
+
+    view.rerender(cloneElement(view.element, {
+      chat: {...chat, items: [{...chat.items[0], text: `${'x'.repeat(9000)}更新`}]},
+    }))
+    act(() => {
+      vi.advanceTimersByTime(100)
+    })
+    expect(markdownRenderCounter.count).toBe(1)
+
+    act(() => {
+      vi.advanceTimersByTime(150)
+    })
+    expect(markdownRenderCounter.count).toBe(2)
+  })
+
+  it('uses the longest interval for very long streaming messages', () => {
+    vi.useFakeTimers()
+    markdownRenderCounter.count = 0
+    const chat = chatState([{id: 'm1', kind: 'assistant', text: 'x'.repeat(21000), streaming: true}])
+    const view = renderView({chat})
+    expect(markdownRenderCounter.count).toBe(1)
+
+    view.rerender(cloneElement(view.element, {
+      chat: {...chat, items: [{...chat.items[0], text: `${'x'.repeat(21000)}更新`}]},
+    }))
+    act(() => {
+      vi.advanceTimersByTime(250)
+    })
+    expect(markdownRenderCounter.count).toBe(1)
+
+    act(() => {
+      vi.advanceTimersByTime(250)
+    })
+    expect(markdownRenderCounter.count).toBe(2)
   })
 })

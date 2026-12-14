@@ -1,7 +1,7 @@
 import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
 import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import {AlertCircle, Bell, Bot, Check, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
+import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
@@ -30,6 +30,8 @@ import {
   Textarea as SnapTextarea,
   cn,
 } from './ui'
+
+const HISTORY_LOAD_THRESHOLD = 80
 
 export interface AgentChatViewProps {
   session: AgentSessionRecord
@@ -123,6 +125,8 @@ function AgentChatViewImpl({
   const composerRef = useRef<AgentComposerHandle | null>(null)
   const prependRef = useRef<{height: number; top: number} | null>(null)
   const atBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
+  const historyRequestRef = useRef(false)
   const [notesPanelOpen, setNotesPanelOpen] = useState(false)
   const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
@@ -167,8 +171,14 @@ function AgentChatViewImpl({
   useEffect(() => {
     if (!historyLoading) {
       prependRef.current = null
+      historyRequestRef.current = false
     }
   }, [historyLoading])
+
+  useEffect(() => {
+    lastScrollTopRef.current = 0
+    historyRequestRef.current = false
+  }, [session.id])
 
   useEffect(() => {
     setVideoReady(false)
@@ -197,6 +207,9 @@ function AgentChatViewImpl({
   }, [backgroundVideo, reducedMotion, videoFailed])
 
   const sessionTitle = session.alias?.trim() || session.title?.trim() || (session.agent === 'codex' ? 'Codex 聊天' : 'Claude 聊天')
+  const selectedModel = session.models?.find((model) => model.value === session.model || model.resolvedModel === session.model)
+  const modelLabel = selectedModel?.displayName || session.model || '默认模型'
+  const modelSelectionDisabled = session.readOnly || session.state !== 'idle' || (session.models?.length ?? 0) === 0
   const activity = workingActivity(session, chat)
   const showVideo = Boolean(backgroundVideo) && !reducedMotion && !videoFailed
 
@@ -205,6 +218,23 @@ function AgentChatViewImpl({
     if (element) {
       element.scrollTop = element.scrollHeight
     }
+  }
+
+  const loadOlderHistory = () => {
+    const element = scrollRef.current
+    if (element) {
+      prependRef.current = {height: element.scrollHeight, top: element.scrollTop}
+    }
+    onLoadOlderHistory()
+  }
+
+  /** 自动加载更早历史；同一页只发起一次请求。 */
+  const requestOlderHistory = () => {
+    if (!historyHasMore || historyLoading || historyRequestRef.current) {
+      return
+    }
+    historyRequestRef.current = true
+    loadOlderHistory()
   }
 
   const handleScroll = () => {
@@ -216,14 +246,20 @@ function AgentChatViewImpl({
     atBottomRef.current = atBottom
     setShowJump(!atBottom)
     setSelectionNote(undefined)
+    const previousScrollTop = lastScrollTopRef.current
+    lastScrollTopRef.current = element.scrollTop
+    // 程序触发的滚动只会让 scrollTop 变大，不会误判为向上翻。
+    if (element.scrollTop <= HISTORY_LOAD_THRESHOLD && element.scrollTop < previousScrollTop) {
+      requestOlderHistory()
+    }
   }
 
-  const loadOlderHistory = () => {
+  const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
     const element = scrollRef.current
-    if (element) {
-      prependRef.current = {height: element.scrollHeight, top: element.scrollTop}
+    if (!element || event.deltaY >= 0 || element.scrollTop > HISTORY_LOAD_THRESHOLD) {
+      return
     }
-    onLoadOlderHistory()
+    requestOlderHistory()
   }
 
   // 鼠标选中时把按钮放在松开位置附近；键盘选中时退回选区位置。
@@ -320,8 +356,33 @@ function AgentChatViewImpl({
         <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
         <div className="min-w-0 flex-1">
           <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
-          <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}{session.model ? ` · ${session.model}` : ''}</span>
+          <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}</span>
         </div>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="切换模型"
+              disabled={modelSelectionDisabled}
+              className="flex max-w-[10rem] items-center gap-1 rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
+            >
+              <span className="truncate">{modelLabel}</span>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0"/>
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="max-w-72">
+            <DropdownMenuRadioGroup value={selectedModel?.value ?? ''} onValueChange={(value) => onSetModel(value)}>
+              {(session.models ?? []).map((model) => (
+                <DropdownMenuRadioItem key={model.value} value={model.value} className="items-start">
+                  <span className="grid min-w-0 gap-0.5">
+                    <span className="truncate">{model.displayName || model.value}</span>
+                    {model.description && <span className="block truncate text-xs font-normal text-snap-muted">{model.description}</span>}
+                  </span>
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -394,6 +455,7 @@ function AgentChatViewImpl({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
         onMouseDown={() => setSelectionNote(undefined)}
         onMouseUp={(event) => {
           const anchor = {x: event.clientX, y: event.clientY}
@@ -408,16 +470,9 @@ function AgentChatViewImpl({
             输入消息开始与 {session.agent === 'codex' ? 'Codex' : 'Claude'} 对话
           </div>
         )}
-        {historyHasMore && (
-          <div className="mb-3 flex justify-center">
-            <button
-              type="button"
-              disabled={historyLoading}
-              onClick={loadOlderHistory}
-              className="rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap disabled:opacity-50"
-            >
-              {historyLoading ? '正在加载更早消息…' : '加载更早消息'}
-            </button>
+        {historyLoading && (
+          <div role="status" className="mb-3 flex justify-center text-xs text-snap-muted">
+            正在加载更早消息…
           </div>
         )}
         <div className="grid min-w-0 gap-3">
@@ -505,7 +560,6 @@ function AgentChatViewImpl({
         externalSessions={externalSessions}
         externalSessionsLoading={externalSessionsLoading}
         externalSessionsError={externalSessionsError}
-        onSetModel={onSetModel}
         onClearChat={onClearChat}
         focusRequest={focusRequest}
       />
@@ -586,7 +640,6 @@ type AgentComposerProps = {
   externalSessions: AgentHistorySummary[]
   externalSessionsLoading: boolean
   externalSessionsError?: string
-  onSetModel(model: string): void
   onClearChat(): void
   focusRequest?: number
 }
@@ -614,7 +667,6 @@ function AgentComposer({
   externalSessions,
   externalSessionsLoading,
   externalSessionsError,
-  onSetModel,
   onClearChat,
   focusRequest = 0,
 }: AgentComposerProps) {
@@ -622,7 +674,6 @@ function AgentComposer({
   const [attachments, setAttachments] = useState<AgentAttachment[]>([])
   const [paletteIndex, setPaletteIndex] = useState(0)
   const [paletteDismissed, setPaletteDismissed] = useState(false)
-  const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const paletteRef = useRef<HTMLDivElement | null>(null)
@@ -685,11 +736,8 @@ function AgentComposer({
       {name: 'resume', description: '恢复历史会话', kind: 'command'},
       {name: 'clear', description: '清空当前对话', kind: 'command'},
     ]
-    if ((session.models?.length ?? 0) > 0) {
-      appCommands.push({name: 'model', description: '切换模型', kind: 'command'})
-    }
     return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
-  }, [session.commands, session.skills, session.models])
+  }, [session.commands, session.skills])
   const slashToken = slashQuery(input)
   const paletteOpen = slashToken !== undefined && !paletteDismissed
   const filteredPalette = slashToken !== undefined && paletteOpen
@@ -793,11 +841,6 @@ function AgentComposer({
       if (name === 'resume') {
         onLoadExternalSessions()
         setResumeDialogOpen(true)
-        setInput('')
-        return
-      }
-      if (name === 'model') {
-        setModelDialogOpen(true)
         setInput('')
         return
       }
@@ -1100,36 +1143,6 @@ function AgentComposer({
         )}
       </div>
 
-      <SnapDialog open={modelDialogOpen} onOpenChange={setModelDialogOpen}>
-        <SnapDialogContent>
-          <SnapDialogHeader>
-            <SnapDialogTitle>切换模型</SnapDialogTitle>
-          </SnapDialogHeader>
-          <div className="grid max-h-80 gap-1 overflow-y-auto">
-            {(session.models ?? []).length === 0 ? <p className="py-3 text-sm text-snap-muted">当前代理没有返回模型列表。</p> : (session.models ?? []).map((model) => {
-              const selected = model.value === session.model || model.resolvedModel === session.model
-              return (
-                <button
-                  key={model.value}
-                  type="button"
-                  onClick={() => {
-                    onSetModel(model.value)
-                    setModelDialogOpen(false)
-                  }}
-                  className={cn('flex items-center gap-2 rounded-snap border px-3 py-2 text-left text-sm', selected ? 'border-snap-cobalt bg-snap-cobalt/10' : 'border-snap-outline hover:bg-snap-surface-2')}
-                >
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-bold text-snap-ink">{model.displayName || model.value}</span>
-                    {model.description && <span className="block truncate text-xs text-snap-muted">{model.description}</span>}
-                  </span>
-                  {selected && <Check className="h-4 w-4 shrink-0 text-snap-cobalt"/>}
-                </button>
-              )
-            })}
-          </div>
-        </SnapDialogContent>
-      </SnapDialog>
-
       <SnapDialog open={resumeDialogOpen} onOpenChange={(open) => {
         setResumeDialogOpen(open)
         if (open) {
@@ -1251,7 +1264,7 @@ function ChatItemViewComponent({
   if (item.kind === 'assistant') {
     return (
       <div className="min-w-0 w-full text-sm" data-testid={`agent-message-${item.id}`}>
-        <Markdown text={item.text ?? ''}/>
+        <StreamingMarkdown text={item.text ?? ''} streaming={item.streaming === true}/>
       </div>
     )
   }
@@ -1678,6 +1691,38 @@ const Markdown = memo(function Markdown({text}: {text: string}) {
   )
 })
 
+/** 流式 Markdown 的最小刷新间隔；按文本长度分档，兼顾流畅度和解析成本。 */
+function streamingMarkdownInterval(length: number): number {
+  if (length < 8 * 1024) {
+    return 100
+  }
+  if (length < 20 * 1024) {
+    return 250
+  }
+  return 500
+}
+
+// 流式期间按长度节流 Markdown 解析；完成时直接使用完整文本，保证最终内容立即生效。
+function StreamingMarkdown({text, streaming}: {text: string; streaming: boolean}) {
+  const [displayText, setDisplayText] = useState(text)
+  const textRef = useRef(text)
+  textRef.current = text
+
+  useEffect(() => {
+    if (!streaming) {
+      setDisplayText(textRef.current)
+      return
+    }
+    let timer = window.setTimeout(function tick() {
+      setDisplayText(textRef.current)
+      timer = window.setTimeout(tick, streamingMarkdownInterval(textRef.current.length))
+    }, streamingMarkdownInterval(textRef.current.length))
+    return () => window.clearTimeout(timer)
+  }, [streaming])
+
+  return <Markdown text={streaming ? displayText : text}/>
+}
+
 function CodeBlock({children}: {children: ReactNode}) {
   const ref = useRef<HTMLPreElement | null>(null)
   return (
@@ -1721,7 +1766,7 @@ function slashQuery(value: string): string | undefined {
 
 /** 判断斜杠命令是否由聊天窗口自己处理，而不是作为消息发给代理。 */
 function isAppLevelCommand(agent: AgentSessionRecord['agent'], name: string): boolean {
-  if (name === 'resume' || name === 'model' || name === 'clear') {
+  if (name === 'resume' || name === 'clear') {
     return true
   }
   return agent === 'codex' && (name === 'new' || name === 'compact' || name === 'stop')

@@ -316,7 +316,6 @@ describe('App confirmation flows', () => {
   })
 
   it('加载更早的历史时使用游标并把旧消息插到时间线顶部', async () => {
-    const user = userEvent.setup()
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
       selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
@@ -333,13 +332,42 @@ describe('App confirmation flows', () => {
     render(<App/>)
 
     expect(await screen.findByText('新的消息')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', {name: '加载更早消息'}))
+    const timeline = await screen.findByTestId('agent-chat-timeline')
+    timeline.scrollTop = 100
+    fireEvent.scroll(timeline)
+    timeline.scrollTop = 20
+    fireEvent.scroll(timeline)
 
     expect(await screen.findByText('更早的消息')).toBeInTheDocument()
     expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledWith('task-1', 'claude', 'ref-current', '50')
   })
 
-  it('清空 Claude 会话后不再显示加载更早消息', async () => {
+  it('停止自动加载没有新消息且游标不前进的历史页', async () => {
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID, _agent, _sessionRef, cursor) => (
+      cursor === '50'
+        ? {items: [], nextCursor: '50', hasMore: true}
+        : {items: [{id: 'u1', kind: 'user', text: '当前消息'}], nextCursor: '50', hasMore: true}
+    ))
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('当前消息')).toBeInTheDocument()
+    fireEvent.wheel(await screen.findByTestId('agent-chat-timeline'), {deltaY: -120})
+    await waitFor(() => expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledWith('task-1', 'claude', 'ref-current', '50'))
+    await waitFor(() => expect(screen.queryByText('正在加载更早消息…')).not.toBeInTheDocument())
+
+    fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
+    expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledTimes(2)
+  })
+
+  it('清空 Claude 会话后不再自动加载更早消息', async () => {
     const user = userEvent.setup()
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
@@ -354,12 +382,15 @@ describe('App confirmation flows', () => {
 
     render(<App/>)
 
-    expect(await screen.findByRole('button', {name: '加载更早消息'})).toBeInTheDocument()
+    const timeline = await screen.findByTestId('agent-chat-timeline')
+    expect(timeline).toBeInTheDocument()
+    expect(screen.queryByText('加载更早消息')).not.toBeInTheDocument()
     const input = screen.getByLabelText('代理聊天输入框')
     await user.type(input, '/clear ')
     await user.keyboard('{Enter}')
 
-    expect(screen.queryByRole('button', {name: '加载更早消息'})).not.toBeInTheDocument()
+    expect(screen.queryByText('正在加载更早消息…')).not.toBeInTheDocument()
+    fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
     expect(bindings.ReadAgentSessionHistory).toHaveBeenCalledTimes(1)
     expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(1)
   })
@@ -1861,9 +1892,35 @@ describe('App confirmation flows', () => {
     const dialog = screen.getByRole('dialog', {name: '新建任务'})
     const form = dialog.querySelector('form')
     expect(form).not.toBeNull()
+    expect(dialog).toHaveClass('flex', 'flex-col', 'overflow-hidden')
+    expect(dialog).not.toHaveClass('overflow-y-auto')
     expect(form).toHaveStyle({display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: '0'})
-    expect(within(dialog).getByTestId('task-dialog-content')).toHaveStyle({overflowY: 'auto', minHeight: '0'})
-    expect(within(dialog).getByRole('button', {name: '创建'})).toBeVisible()
+    const content = within(dialog).getByTestId('task-dialog-content')
+    expect(content).toHaveStyle({overflowY: 'auto', flex: '1 1 auto', minHeight: '0'})
+    expect(content.style.overscrollBehavior).toBe('contain')
+    const title = within(dialog).getByText('新建任务')
+    const create = within(dialog).getByRole('button', {name: '创建'})
+    expect(content.contains(title)).toBe(false)
+    expect(content.contains(create)).toBe(false)
+    expect(title.parentElement).toHaveClass('flex-none')
+    expect(create.parentElement).toHaveClass('flex-none')
+    expect(create).toBeVisible()
+  })
+
+  it('短任务表单不创建额外滚动容器', async () => {
+    const user = userEvent.setup()
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '新建任务'}))
+
+    const dialog = screen.getByRole('dialog', {name: '新建任务'})
+    const content = within(dialog).getByTestId('task-dialog-content')
+    expect(dialog).toHaveClass('overflow-hidden')
+    expect(dialog).not.toHaveClass('overflow-y-auto')
+    expect(content).toHaveStyle({overflowY: 'auto'})
+    expect(content.style.overscrollBehavior).toBe('contain')
+    // jsdom 不计算布局；结构上只有内容区是滚动容器，短内容在浏览器中不会出现滚动条。
+    expect(content.scrollHeight).toBe(content.clientHeight)
   })
 
   it('新建任务随机预选颜色并将其用于创建请求', async () => {
@@ -2175,50 +2232,54 @@ describe('App confirmation flows', () => {
 		))
 	})
 
-	it('新安装展示公司框架默认预设并保存展开后的链映射', async () => {
+	it('新安装展示普通 git 仓默认预设并保存展开后的链映射', async () => {
 		const user = userEvent.setup()
 		const createWorkspace = {id: 'system.lifecycle-chain.create-workspace', name: '创建任务工作目录', commands: [{commandId: 'system.lifecycle.create-workspace', arguments: []}], applicableHooks: ['beforeStart']}
 		const deleteWorkspace = {id: 'system.lifecycle-chain.delete-workspace', name: '删除任务工作目录', commands: [{commandId: 'system.lifecycle.delete-workspace', arguments: []}], applicableHooks: ['postEnd']}
 		const iterationsAI = {id: 'preset.lifecycle-chain.iterations-ai', name: 'iterations-ai', commands: [{commandId: 'system.lifecycle.create-workspace', arguments: []}], applicableHooks: ['beforeStart']}
 		const updateRepositories = {id: 'preset.lifecycle-chain.update-repositories', name: '更新框架仓库', commands: [{commandId: 'system.lifecycle.git-clone', arguments: ['dir=workspaces']}], applicableHooks: ['updateTask']}
+		const gitClone = {id: 'preset.lifecycle-chain.git-clone', name: 'git克隆', commands: [{commandId: 'system.lifecycle.update-default-branch', arguments: []}, {commandId: 'system.lifecycle.create-workspace', arguments: []}, {commandId: 'system.lifecycle.git-clone', arguments: []}], applicableHooks: ['beforeStart']}
+		const gitUpdate = {id: 'preset.lifecycle-chain.git-update', name: '普通git更新', commands: [{commandId: 'system.lifecycle.update-default-branch', arguments: []}, {commandId: 'system.lifecycle.git-clone', arguments: []}], applicableHooks: ['updateTask']}
 		bindings.GetSettings.mockResolvedValue({
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
-			lifecycleChains: [createWorkspace, deleteWorkspace, iterationsAI, updateRepositories],
+			lifecycleChains: [createWorkspace, deleteWorkspace, iterationsAI, updateRepositories, gitClone, gitUpdate],
 			lifecyclePresets: [
 				{id: 'preset.lifecycle-preset.default', name: '默认预设', chains: {beforeStart: createWorkspace.id, postEnd: deleteWorkspace.id}},
 				{id: 'preset.lifecycle-preset.company-framework', name: '公司框架', chains: {beforeStart: iterationsAI.id, postEnd: deleteWorkspace.id, updateTask: updateRepositories.id}},
+				{id: 'preset.lifecycle-preset.git-repository', name: '普通git仓', chains: {beforeStart: gitClone.id, postEnd: deleteWorkspace.id, updateTask: gitUpdate.id}},
 			],
-			defaultLifecyclePresetId: 'preset.lifecycle-preset.company-framework',
+			defaultLifecyclePresetId: 'preset.lifecycle-preset.git-repository',
 		})
 		bindings.CreateTaskWithExtraInfoAndLifecycleChains.mockResolvedValue({
-			id: 'task-company-framework', title: '公司框架任务', description: '', color: '#4f46e5', status: 'pending', createdAt: '2026-08-12T00:00:00Z',
+			id: 'task-git-repository', title: '普通 git 仓任务', description: '', color: '#4f46e5', status: 'pending', createdAt: '2026-08-12T00:00:00Z',
 		})
 		render(<App/>)
 
 		await user.click(await screen.findByRole('button', {name: '设置'}))
 		await user.click(screen.getByRole('tab', {name: '生命周期编排'}))
-		expect(screen.getByLabelText('默认预设')).toHaveTextContent('公司框架')
-		const companyPresetRow = screen.getByLabelText('删除预设 公司框架').parentElement?.parentElement as HTMLElement
-		expect(companyPresetRow).toHaveTextContent('公司框架')
-		expect(companyPresetRow).toHaveTextContent('默认')
-		expect(screen.getAllByText('更新框架仓库').length).toBeGreaterThan(0)
+		expect(screen.getByLabelText('默认预设')).toHaveTextContent('普通git仓')
+		const gitPresetRow = screen.getByLabelText('删除预设 普通git仓').parentElement?.parentElement as HTMLElement
+		expect(gitPresetRow).toHaveTextContent('普通git仓')
+		expect(gitPresetRow).toHaveTextContent('默认')
+		expect(screen.getAllByText('git克隆').length).toBeGreaterThan(0)
+		expect(screen.getAllByText('公司框架').length).toBeGreaterThan(0)
 		await user.click(screen.getByRole('button', {name: '取消'}))
 
 		await user.click(await screen.findByRole('button', {name: '新建任务'}))
-		expect(screen.getByLabelText('命令链预设')).toHaveTextContent('公司框架')
-		expect(screen.getByLabelText('开始前')).toHaveTextContent('iterations-ai')
+		expect(screen.getByLabelText('命令链预设')).toHaveTextContent('普通git仓')
+		expect(screen.getByLabelText('开始前')).toHaveTextContent('git克隆')
 		expect(screen.getByLabelText('开始后')).toHaveTextContent('不执行命令链')
 		expect(screen.getByLabelText('结束前')).toHaveTextContent('不执行命令链')
 		expect(screen.getByLabelText('结束后')).toHaveTextContent('删除任务工作目录')
-		expect(screen.getByLabelText('更新任务后')).toHaveTextContent('更新框架仓库')
-		await user.type(screen.getByRole('textbox', {name: '标题'}), '公司框架任务')
+		expect(screen.getByLabelText('更新任务后')).toHaveTextContent('普通git更新')
+		await user.type(screen.getByRole('textbox', {name: '标题'}), '普通 git 仓任务')
 		await user.click(screen.getByRole('button', {name: '创建'}))
 
 		await waitFor(() => expect(bindings.CreateTaskWithExtraInfoAndLifecycleChains).toHaveBeenCalledWith(
-			'公司框架任务', '', expect.any(String), [], {
-				beforeStart: 'preset.lifecycle-chain.iterations-ai',
+			'普通 git 仓任务', '', expect.any(String), [], {
+				beforeStart: 'preset.lifecycle-chain.git-clone',
 				postEnd: 'system.lifecycle-chain.delete-workspace',
-				updateTask: 'preset.lifecycle-chain.update-repositories',
+				updateTask: 'preset.lifecycle-chain.git-update',
 			},
 		))
 	})

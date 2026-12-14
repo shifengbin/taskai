@@ -107,7 +107,7 @@ describe('agent chat reducer', () => {
       data: {message: 'stream disconnected before completion: sub2: Upstream gateway error (HTTP 500)'},
     })
     expect(state.items[0].text).toContain('上游模型网关')
-    expect(state.items[0].text).toContain('/model')
+    expect(state.items[0].text).toContain('会话标题栏')
   })
 })
 

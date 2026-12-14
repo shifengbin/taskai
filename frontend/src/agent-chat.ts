@@ -538,7 +538,7 @@ function normalizeMode(mode: unknown): AgentChatPermissionMode {
 
 export function agentErrorMessage(agent: AgentKind, message: string): string {
   if (agent === 'codex' && /Upstream gateway error|stream disconnected before completion/i.test(message)) {
-    return `${message}\n\n提示：这是 Codex 上游模型网关返回的错误，不是聊天记录加载失败。可以重新发送，或用 /model 切换到其他模型后再试。`
+    return `${message}\n\n提示：这是 Codex 上游模型网关返回的错误，不是聊天记录加载失败。可以重新发送，或在会话标题栏切换模型后再试。`
   }
   return message
 }

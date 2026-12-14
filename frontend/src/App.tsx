@@ -1593,6 +1593,13 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       : current)
     try {
       const page = await api.readAgentSessionHistory(session.taskId, session.agent, session.sessionRef, currentPage.cursor)
+      // 没有新消息且游标没有前进时停止继续自动加载，避免重复请求同一页。
+      if (page.items.length === 0 && page.nextCursor === currentPage.cursor) {
+        setAgentHistoryPages((current) => current[session.id]
+          ? {...current, [session.id]: {...current[session.id], hasMore: false, loading: false}}
+          : current)
+        return
+      }
       setAgentChatStates((current) => {
         const chat = current[session.id] ?? createAgentChatState()
         const existing = new Set(chat.items.map((item) => item.id))
@@ -2305,12 +2312,12 @@ const closeTerminal = async (terminal: TerminalRecord) => {
       </div>
 
       <SnapDialog open={taskDialogOpen} onOpenChange={(open) => { if (!open) closeTaskDialog() }}>
-        <SnapDialogContent className="max-w-xl snap-no-scrollbar">
+        <SnapDialogContent className="flex max-w-xl flex-col overflow-hidden snap-no-scrollbar">
           <form onSubmit={saveTask} style={{display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0}}>
-            <SnapDialogHeader>
+            <SnapDialogHeader className="flex-none">
               <SnapDialogTitle>{editingTask ? '编辑任务' : '新建任务'}</SnapDialogTitle>
             </SnapDialogHeader>
-            <div data-testid="task-dialog-content" className="grid gap-4 px-1" style={{overflowY: 'auto', minHeight: 0}}>
+            <div data-testid="task-dialog-content" className="grid gap-4 px-1" style={{overflowY: 'auto', overscrollBehavior: 'contain', flex: '1 1 auto', minHeight: 0}}>
                 <Field label="标题"><Input autoFocus required value={draftTitle} onChange={(event) => setDraftTitle(event.target.value)}/></Field>
                 <Field label="任务描述"><Textarea rows={3} value={draftDescription} onChange={(event) => setDraftDescription(event.target.value)}/></Field>
 			<TaskTemplateFieldsEditor
@@ -2356,7 +2363,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 				disabled={editingTask?.status !== undefined && editingTask.status !== 'pending'}
 			/>
               </div>
-            <SnapDialogFooter>
+            <SnapDialogFooter className="flex-none">
               <SnapButton variant="ghost" onClick={closeTaskDialog}>取消</SnapButton>
               <SnapButton type="submit" variant="primary">{editingTask ? '保存' : '创建'}</SnapButton>
             </SnapDialogFooter>
