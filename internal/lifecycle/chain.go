@@ -249,6 +249,12 @@ func copyTaskForCommandChain(current task.Task) task.Task {
 	return copy
 }
 
+// PrepareGitCloneRepositoryTarget 校验并创建任务工作目录内的 Git 克隆目标。
+// 仅供桌面端手动克隆复用生命周期命令的目录边界检查。
+func PrepareGitCloneRepositoryTarget(workspacePath, directory string) (string, error) {
+	return prepareGitCloneRepositoryTarget(workspacePath, directory)
+}
+
 func prepareGitCloneRepositoryTarget(workspacePath, directory string) (string, error) {
 	workspacePath = strings.TrimSpace(workspacePath)
 	if workspacePath == "" {

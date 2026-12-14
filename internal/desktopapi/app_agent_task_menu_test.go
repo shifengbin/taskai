@@ -1,10 +1,9 @@
-package main
+package desktopapi
 
 import (
 	"errors"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -151,37 +150,28 @@ func TestExecuteDetectedAgentTaskMenuRejectsChatItemsAsTerminalCommands(t *testi
 }
 
 func TestGetSettingsWaitsForStartupAgentMenuSynchronization(t *testing.T) {
-	app := newApp(t.TempDir())
-	app.startupReady = make(chan struct{})
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
+	app := NewApp(t.TempDir(), Options{})
 	app.agentMenuSynchronizer = func(settings.DetectedAgentCommands) (settings.Settings, bool, error) {
-		once.Do(func() { close(started) })
-		<-release
 		data, err := app.repository.Load()
 		return data.Settings, false, err
 	}
 
-	startupDone := make(chan struct{})
-	go func() {
-		app.startup(nil)
-		close(startupDone)
-	}()
-	<-started
-
 	settingsResult := make(chan error, 1)
+	ready := make(chan struct{})
 	go func() {
+		close(ready)
 		_, err := app.GetSettings()
 		settingsResult <- err
 	}()
+	<-ready
+	// 启动同步尚未开始时，GetSettings 不应返回启动前的旧设置。
 	select {
 	case err := <-settingsResult:
 		t.Fatalf("启动同步完成前 GetSettings() 提前返回: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(release)
+	go app.startup(nil)
 	select {
 	case err := <-settingsResult:
 		if err != nil {
@@ -190,16 +180,10 @@ func TestGetSettingsWaitsForStartupAgentMenuSynchronization(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("启动同步完成后 GetSettings() 未返回")
 	}
-	select {
-	case <-startupDone:
-	case <-time.After(time.Second):
-		t.Fatal("startup() 未返回")
-	}
 }
 
 func TestSaveSettingsWaitsForStartupAgentMenuSynchronization(t *testing.T) {
-	app := newApp(t.TempDir())
-	app.startupReady = make(chan struct{})
+	app := NewApp(t.TempDir(), Options{})
 	started := make(chan struct{})
 	release := make(chan struct{})
 	app.agentMenuSynchronizer = func(settings.DetectedAgentCommands) (settings.Settings, bool, error) {

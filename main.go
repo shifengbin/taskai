@@ -8,6 +8,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
+
+	"taskai/internal/desktopapi"
 )
 
 //go:embed all:frontend/dist
@@ -42,7 +44,7 @@ func applicationOptions(app *App, dataDirectory string) *options.App {
 		Height: 768,
 		AssetServer: &assetserver.Options{
 			Assets:  assets,
-			Handler: newAgentChatBackgroundHandler(dataDirectory),
+			Handler: desktopapi.NewAgentChatBackgroundHandler(dataDirectory),
 		},
 		BackgroundColour: &options.RGBA{R: 248, G: 250, B: 252, A: 1},
 		SingleInstanceLock: &options.SingleInstanceLock{

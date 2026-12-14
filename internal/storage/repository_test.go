@@ -13,7 +13,7 @@ import (
 	"taskai/internal/task"
 )
 
-func TestRepositorySeedsCompanyFrameworkForNewInstallation(t *testing.T) {
+func TestRepositorySeedsGitRepositoryForNewInstallation(t *testing.T) {
 	dataPath := filepath.Join(t.TempDir(), "state.json")
 	repository := New(dataPath, settings.Default(t.TempDir()))
 
@@ -21,13 +21,13 @@ func TestRepositorySeedsCompanyFrameworkForNewInstallation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	assertCompanyFrameworkDefaults(t, data.Settings)
+	assertGitRepositoryDefaults(t, data.Settings)
 
 	reloaded, err := New(dataPath, settings.Default(t.TempDir())).Load()
 	if err != nil {
 		t.Fatalf("第二次 Load() error = %v", err)
 	}
-	assertCompanyFrameworkDefaults(t, reloaded.Settings)
+	assertGitRepositoryDefaults(t, reloaded.Settings)
 }
 
 func TestRepositoryPreservesExistingLifecycleDefaults(t *testing.T) {
@@ -64,24 +64,42 @@ func TestRepositoryPreservesExistingLifecycleDefaults(t *testing.T) {
 	if lifecyclePresetIndex(data.Settings.LifecyclePresets, settings.CompanyFrameworkLifecyclePresetID) >= 0 {
 		t.Fatalf("已有设置被补入公司框架: %#v", data.Settings.LifecyclePresets)
 	}
+	if lifecyclePresetIndex(data.Settings.LifecyclePresets, settings.GitRepositoryLifecyclePresetID) >= 0 {
+		t.Fatalf("已有设置被补入普通git仓: %#v", data.Settings.LifecyclePresets)
+	}
 }
 
-func assertCompanyFrameworkDefaults(t *testing.T, current settings.Settings) {
+func assertGitRepositoryDefaults(t *testing.T, current settings.Settings) {
 	t.Helper()
-	if current.DefaultLifecyclePresetID != settings.CompanyFrameworkLifecyclePresetID || len(current.LifecyclePresets) != 2 {
+	if current.DefaultLifecyclePresetID != settings.GitRepositoryLifecyclePresetID || len(current.LifecyclePresets) != 3 {
 		t.Fatalf("新安装预设 = %#v，默认 = %q", current.LifecyclePresets, current.DefaultLifecyclePresetID)
+	}
+	gitIndex := lifecyclePresetIndex(current.LifecyclePresets, settings.GitRepositoryLifecyclePresetID)
+	if gitIndex < 0 {
+		t.Fatalf("新安装缺少普通git仓: %#v", current.LifecyclePresets)
+	}
+	wantGitChains := map[task.LifecycleHook]string{
+		task.LifecycleHookBeforeStart: settings.LifecycleChainGitCloneID,
+		task.LifecycleHookPostEnd:     settings.LifecycleChainDeleteWorkspaceID,
+		task.LifecycleHookUpdateTask:  settings.LifecycleChainGitUpdateID,
+	}
+	if !reflect.DeepEqual(current.LifecyclePresets[gitIndex].Chains, wantGitChains) {
+		t.Fatalf("普通git仓映射 = %#v，期望 %#v", current.LifecyclePresets[gitIndex].Chains, wantGitChains)
 	}
 	companyIndex := lifecyclePresetIndex(current.LifecyclePresets, settings.CompanyFrameworkLifecyclePresetID)
 	if companyIndex < 0 {
 		t.Fatalf("新安装缺少公司框架: %#v", current.LifecyclePresets)
 	}
-	wantChains := map[task.LifecycleHook]string{
+	wantCompanyChains := map[task.LifecycleHook]string{
 		task.LifecycleHookBeforeStart: settings.LifecycleChainIterationsAIID,
 		task.LifecycleHookPostEnd:     settings.LifecycleChainDeleteWorkspaceID,
 		task.LifecycleHookUpdateTask:  settings.LifecycleChainUpdateRepositoriesID,
 	}
-	if !reflect.DeepEqual(current.LifecyclePresets[companyIndex].Chains, wantChains) {
-		t.Fatalf("公司框架映射 = %#v，期望 %#v", current.LifecyclePresets[companyIndex].Chains, wantChains)
+	if !reflect.DeepEqual(current.LifecyclePresets[companyIndex].Chains, wantCompanyChains) {
+		t.Fatalf("公司框架映射 = %#v，期望 %#v", current.LifecyclePresets[companyIndex].Chains, wantCompanyChains)
+	}
+	if lifecycleCommandChainIndex(current.LifecycleChains, settings.LifecycleChainGitCloneID) < 0 || lifecycleCommandChainIndex(current.LifecycleChains, settings.LifecycleChainGitUpdateID) < 0 {
+		t.Fatalf("新安装缺少普通 Git 仓库命令链 = %#v", current.LifecycleChains)
 	}
 	updateIndex := lifecycleCommandChainIndex(current.LifecycleChains, settings.LifecycleChainUpdateRepositoriesID)
 	if updateIndex < 0 || current.LifecycleChains[updateIndex].Name != "更新框架仓库" {
@@ -1974,7 +1992,7 @@ func TestRepositoryManagesLifecyclePresets(t *testing.T) {
 		t.Fatalf("ListLifecyclePresets() error = %v", err)
 	}
 	presetIndex := lifecyclePresetIndex(listed, preset.ID)
-	if len(listed) != 3 || presetIndex < 0 || listed[presetIndex].Chains[task.LifecycleHookPostStart] != chain.ID {
+	if len(listed) != 4 || presetIndex < 0 || listed[presetIndex].Chains[task.LifecycleHookPostStart] != chain.ID {
 		t.Fatalf("列出的预设 = %#v", listed)
 	}
 	copy, err := repository.CopyLifecyclePreset(preset.ID)
@@ -2020,7 +2038,7 @@ func TestRepositoryManagesLifecyclePresets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if loaded.Settings.DefaultLifecyclePresetID != "" || len(loaded.Settings.LifecyclePresets) != 3 {
+	if loaded.Settings.DefaultLifecyclePresetID != "" || len(loaded.Settings.LifecyclePresets) != 4 {
 		t.Fatalf("删除默认预设后的设置 = %#v", loaded.Settings)
 	}
 	if got := loaded.Tasks[0].LifecycleChains; !reflect.DeepEqual(got, map[task.LifecycleHook]string{task.LifecycleHookPostStart: chain.ID}) {

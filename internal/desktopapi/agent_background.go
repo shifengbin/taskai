@@ -1,4 +1,4 @@
-package main
+package desktopapi
 
 import (
 	"crypto/sha256"
@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const (
@@ -38,10 +36,7 @@ var agentChatBackgroundContentTypes = map[string]string{
 
 // SelectAgentChatBackground 打开背景选择框，复制图片或视频并返回受管理的文件名。
 func (app *App) SelectAgentChatBackground() (string, error) {
-	path, err := runtime.OpenFileDialog(app.applicationContext(), runtime.OpenDialogOptions{
-		Title:   "选择聊天代理背景图片或视频",
-		Filters: []runtime.FileFilter{{DisplayName: "图片或视频", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm"}},
-	})
+	path, err := app.selectBackgroundFile(app.applicationContext())
 	if err != nil {
 		return "", err
 	}
@@ -49,6 +44,11 @@ func (app *App) SelectAgentChatBackground() (string, error) {
 		return "", nil
 	}
 	return app.storeAgentChatBackground(path)
+}
+
+// StoreAgentChatBackground 接收界面已经选好的文件路径，按内容哈希复制并返回受管理的文件名。
+func (app *App) StoreAgentChatBackground(source string) (string, error) {
+	return app.storeAgentChatBackground(source)
 }
 
 // storeAgentChatBackground 识别图片或视频格式，按内容哈希复制到应用数据目录，不限制文件大小。
@@ -179,6 +179,11 @@ func (app *App) startAgentChatBackgroundServer() (string, error) {
 // GetAgentChatBackgroundBaseURL 返回本机背景媒体服务地址。
 func (app *App) GetAgentChatBackgroundBaseURL() (string, error) {
 	return app.startAgentChatBackgroundServer()
+}
+
+// NewAgentChatBackgroundHandler 从应用数据目录流式提供背景图片或视频。
+func NewAgentChatBackgroundHandler(dataDirectory string) http.Handler {
+	return newAgentChatBackgroundHandler(dataDirectory)
 }
 
 // newAgentChatBackgroundHandler 从应用数据目录流式提供背景图片或视频。

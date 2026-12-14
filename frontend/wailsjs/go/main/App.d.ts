@@ -9,7 +9,7 @@ import {application} from '../models';
 import {gitlab} from '../models';
 import {updater} from '../models';
 import {storage} from '../models';
-import {main} from '../models';
+import {desktopapi} from '../models';
 import {quickinput} from '../models';
 import {fonts} from '../models';
 
@@ -22,6 +22,8 @@ export function AnswerAgentQuestion(arg1:string,arg2:string,arg3:string,arg4:Arr
 export function CheckAgentAttachmentPaths(arg1:Array<string>):Promise<Array<agent.AttachmentPathCheck>>;
 
 export function ClearSelectedTerminal():Promise<void>;
+
+export function CloneTaskGitRepository(arg1:string,arg2:string,arg3:string):Promise<repositorygit.Repository>;
 
 export function CloseAgentChat(arg1:string,arg2:string):Promise<void>;
 
@@ -101,7 +103,7 @@ export function ListExtraInfoTemplates():Promise<Array<task.ExtraInfoTemplate>>;
 
 export function ListExtraInfos():Promise<Array<task.ExtraInfo>>;
 
-export function ListGitLabProjects(arg1:string,arg2:string,arg3:string):Promise<main.GitLabProjectListResult>;
+export function ListGitLabProjects(arg1:string,arg2:string,arg3:string):Promise<desktopapi.GitLabProjectListResult>;
 
 export function ListLifecycleCommandChains():Promise<Array<settings.LifecycleCommandChain>>;
 
@@ -190,6 +192,8 @@ export function StartTask(arg1:string):Promise<task.Task>;
 export function StartUpdateDownload():Promise<void>;
 
 export function SteerAgentMessage(arg1:string,arg2:string,arg3:Array<agent.InputPart>):Promise<void>;
+
+export function StoreAgentChatBackground(arg1:string):Promise<string>;
 
 export function SyncTaskGitRepository(arg1:string,arg2:string):Promise<repositorygit.Repository>;
 

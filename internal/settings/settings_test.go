@@ -352,14 +352,20 @@ func TestDefaultIncludesLifecycleDirectoryCommandsAndChains(t *testing.T) {
 		t.Fatalf("内置命令链适用范围 = %#v", current.LifecycleChains)
 	}
 	defaultChains := current.DefaultLifecyclePresetChains()
-	if got := defaultChains[LifecycleHookBeforeStart]; got != LifecycleChainIterationsAIID {
-		t.Fatalf("beforeStart 默认链 = %q，期望 %q", got, LifecycleChainIterationsAIID)
+	if got := defaultChains[LifecycleHookBeforeStart]; got != LifecycleChainGitCloneID {
+		t.Fatalf("beforeStart 默认链 = %q，期望 %q", got, LifecycleChainGitCloneID)
 	}
 	if got := defaultChains[LifecycleHookPostEnd]; got != LifecycleChainDeleteWorkspaceID {
 		t.Fatalf("postEnd 默认链 = %q，期望 %q", got, LifecycleChainDeleteWorkspaceID)
 	}
-	if got := defaultChains[LifecycleHookUpdateTask]; got != LifecycleChainUpdateRepositoriesID {
-		t.Fatalf("updateTask 默认链 = %q，期望 %q", got, LifecycleChainUpdateRepositoriesID)
+	if got := defaultChains[LifecycleHookUpdateTask]; got != LifecycleChainGitUpdateID {
+		t.Fatalf("updateTask 默认链 = %q，期望 %q", got, LifecycleChainGitUpdateID)
+	}
+	if chain := lifecycleChainByID(current.LifecycleChains, LifecycleChainGitCloneID); chain == nil || chain.Name != "git克隆" {
+		t.Fatalf("缺少 git克隆 预置链: %#v", current.LifecycleChains)
+	}
+	if chain := lifecycleChainByID(current.LifecycleChains, LifecycleChainGitUpdateID); chain == nil || chain.Name != "普通git更新" {
+		t.Fatalf("缺少 普通git更新 预置链: %#v", current.LifecycleChains)
 	}
 	if got := lifecycleCommandByID(current.LifecycleCommands, LifecycleCommandCreateWorkspaceID).ChainArgumentMode; got != LifecycleCommandChainArgumentModeDisabled {
 		t.Fatalf("创建工作目录命令的链级参数模式 = %q，期望禁止", got)
@@ -404,7 +410,7 @@ func TestDefaultIncludesLifecyclePreset(t *testing.T) {
 		},
 	}
 	companyPreset := LifecyclePreset{
-		ID:   "preset.lifecycle-preset.company-framework",
+		ID:   CompanyFrameworkLifecyclePresetID,
 		Name: "公司框架",
 		Chains: map[task.LifecycleHook]string{
 			LifecycleHookBeforeStart: LifecycleChainIterationsAIID,
@@ -412,20 +418,42 @@ func TestDefaultIncludesLifecyclePreset(t *testing.T) {
 			LifecycleHookUpdateTask:  LifecycleChainUpdateRepositoriesID,
 		},
 	}
-
-	if current.DefaultLifecyclePresetID != companyPreset.ID {
-		t.Fatalf("默认生命周期预设 ID = %q，期望 %q", current.DefaultLifecyclePresetID, companyPreset.ID)
+	gitPreset := LifecyclePreset{
+		ID:   GitRepositoryLifecyclePresetID,
+		Name: "普通git仓",
+		Chains: map[task.LifecycleHook]string{
+			LifecycleHookBeforeStart: LifecycleChainGitCloneID,
+			LifecycleHookPostEnd:     LifecycleChainDeleteWorkspaceID,
+			LifecycleHookUpdateTask:  LifecycleChainGitUpdateID,
+		},
 	}
-	if want := []LifecyclePreset{basicPreset, companyPreset}; !reflect.DeepEqual(current.LifecyclePresets, want) {
+
+	if current.DefaultLifecyclePresetID != gitPreset.ID {
+		t.Fatalf("默认生命周期预设 ID = %q，期望 %q", current.DefaultLifecyclePresetID, gitPreset.ID)
+	}
+	if want := []LifecyclePreset{basicPreset, companyPreset, gitPreset}; !reflect.DeepEqual(current.LifecyclePresets, want) {
 		t.Fatalf("默认生命周期预设 = %#v，期望 %#v", current.LifecyclePresets, want)
 	}
-	if got := current.DefaultLifecyclePresetChains(); !reflect.DeepEqual(got, companyPreset.Chains) {
-		t.Fatalf("默认生命周期预设映射 = %#v，期望 %#v", got, companyPreset.Chains)
+	if got := current.DefaultLifecyclePresetChains(); !reflect.DeepEqual(got, gitPreset.Chains) {
+		t.Fatalf("默认生命周期预设映射 = %#v，期望 %#v", got, gitPreset.Chains)
 	}
 	got := current.DefaultLifecyclePresetChains()
 	got[LifecycleHookBeforeStart] = "changed"
-	if current.LifecyclePresets[1].Chains[LifecycleHookBeforeStart] != LifecycleChainIterationsAIID {
-		t.Fatalf("默认生命周期预设映射必须返回副本: %#v", current.LifecyclePresets[1].Chains)
+	if current.LifecyclePresets[2].Chains[LifecycleHookBeforeStart] != LifecycleChainGitCloneID {
+		t.Fatalf("默认生命周期预设映射必须返回副本: %#v", current.LifecyclePresets[2].Chains)
+	}
+}
+
+func TestLegacyLifecycleDefaultsExcludeGitRepositoryAdditions(t *testing.T) {
+	for _, chain := range DefaultLifecycleChains() {
+		if chain.ID == LifecycleChainGitCloneID || chain.ID == LifecycleChainGitUpdateID {
+			t.Fatalf("旧数据迁移默认链不应包含 %q", chain.ID)
+		}
+	}
+	for _, preset := range DefaultLifecyclePresets() {
+		if preset.ID == GitRepositoryLifecyclePresetID {
+			t.Fatalf("旧数据迁移默认预设不应包含 %q", preset.ID)
+		}
 	}
 }
 
@@ -592,9 +620,36 @@ func TestDefaultSeedsDefaultBranchTemplateAndRepositoryPresetChains(t *testing.T
 	if !found || !reflect.DeepEqual(syncChain.Commands, []LifecycleCommandReference{{CommandID: LifecycleCommandSyncDirectoryLinksID, Arguments: []string{}}}) || !reflect.DeepEqual(syncChain.ApplicableHooks, []LifecycleHook{LifecycleHookBeforeStart, LifecycleHookPostStart, LifecycleHookUpdateTask}) {
 		t.Fatalf("同步专用链 = %#v", syncChain)
 	}
+	gitCloneChain, found := chains[LifecycleChainGitCloneID]
+	if !found {
+		t.Fatalf("缺少 git克隆 预置链: %#v", current.LifecycleChains)
+	}
+	if gitCloneChain.Name != "git克隆" || !reflect.DeepEqual(gitCloneChain.ApplicableHooks, []LifecycleHook{LifecycleHookBeforeStart}) {
+		t.Fatalf("git克隆 链范围 = %#v", gitCloneChain)
+	}
+	if want := []LifecycleCommandReference{
+		{CommandID: LifecycleCommandUpdateDefaultBranchID, Arguments: []string{}},
+		{CommandID: LifecycleCommandCreateWorkspaceID, Arguments: []string{}},
+		{CommandID: LifecycleCommandGitCloneID, Arguments: []string{}},
+	}; !reflect.DeepEqual(gitCloneChain.Commands, want) {
+		t.Fatalf("git克隆 命令 = %#v，期望 %#v", gitCloneChain.Commands, want)
+	}
+	gitUpdateChain, found := chains[LifecycleChainGitUpdateID]
+	if !found {
+		t.Fatalf("缺少 普通git更新 预置链: %#v", current.LifecycleChains)
+	}
+	if gitUpdateChain.Name != "普通git更新" || !reflect.DeepEqual(gitUpdateChain.ApplicableHooks, []LifecycleHook{LifecycleHookUpdateTask}) {
+		t.Fatalf("普通git更新 链范围 = %#v", gitUpdateChain)
+	}
+	if want := []LifecycleCommandReference{
+		{CommandID: LifecycleCommandUpdateDefaultBranchID, Arguments: []string{}},
+		{CommandID: LifecycleCommandGitCloneID, Arguments: []string{}},
+	}; !reflect.DeepEqual(gitUpdateChain.Commands, want) {
+		t.Fatalf("普通git更新 命令 = %#v，期望 %#v", gitUpdateChain.Commands, want)
+	}
 	defaultChains := current.DefaultLifecyclePresetChains()
-	if defaultChains[LifecycleHookBeforeStart] != LifecycleChainIterationsAIID || defaultChains[LifecycleHookPostEnd] != LifecycleChainDeleteWorkspaceID || defaultChains[LifecycleHookUpdateTask] != LifecycleChainUpdateRepositoriesID || defaultChains[LifecycleHookPostStart] != "" || defaultChains[LifecycleHookBeforeEnd] != "" {
-		t.Fatalf("公司框架默认映射 = %#v", defaultChains)
+	if defaultChains[LifecycleHookBeforeStart] != LifecycleChainGitCloneID || defaultChains[LifecycleHookPostEnd] != LifecycleChainDeleteWorkspaceID || defaultChains[LifecycleHookUpdateTask] != LifecycleChainGitUpdateID || defaultChains[LifecycleHookPostStart] != "" || defaultChains[LifecycleHookBeforeEnd] != "" {
+		t.Fatalf("普通git仓默认映射 = %#v", defaultChains)
 	}
 	createWorkspace := lifecycleCommandByID(current.LifecycleCommands, LifecycleCommandCreateWorkspaceID)
 	if createWorkspace == nil || !reflect.DeepEqual(createWorkspace.ApplicableHooks, []LifecycleHook{LifecycleHookBeforeStart, LifecycleHookPostStart}) {

@@ -1,4 +1,4 @@
-package main
+package desktopapi
 
 import (
 	"bytes"
@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"taskai/internal/agent"
 	"taskai/internal/appdata"
@@ -41,10 +39,25 @@ type updateService interface {
 	Download(context.Context) error
 }
 
+// Options 是界面侧注入的能力。无界面环境可以不提供，服务会返回明确的错误。
+type Options struct {
+	Version                string
+	EventPublisher         func(name string, payload any)
+	SelectDirectory        func(context.Context) (string, error)
+	SelectAgentAttachments func(context.Context) ([]string, error)
+	SelectBackgroundFile   func(context.Context) (string, error)
+	WindowMaximise         func(context.Context)
+	WindowIsMaximised      func(context.Context) bool
+	PrepareStartup         func()
+	NewUpdater             func(dataDirectory, version string, publish func(updater.State)) (updateService, updater.Launcher)
+}
+
 type App struct {
 	mu                 sync.RWMutex
 	ctx                context.Context
 	dataDirectory      string
+	version            string
+	eventPublisher     func(name string, payload any)
 	backgroundServerMu sync.Mutex
 	backgroundServer   *http.Server
 	backgroundBaseURL  string
@@ -64,6 +77,7 @@ type App struct {
 	directoryOpener         func(string) error
 	directorySelector       func(context.Context) (string, error)
 	agentAttachmentSelector func(context.Context) ([]string, error)
+	selectBackgroundFile    func(context.Context) (string, error)
 	homeDirectory           func() (string, error)
 	commandRunner           func(string, string, string, []string, []string) error
 	commandStarter          func(string, string, string, []string, []string) (commandWaiter, error)
@@ -74,6 +88,8 @@ type App struct {
 	repositoryGitService    *repositorygit.Service
 	windowMaximise          func(context.Context)
 	windowIsMaximised       func(context.Context) bool
+	prepareStartup          func()
+	newUpdater              func(dataDirectory, version string, publish func(updater.State)) (updateService, updater.Launcher)
 	agentCommandDetector    func() settings.DetectedAgentCommands
 	agentMenuSynchronizer   func(settings.DetectedAgentCommands) (settings.Settings, bool, error)
 	startupErrorPublisher   func(string)
@@ -128,34 +144,76 @@ type GitLabProjectListResult struct {
 	UsesPlainHTTP bool             `json:"usesPlainHttp"`
 }
 
-func NewApp() *App {
-	app := newApp(defaultDataDirectory())
-	app.startupReady = make(chan struct{})
-	return app
-}
+// appVersion 是测试和默认构造使用的版本号；正式 Wails 适配层会传入自己的版本。
+var appVersion = "v0.0.0-dev"
 
-func newApp(dataDirectory string) *App {
+// NewApp 创建界面无关的应用服务。界面侧能力通过 Options 注入。
+func NewApp(dataDirectory string, options Options) *App {
 	defaults := settings.Default(dataDirectory)
 	repository := storage.New(filepath.Join(dataDirectory, "tasks.json"), defaults)
+	version := strings.TrimSpace(options.Version)
+	if version == "" {
+		version = appVersion
+	}
+	eventPublisher := options.EventPublisher
+	if eventPublisher == nil {
+		eventPublisher = func(string, any) {}
+	}
+	selectDirectory := options.SelectDirectory
+	if selectDirectory == nil {
+		selectDirectory = func(context.Context) (string, error) {
+			return "", fmt.Errorf("当前环境不支持选择目录")
+		}
+	}
+	selectAttachments := options.SelectAgentAttachments
+	if selectAttachments == nil {
+		selectAttachments = func(context.Context) ([]string, error) {
+			return nil, fmt.Errorf("当前环境不支持选择附件")
+		}
+	}
+	selectBackground := options.SelectBackgroundFile
+	if selectBackground == nil {
+		selectBackground = func(context.Context) (string, error) {
+			return "", fmt.Errorf("当前环境不支持选择背景文件")
+		}
+	}
+	windowMaximise := options.WindowMaximise
+	if windowMaximise == nil {
+		windowMaximise = func(context.Context) {}
+	}
+	windowIsMaximised := options.WindowIsMaximised
+	if windowIsMaximised == nil {
+		windowIsMaximised = func(context.Context) bool { return false }
+	}
+	prepareStartup := options.PrepareStartup
+	if prepareStartup == nil {
+		prepareStartup = func() {}
+	}
+	newUpdater := options.NewUpdater
+	if newUpdater == nil {
+		newUpdater = newApplicationUpdater
+	}
 	app := &App{
-		dataDirectory:   dataDirectory,
-		repository:      repository,
-		directoryOpener: openDirectory,
-		directorySelector: func(ctx context.Context) (string, error) {
-			return runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{Title: "选择任务目录"})
-		},
-		agentAttachmentSelector: func(ctx context.Context) ([]string, error) {
-			return runtime.OpenMultipleFilesDialog(ctx, runtime.OpenDialogOptions{Title: "选择代理聊天附件"})
-		},
-		homeDirectory:     os.UserHomeDir,
-		commandRunner:     runTaskCommand,
-		commandStarter:    startTaskCommand,
-		scriptRunner:      runTaskScript,
-		scriptStarter:     startTaskScript,
-		endingTasks:       make(map[string]bool),
-		lifecycleTaskMux:  make(map[string]*sync.Mutex),
-		windowMaximise:    runtime.WindowMaximise,
-		windowIsMaximised: runtime.WindowIsMaximised,
+		dataDirectory:           dataDirectory,
+		version:                 version,
+		eventPublisher:          eventPublisher,
+		repository:              repository,
+		startupReady:            make(chan struct{}),
+		directoryOpener:         openDirectory,
+		directorySelector:       selectDirectory,
+		agentAttachmentSelector: selectAttachments,
+		selectBackgroundFile:    selectBackground,
+		homeDirectory:           os.UserHomeDir,
+		commandRunner:           runTaskCommand,
+		commandStarter:          startTaskCommand,
+		scriptRunner:            runTaskScript,
+		scriptStarter:           startTaskScript,
+		endingTasks:             make(map[string]bool),
+		lifecycleTaskMux:        make(map[string]*sync.Mutex),
+		windowMaximise:          windowMaximise,
+		windowIsMaximised:       windowIsMaximised,
+		prepareStartup:          prepareStartup,
+		newUpdater:              newUpdater,
 	}
 	app.realtime = realtime.New(realtime.Options{Publish: app.publishRealtimeStatusEvent})
 	app.statusHTTP = realtime.NewHTTPServer(realtime.HTTPServerOptions{
@@ -177,7 +235,15 @@ func newApp(dataDirectory string) *App {
 	app.gitLabDefaultsSaver = repository.SaveGitLabImportDefaults
 	app.startupErrorPublisher = app.publishRealtimeStatusError
 	app.updateStatePublisher = app.emitUpdateStateEvent
-	app.updaterService, app.updateLauncher = newApplicationUpdater(dataDirectory, app.publishUpdateStateEvent)
+	app.updaterService, app.updateLauncher = app.newUpdater(dataDirectory, app.version, app.publishUpdateStateEvent)
+	return app
+}
+
+// newApp 保留给测试和默认构造使用。
+func newApp(dataDirectory string) *App {
+	app := NewApp(dataDirectory, Options{})
+	// 测试不运行 Wails 启动流程，关闭启动同步等待，避免 GetSettings/SaveSettings 阻塞。
+	app.startupReady = nil
 	return app
 }
 
@@ -187,7 +253,7 @@ func defaultDataDirectory() string {
 
 func (app *App) startup(ctx context.Context) {
 	defer app.signalStartupReady()
-	waitForUserCommandPath(userShellPathWaitTimeout)
+	app.prepareStartup()
 	agent.CleanupStaleAttachmentDirectories()
 	app.mu.Lock()
 	app.ctx = ctx
@@ -245,7 +311,7 @@ func (app *App) shutdown(context.Context) {
 
 func (app *App) GetUpdateState() updater.State {
 	if app.updaterService == nil {
-		return updater.State{Status: updater.StatusIdle, CurrentVersion: appVersion}
+		return updater.State{Status: updater.StatusIdle, CurrentVersion: app.version}
 	}
 	return app.updaterService.State()
 }
@@ -288,6 +354,28 @@ func (app *App) applicationContext() context.Context {
 	return context.Background()
 }
 
+// publishEvent 把事件交给界面适配层；没有适配层时静默丢弃。
+func (app *App) publishEvent(name string, payload any) {
+	if app.eventPublisher != nil {
+		app.eventPublisher(name, payload)
+	}
+}
+
+// RunStartup 启动应用服务，供 Wails 适配层和无界面服务调用。
+func RunStartup(app *App, ctx context.Context) {
+	app.startup(ctx)
+}
+
+// RunShutdown 停止应用服务。
+func RunShutdown(app *App, ctx context.Context) {
+	app.shutdown(ctx)
+}
+
+// ShouldClose 处理窗口关闭请求，返回 true 表示暂不关闭。
+func ShouldClose(app *App, ctx context.Context) bool {
+	return app.beforeClose(ctx)
+}
+
 func (app *App) publishUpdateStateEvent(state updater.State) {
 	if app.updateStatePublisher != nil {
 		app.updateStatePublisher(state)
@@ -299,7 +387,7 @@ func (app *App) emitUpdateStateEvent(state updater.State) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "updater:state-changed", state)
+		app.publishEvent("updater:state-changed", state)
 	}
 }
 
@@ -313,7 +401,7 @@ func (app *App) beforeClose(ctx context.Context) bool {
 	if allowClose || !app.HasRunningTasks() {
 		return false
 	}
-	runtime.EventsEmit(ctx, "application:close-requested")
+	app.publishEvent("application:close-requested", nil)
 	return true
 }
 
@@ -1118,7 +1206,7 @@ func (app *App) publishLifecycleTask(current task.Task) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "task-lifecycle:event", current)
+		app.publishEvent("task-lifecycle:event", current)
 	}
 }
 
@@ -1425,6 +1513,79 @@ func (app *App) HasTaskGitWorkspace(taskID string) bool {
 	return err == nil
 }
 
+// CloneTaskGitRepository 在任务工作目录内手动克隆一个 Git 仓库。
+// 目标目录复用生命周期克隆命令的边界检查，不允许逃逸任务工作目录。
+func (app *App) CloneTaskGitRepository(taskID, repository, directory string) (repositorygit.Repository, error) {
+	repository = strings.TrimSpace(repository)
+	if repository == "" {
+		return repositorygit.Repository{}, fmt.Errorf("Git 仓库地址不能为空")
+	}
+	_, workspacePath, err := app.taskGitWorkspace(taskID)
+	if err != nil {
+		return repositorygit.Repository{}, err
+	}
+	directory = strings.TrimSpace(directory)
+	if directory == "" {
+		directory = gitCloneDirectoryName(repository)
+	}
+	target, err := lifecycle.PrepareGitCloneRepositoryTarget(workspacePath, directory)
+	if err != nil {
+		return repositorygit.Repository{}, err
+	}
+	command := exec.CommandContext(app.applicationContext(), "git", "clone", "--", repository, target)
+	command.Dir = workspacePath
+	command.Env = append(os.Environ(), app.taskCommandEnvironment(taskID)...)
+	backgroundprocess.Configure(command)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		message := strings.TrimSpace(string(output))
+		if message == "" {
+			message = err.Error()
+		}
+		return repositorygit.Repository{}, fmt.Errorf("Git 克隆失败: %s", message)
+	}
+	currentSettings, err := app.GetSettings()
+	if err != nil {
+		return repositorygit.Repository{}, err
+	}
+	repositories, err := app.repositoryGitService.List(workspacePath, currentSettings.GitScanDepth)
+	if err != nil {
+		return repositorygit.Repository{Path: target}, nil
+	}
+	targetPath, _ := filepath.Abs(target)
+	for _, repository := range repositories {
+		repositoryPath, _ := filepath.Abs(repository.Path)
+		if filepath.Clean(repositoryPath) == filepath.Clean(targetPath) {
+			return repository, nil
+		}
+	}
+	return repositorygit.Repository{Path: target}, nil
+}
+
+func gitCloneDirectoryName(repository string) string {
+	value := strings.TrimSuffix(strings.TrimRight(repository, "/\\"), ".git")
+	if index := strings.LastIndexAny(value, "/:\\"); index >= 0 {
+		value = value[index+1:]
+	}
+	var builder strings.Builder
+	for _, character := range value {
+		switch {
+		case character >= 'a' && character <= 'z',
+			character >= 'A' && character <= 'Z',
+			character >= '0' && character <= '9',
+			character == '-', character == '_', character == '.':
+			builder.WriteRune(character)
+		default:
+			builder.WriteByte('-')
+		}
+	}
+	name := strings.Trim(builder.String(), "-.")
+	if name == "" {
+		return "repository"
+	}
+	return name
+}
+
 func (app *App) CommitTaskGitRepository(taskID, repositoryPath, message string) (repositorygit.Repository, error) {
 	_, workspacePath, err := app.taskGitWorkspace(taskID)
 	if err != nil {
@@ -1715,7 +1876,7 @@ func (app *App) publishTerminalEvent(event terminal.Event) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "task-terminal:event", event)
+		app.publishEvent("task-terminal:event", event)
 	}
 }
 
@@ -1724,7 +1885,7 @@ func (app *App) publishAgentEvent(event agent.Event) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "task-agent:event", event)
+		app.publishEvent("task-agent:event", event)
 	}
 }
 
@@ -1733,7 +1894,7 @@ func (app *App) publishRealtimeStatusEvent(event realtime.Event) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "task-realtime-status:event", event)
+		app.publishEvent("task-realtime-status:event", event)
 	}
 }
 
@@ -1742,7 +1903,7 @@ func (app *App) publishRealtimeStatusError(message string) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "task-realtime-status:error", message)
+		app.publishEvent("task-realtime-status:error", message)
 	}
 }
 
@@ -1952,7 +2113,7 @@ func (app *App) publishTaskScriptError(_ string, message string) {
 	ctx := app.ctx
 	app.mu.RUnlock()
 	if ctx != nil {
-		runtime.EventsEmit(ctx, "task-script:error", message)
+		app.publishEvent("task-script:error", message)
 	}
 }
 

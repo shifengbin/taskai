@@ -22,6 +22,10 @@ export function ClearSelectedTerminal() {
   return window['go']['main']['App']['ClearSelectedTerminal']();
 }
 
+export function CloneTaskGitRepository(arg1, arg2, arg3) {
+  return window['go']['main']['App']['CloneTaskGitRepository'](arg1, arg2, arg3);
+}
+
 export function CloseAgentChat(arg1, arg2) {
   return window['go']['main']['App']['CloseAgentChat'](arg1, arg2);
 }
@@ -356,6 +360,10 @@ export function StartUpdateDownload() {
 
 export function SteerAgentMessage(arg1, arg2, arg3) {
   return window['go']['main']['App']['SteerAgentMessage'](arg1, arg2, arg3);
+}
+
+export function StoreAgentChatBackground(arg1) {
+  return window['go']['main']['App']['StoreAgentChatBackground'](arg1);
 }
 
 export function SyncTaskGitRepository(arg1, arg2) {

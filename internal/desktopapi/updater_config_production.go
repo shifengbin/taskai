@@ -1,6 +1,6 @@
 //go:build !updater_integration
 
-package main
+package desktopapi
 
 import (
 	"path/filepath"
@@ -9,7 +9,7 @@ import (
 	"taskai/internal/updater"
 )
 
-func newApplicationUpdater(dataDirectory string, publish func(updater.State)) (updateService, updater.Launcher) {
+func newApplicationUpdater(dataDirectory, version string, publish func(updater.State)) (updateService, updater.Launcher) {
 	platform := updater.PlatformKey(runtime.GOOS, runtime.GOARCH)
 	if platform == "" {
 		return nil, nil
@@ -19,7 +19,7 @@ func newApplicationUpdater(dataDirectory string, publish func(updater.State)) (u
 		return nil, nil
 	}
 	service, err := updater.NewService(updater.Options{
-		CurrentVersion: appVersion,
+		CurrentVersion: version,
 		Platform:       platform,
 		Source:         source,
 		CacheDirectory: filepath.Join(dataDirectory, "updates"),

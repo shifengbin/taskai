@@ -1,4 +1,4 @@
-package main
+package desktopapi
 
 import (
 	"context"
@@ -242,7 +242,7 @@ func TestAppExposesLifecyclePresetBindings(t *testing.T) {
 		t.Fatalf("SaveLifecyclePreset() error = %v", err)
 	}
 	listed, err := app.ListLifecyclePresets()
-	if err != nil || len(listed) != 3 {
+	if err != nil || len(listed) != 4 {
 		t.Fatalf("ListLifecyclePresets() = (%#v, %v)", listed, err)
 	}
 	copy, err := app.CopyLifecyclePreset(preset.ID)

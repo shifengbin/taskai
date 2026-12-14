@@ -1,6 +1,6 @@
 //go:build !updater_integration
 
-package main
+package desktopapi
 
 import "testing"
 

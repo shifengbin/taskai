@@ -92,21 +92,21 @@ func TestServiceCreatesTaskFromDefaultLifecyclePreset(t *testing.T) {
 	}
 }
 
-func TestServiceCreatesTaskFromCompanyFrameworkDefaultPreset(t *testing.T) {
+func TestServiceCreatesTaskFromGitRepositoryDefaultPreset(t *testing.T) {
 	dataDirectory := t.TempDir()
 	repository := storage.New(filepath.Join(dataDirectory, "state.json"), settings.Default(dataDirectory))
 	service := New(repository, &closerStub{}, func() time.Time {
 		return time.Date(2026, time.August, 12, 10, 0, 0, 0, time.UTC)
 	})
 
-	created, err := service.CreateTask("使用公司框架", "", task.DefaultColor)
+	created, err := service.CreateTask("使用普通git仓", "", task.DefaultColor)
 	if err != nil {
 		t.Fatalf("CreateTask() error = %v", err)
 	}
 	want := map[task.LifecycleHook]string{
-		task.LifecycleHookBeforeStart: settings.LifecycleChainIterationsAIID,
+		task.LifecycleHookBeforeStart: settings.LifecycleChainGitCloneID,
 		task.LifecycleHookPostEnd:     settings.LifecycleChainDeleteWorkspaceID,
-		task.LifecycleHookUpdateTask:  settings.LifecycleChainUpdateRepositoriesID,
+		task.LifecycleHookUpdateTask:  settings.LifecycleChainGitUpdateID,
 	}
 	if !reflect.DeepEqual(created.LifecycleChains, want) {
 		t.Fatalf("CreateTask() 生命周期链 = %#v，期望 %#v", created.LifecycleChains, want)

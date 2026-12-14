@@ -2,7 +2,7 @@
 
 ## 仓库结构
 
-- `main.go` 启动 Wails；`app.go` 负责导出的 Wails 绑定与应用编排。
+- `main.go` 启动 Wails；`desktop_app.go` 是 Wails 适配层，业务编排位于 `internal/desktopapi/`。
 - `internal/lifecycle/` 管理任务状态变更与生命周期命令链；`internal/storage/` 持久化任务和设置；`internal/settings/` 定义并校验配置。
 - `internal/terminal/` 管理 PTY 会话与平台进程集成；`internal/workspace/` 管理任务工作目录路径与文件系统操作。
 - `frontend/src/` 包含 React 18、Vite 和 MUI 用户界面；生成的 Wails 前端绑定位于 `frontend/wailsjs/`。

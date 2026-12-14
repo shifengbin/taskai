@@ -34,8 +34,11 @@ const (
 	DefaultBranchTaskTemplateID        = "preset.task-template.default-branch"
 	DefaultLifecyclePresetID           = "preset.lifecycle-preset.default"
 	CompanyFrameworkLifecyclePresetID  = "preset.lifecycle-preset.company-framework"
+	GitRepositoryLifecyclePresetID     = "preset.lifecycle-preset.git-repository"
 	LifecycleChainIterationsAIID       = "preset.lifecycle-chain.iterations-ai"
 	LifecycleChainUpdateRepositoriesID = "preset.lifecycle-chain.update-repositories"
+	LifecycleChainGitCloneID           = "preset.lifecycle-chain.git-clone"
+	LifecycleChainGitUpdateID          = "preset.lifecycle-chain.git-update"
 	IterationsAIRepository             = "git@gitlab.jiandan100.cn:webdev/iterations-ai.git"
 )
 
@@ -343,7 +346,7 @@ func Default(applicationDataDirectory string) Settings {
 		LifecycleCommands:        DefaultLifecycleCommands(),
 		LifecycleChains:          newInstallationLifecycleChains(),
 		LifecyclePresets:         newInstallationLifecyclePresets(),
-		DefaultLifecyclePresetID: CompanyFrameworkLifecyclePresetID,
+		DefaultLifecyclePresetID: GitRepositoryLifecyclePresetID,
 		TaskTemplates:            DefaultTaskTemplates(),
 		ActiveTaskTemplateID:     DefaultBranchTaskTemplateID,
 		PresetVersion:            CurrentPresetVersion,
@@ -419,7 +422,17 @@ func newInstallationLifecycleChains() []LifecycleCommandChain {
 			chains[index].Name = "更新框架仓库"
 		}
 	}
-	return chains
+	return append(chains,
+		LifecycleCommandChain{ID: LifecycleChainGitCloneID, Name: "git克隆", Commands: []LifecycleCommandReference{
+			{CommandID: LifecycleCommandUpdateDefaultBranchID, Arguments: []string{}},
+			{CommandID: LifecycleCommandCreateWorkspaceID, Arguments: []string{}},
+			{CommandID: LifecycleCommandGitCloneID, Arguments: []string{}},
+		}, ApplicableHooks: []LifecycleHook{LifecycleHookBeforeStart}},
+		LifecycleCommandChain{ID: LifecycleChainGitUpdateID, Name: "普通git更新", Commands: []LifecycleCommandReference{
+			{CommandID: LifecycleCommandUpdateDefaultBranchID, Arguments: []string{}},
+			{CommandID: LifecycleCommandGitCloneID, Arguments: []string{}},
+		}, ApplicableHooks: []LifecycleHook{LifecycleHookUpdateTask}},
+	)
 }
 
 func defaultLifecycleChainsVersionFive() []LifecycleCommandChain {
@@ -781,6 +794,14 @@ func newInstallationLifecyclePresets() []LifecyclePreset {
 			LifecycleHookBeforeStart: LifecycleChainIterationsAIID,
 			LifecycleHookPostEnd:     LifecycleChainDeleteWorkspaceID,
 			LifecycleHookUpdateTask:  LifecycleChainUpdateRepositoriesID,
+		},
+	}, LifecyclePreset{
+		ID:   GitRepositoryLifecyclePresetID,
+		Name: "普通git仓",
+		Chains: map[LifecycleHook]string{
+			LifecycleHookBeforeStart: LifecycleChainGitCloneID,
+			LifecycleHookPostEnd:     LifecycleChainDeleteWorkspaceID,
+			LifecycleHookUpdateTask:  LifecycleChainGitUpdateID,
 		},
 	})
 }
