@@ -625,7 +625,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       .filter((session) => !agentSessions.some((open) => open.taskId === selectedAgentSession.taskId && open.agent === session.agent && open.sessionRef === session.sessionRef))
       .map((session) => {
         const meta = agentHistories.find((history) => history.taskId === selectedAgentSession.taskId && history.agent === session.agent && history.sessionRef === session.sessionRef)
-        return {...session, title: meta?.alias?.trim() || meta?.title?.trim() || session.title, alias: meta?.alias}
+        return {...session, title: session.title?.trim() || meta?.title?.trim() || '', alias: meta?.alias}
       })
   }, [agentHistories, agentSessions, externalAgentSessions, selectedAgentSession])
 	const taskMenuItems = settings?.taskMenuItems?.length ? settings.taskMenuItems : defaultTaskMenuItems
@@ -1205,8 +1205,6 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
   async function sendAgentMessage(session: AgentSessionRecord, parts: AgentInputPart[], text: string, attachments: AgentAttachment[]) {
     const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
-    const sessionTitle = text.trim().startsWith('/') ? '' : agentSessionTitleFromMessage(text)
-    setAgentSessions((current) => current.map((item) => item.id === session.id && !item.title && sessionTitle ? {...item, title: sessionTitle} : item))
     setAgentChatStates((current) => ({
       ...current,
       [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text, attachments),
@@ -1261,8 +1259,6 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     removeAgentQueuedMessage(session.id, message.id)
     const text = message.text || '（附件）'
     const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
-    const sessionTitle = text.trim().startsWith('/') ? '' : agentSessionTitleFromMessage(text)
-    setAgentSessions((current) => current.map((item) => item.id === session.id && !item.title && sessionTitle ? {...item, title: sessionTitle} : item))
     setAgentChatStates((current) => ({
       ...current,
       [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text, message.attachments),
@@ -1463,7 +1459,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
         try {
           const page = await api.readAgentSessionHistory(saved.taskId, saved.agent, saved.sessionRef)
           const info = await api.resumeAgentChat(saved.taskId, saved.agent, saved.sessionRef, saved.command)
-          const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: saved.title, alias: saved.alias}
+          const record: AgentSessionRecord = {...createAgentSessionRecord(info), alias: saved.alias}
           setAgentSessions((current) => current.some((session) => (
             session.taskId === record.taskId && session.agent === record.agent && session.sessionRef === record.sessionRef
           )) ? current : [...current, record])
@@ -1530,10 +1526,10 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       history.taskId === taskID && history.agent === summary.agent && history.sessionRef === summary.sessionRef
     ))
     const command = meta?.command ?? ''
-    const title = meta?.alias?.trim() || meta?.title?.trim() || summary.title
+    const fallbackTitle = summary.title?.trim() || ''
     try {
       const info = await api.resumeAgentChat(taskID, summary.agent, summary.sessionRef, command)
-      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title, alias: meta?.alias}
+      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: info.title?.trim() || '', alias: meta?.alias}
       setAgentSessions((current) => [
         ...current.filter((session) => !(session.taskId === record.taskId && session.agent === record.agent && session.sessionRef === record.sessionRef)),
         record,
@@ -1559,7 +1555,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
         mode: meta?.mode ?? settings?.agentChatPermissionMode ?? 'bypass',
         sessionRef: summary.sessionRef,
         status: 'error',
-        title,
+        title: fallbackTitle,
         alias: meta?.alias,
         readOnly: true,
         error: errorMessage(error),
@@ -1625,7 +1621,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
     try {
       const info = await api.resumeAgentChat(session.taskId, session.agent, session.sessionRef, session.command ?? '')
-      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: session.title, alias: session.alias}
+      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: info.title?.trim() || '', alias: session.alias}
       setAgentSessions((current) => [...current.filter((item) => item.id !== session.id), record])
       setAgentChatStates((current) => {
         const next = {...current}
@@ -4551,14 +4547,6 @@ function updateTaskMenuItemScript(
     ...current,
     [key]: {...current[key], script: current[key]?.script ?? '', arguments: current[key]?.arguments ?? [], ...update},
   } : current)
-}
-
-function agentSessionTitleFromMessage(text: string): string {
-  const single = text.replace(/^\//, '').replace(/\s+/g, ' ').trim()
-  if (!single || single === '（附件）') {
-    return '附件会话'
-  }
-  return single.length > 40 ? `${single.slice(0, 40)}…` : single
 }
 
 function createCustomTaskMenuItem(): TaskMenuItem {  const randomID = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`

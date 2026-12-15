@@ -17,6 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"taskai/internal/agent"
 	"taskai/internal/lifecycle"
 	"taskai/internal/quickinput"
 	"taskai/internal/realtime"
@@ -1762,6 +1763,89 @@ func TestAppSetAgentModelKeepsSessionWhenPreferenceSaveFails(t *testing.T) {
 	if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
 		t.Fatalf("CloseAgentChat() error = %v", err)
 	}
+}
+
+func TestAppPublishesAgentSessionTitleEvent(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	app.mu.Lock()
+	app.ctx = context.Background()
+	app.mu.Unlock()
+	agentEvents := make(chan agent.Event, 32)
+	app.eventPublisher = func(name string, payload any) {
+		if name != "task-agent:event" {
+			return
+		}
+		if event, ok := payload.(agent.Event); ok {
+			agentEvents <- event
+		}
+	}
+	created, err := app.CreateTask("代理会话标题", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeTitleScript(t, t.TempDir())
+
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	if err := app.SendAgentMessage(created.ID, info.ID, []agent.InputPart{{Type: "text", Text: "帮我修复登录接口"}}); err != nil {
+		t.Fatalf("SendAgentMessage() error = %v", err)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case event := <-agentEvents:
+			if event.Type != agent.EventSessionTitle {
+				continue
+			}
+			var data agent.SessionTitleData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				t.Fatalf("解析标题事件 error = %v", err)
+			}
+			if data.Title != "自动生成标题" || event.TaskID != created.ID || event.SessionID != info.ID {
+				t.Fatalf("标题事件 = %#v / %#v", event, data)
+			}
+			current, err := app.GetAgentSession(created.ID, info.ID)
+			if err != nil {
+				t.Fatalf("GetAgentSession() error = %v", err)
+			}
+			if current.Title != "自动生成标题" {
+				t.Fatalf("会话信息标题 = %q", current.Title)
+			}
+			if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
+				t.Fatalf("CloseAgentChat() error = %v", err)
+			}
+			return
+		case <-deadline:
+			t.Fatal("等待 session.title 事件超时")
+		}
+	}
+}
+
+func writeFakeClaudeTitleScript(t *testing.T, directory string) {
+	t.Helper()
+	script := `#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"fake-title-session","slash_commands":[],"skills":[]}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+      ;;
+    *'"subtype":"generate_session_title"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"title":"自动生成标题"}}}'
+      ;;
+  esac
+done
+`
+	path := filepath.Join(directory, "claude")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(claude) error = %v", err)
+	}
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func writeFakeClaudeScript(t *testing.T, directory string) string {

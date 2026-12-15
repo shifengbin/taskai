@@ -112,6 +112,10 @@ describe('agent chat reducer', () => {
 })
 
 describe('agent session reducer', () => {
+  it('keeps the backend title when creating a session record', () => {
+    expect(createAgentSessionRecord({...baseSession, title: '后端标题'}).title).toBe('后端标题')
+  })
+
   it('updates session readiness and mode', () => {
     const session = createAgentSessionRecord(baseSession)
     const ready = applyAgentSessionEvent(session, event('session.ready', {mode: 'approval', sessionRef: 'ref-1', commands: [{name: 'compact', kind: 'command'}]}))
@@ -138,6 +142,18 @@ describe('agent session reducer', () => {
     expect(completed).toMatchObject({state: 'working', status: 'working'})
     const finished = applyAgentSessionEvent(completed, event('turn.completed'))
     expect(finished).toMatchObject({state: 'idle', status: 'idle'})
+  })
+
+  it('updates the automatic title without changing status or alias', () => {
+    const session = {
+      ...createAgentSessionRecord({...baseSession, title: '第一条消息占位'}),
+      alias: '用户标题',
+      status: 'unread' as const,
+    }
+    const updated = applyAgentSessionEvent(session, event('session.title', {title: '自动生成标题'}))
+    expect(updated).toMatchObject({title: '自动生成标题', alias: '用户标题', state: 'idle', status: 'unread'})
+    const unchanged = applyAgentSessionEvent(updated, event('session.title', {title: '  '}))
+    expect(unchanged).toBe(updated)
   })
 
   it('keeps the session array by reference for chat deltas', () => {

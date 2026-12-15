@@ -1601,3 +1601,15 @@ describe('AgentChatView', () => {
     expect(markdownRenderCounter.count).toBe(2)
   })
 })
+
+describe('会话标题展示', () => {
+  it('优先显示手动标题，其次显示自动标题', () => {
+    const automatic = renderView({session: session({title: '自动标题'})})
+    expect(screen.getByText('自动标题')).toBeInTheDocument()
+    automatic.unmount()
+
+    renderView({session: session({title: '自动标题', alias: '手动标题'})})
+    expect(screen.getByText('手动标题')).toBeInTheDocument()
+    expect(screen.queryByText('自动标题')).not.toBeInTheDocument()
+  })
+})

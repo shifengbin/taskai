@@ -100,7 +100,7 @@ func TestManagerStartsCodexAppServerHandshake(t *testing.T) {
 while IFS= read -r line; do
   case "$line" in
     *'"id":1,'*'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
-    *'"id":2,'*'"method":"thread/start"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thread-test","model":"test-model"}}}' ;;
+    *'"id":2,'*'"method":"thread/start"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thread-test","model":"test-model","name":"线程标题"}}}' ;;
     *'"id":3,'*'"method":"skills/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"data":[{"skills":[{"name":"test-skill","description":"测试技能","path":"/tmp/skill","enabled":true}]}]}}' ;;
     *'"id":4,'*'"method":"model/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"data":[{"id":"test-model","model":"test-model","displayName":"Test Model","description":"测试模型"}]}}' ;;
   esac
@@ -114,7 +114,7 @@ done
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
-	if info.SessionRef != "thread-test" || info.Model != "test-model" {
+	if info.SessionRef != "thread-test" || info.Model != "test-model" || info.Title != "线程标题" {
 		t.Fatalf("Codex 会话信息 = %#v", info)
 	}
 	if len(info.Skills) != 1 || info.Skills[0].Name != "test-skill" {
@@ -134,7 +134,7 @@ func TestManagerResumesCodexAppServerThread(t *testing.T) {
 while IFS= read -r line; do
   case "$line" in
     *'"id":1,'*'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}' ;;
-    *'"id":2,'*'"method":"thread/resume"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thread-resumed","model":"test-model"}}}' ;;
+    *'"id":2,'*'"method":"thread/resume"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thread-resumed","model":"test-model","name":"恢复标题"}}}' ;;
     *'"id":3,'*'"method":"skills/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"data":[]}}' ;;
     *'"id":4,'*'"method":"model/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"data":[{"id":"test-model","model":"test-model","displayName":"Test Model","description":"测试模型"}]}}' ;;
   esac
@@ -146,8 +146,8 @@ done
 	if err != nil {
 		t.Fatalf("Resume() error = %v", err)
 	}
-	if info.SessionRef != "thread-resumed" {
-		t.Fatalf("恢复后的线程 ID = %q", info.SessionRef)
+	if info.SessionRef != "thread-resumed" || info.Title != "恢复标题" {
+		t.Fatalf("恢复后的线程信息 = %#v", info)
 	}
 	manager.Close("task-1", info.ID)
 }

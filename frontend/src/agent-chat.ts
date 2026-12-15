@@ -32,6 +32,7 @@ export interface AgentSessionInfo {
   state: AgentSessionState
   mode: AgentChatPermissionMode
   sessionRef?: string
+  title?: string
   model?: string
   models?: AgentModel[]
   commands?: AgentCommand[]
@@ -40,7 +41,6 @@ export interface AgentSessionInfo {
 
 export interface AgentSessionRecord extends AgentSessionInfo {
   status: AgentSessionStatus
-  title?: string
   alias?: string
   readOnly?: boolean
   error?: string
@@ -214,6 +214,10 @@ export interface AgentSessionStateData {
   mode?: AgentChatPermissionMode
 }
 
+export interface AgentSessionTitleData {
+  title?: string
+}
+
 export interface AgentMessageData {
   itemId: string
   text: string
@@ -315,6 +319,13 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
         models: data.models ?? session.models,
         model: data.model ?? session.model,
       }
+    case 'session.title': {
+      const title = typeof data.title === 'string' ? data.title.trim() : ''
+      if (!title || title === session.title) {
+        return session
+      }
+      return {...session, title}
+    }
     case 'turn.started':
       return {...session, state: 'working', status: 'working'}
     case 'turn.completed':

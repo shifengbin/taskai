@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import {readFileSync} from 'node:fs'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
-import {saveAgentHistory} from './agent-history'
+import {loadAgentHistory, saveAgentHistory} from './agent-history'
 import {saveAgentOpenState} from './agent-session-state'
 
 class MemoryStorage implements Storage {
@@ -256,6 +256,138 @@ describe('App confirmation flows', () => {
     expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-1', '')
   })
 
+  it('启动恢复会话时使用后端原生标题覆盖旧的第一条消息标题', async () => {
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-title', title: '旧的第一条消息占位', mode: 'bypass', updatedAt: 1,
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-title', title: '旧的第一条消息占位'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-title'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '标题恢复消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'restored-title', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-title', title: '后端原生标题',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('标题恢复消息')).toBeInTheDocument()
+    expect((await screen.findAllByText('后端原生标题')).length).toBeGreaterThan(0)
+    expect(screen.queryByText('旧的第一条消息占位')).not.toBeInTheDocument()
+    await waitFor(() => expect(loadAgentHistory('task-1', 'claude', 'ref-title')?.title).toBe('后端原生标题'), {timeout: 2000})
+  })
+
+  it('收到标题事件后保留手动标题，清空手动标题回退到自动标题并保存', async () => {
+    const user = userEvent.setup()
+    let agentEventListener: ((event: Record<string, unknown>) => void) | undefined
+    runtime.EventsOn.mockImplementation((eventName, listener) => {
+      if (eventName === 'task-agent:event') {
+        agentEventListener = listener as (event: Record<string, unknown>) => void
+      }
+    })
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-alias', title: '第一条消息占位', alias: '用户标题', mode: 'bypass', updatedAt: 1,
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-alias', title: '第一条消息占位', alias: '用户标题'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-alias'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '别名会话消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'restored-alias', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-alias',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('别名会话消息')).toBeInTheDocument()
+    expect(screen.getAllByText('用户标题').length).toBeGreaterThan(0)
+    if (!agentEventListener) {
+      throw new Error('未注册代理事件监听器')
+    }
+    act(() => agentEventListener?.({
+      taskId: 'task-1', sessionId: 'restored-alias', agent: 'claude', type: 'session.title', data: {title: '自动生成标题'},
+    }))
+    await waitFor(() => expect(loadAgentHistory('task-1', 'claude', 'ref-alias')?.title).toBe('自动生成标题'), {timeout: 2000})
+    expect(screen.queryByText('自动生成标题')).not.toBeInTheDocument()
+
+    const resumeCalls = bindings.ResumeAgentChat.mock.calls.length
+    const sendCalls = bindings.SendAgentMessage.mock.calls.length
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    fireEvent.doubleClick(within(taskTree).getByTitle('双击修改会话名称'))
+    const input = await screen.findByLabelText('代理会话名称')
+    await user.clear(input)
+    await user.keyboard('{Enter}')
+
+    expect((await screen.findAllByText('自动生成标题')).length).toBeGreaterThan(0)
+    expect(bindings.ResumeAgentChat).toHaveBeenCalledTimes(resumeCalls)
+    expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(sendCalls)
+  })
+
+  it('/resume 历史列表显示后端原生标题而不是旧的本地占位标题', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID, _agent, sessionRef) => ({
+      items: [{id: sessionRef === 'ref-current' ? 'u1' : 'u2', kind: 'user', text: sessionRef === 'ref-current' ? '当前会话历史' : '外部历史'}],
+      nextCursor: '',
+      hasMore: false,
+    }))
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+    })
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'codex', sessionRef: 'ref-ext', title: '旧的第一条消息占位', mode: 'bypass', updatedAt: 1,
+    })
+    bindings.ListAgentSessionHistory.mockResolvedValue([
+      {agent: 'codex', sessionRef: 'ref-ext', cwd: '/tmp', title: 'Codex 线程标题', updatedAt: '2026-12-15T00:00:00Z'},
+    ])
+
+    render(<App/>)
+
+    expect(await screen.findByText('当前会话历史')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/resume ')
+    await user.keyboard('{Enter}')
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('Codex 线程标题')).toBeInTheDocument()
+    expect(within(dialog).queryByText('旧的第一条消息占位')).not.toBeInTheDocument()
+  })
+
+  it('发送第一条消息时不把消息内容当作会话标题', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-untitled', title: '旧的第一条消息标题'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-untitled'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '之前的消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'untitled-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-untitled',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('之前的消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '这是第一条消息')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(bindings.SendAgentMessage).toHaveBeenCalled())
+
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    expect(within(taskTree).getByText('新会话')).toBeInTheDocument()
+    expect(within(taskTree).queryByText('旧的第一条消息标题')).not.toBeInTheDocument()
+    expect(within(taskTree).queryByText('这是第一条消息')).not.toBeInTheDocument()
+  })
+
   it('启动时恢复自建聊天项会话时传入启动命令', async () => {
     saveAgentHistory({
       taskId: 'task-1', agent: 'claude', sessionRef: 'ref-custom', command: '/opt/claude/bin/claude', mode: 'bypass', updatedAt: 1,
@@ -452,7 +584,7 @@ describe('App confirmation flows', () => {
       items: [{id: 'u1', kind: 'user', text: '当前会话历史'}], nextCursor: '', hasMore: false,
     })
     bindings.ResumeAgentChat.mockResolvedValue({
-      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current', title: '当前会话',
     })
 
     render(<App/>)

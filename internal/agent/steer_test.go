@@ -34,7 +34,8 @@ func TestClaudeSteerWhileIdleSendsNormally(t *testing.T) {
 		t.Fatalf("空闲附加后状态 = %q, working = %t", session.state, session.working)
 	}
 	var message map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(writer.Bytes()), &message); err != nil {
+	firstLine := bytes.SplitN(bytes.TrimSpace(writer.Bytes()), []byte("\n"), 2)[0]
+	if err := json.Unmarshal(firstLine, &message); err != nil {
 		t.Fatalf("解析写入的 Claude 消息失败: %v", err)
 	}
 	if message["priority"] != nil || message["origin"] != nil {

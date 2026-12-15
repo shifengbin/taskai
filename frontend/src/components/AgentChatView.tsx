@@ -206,7 +206,7 @@ function AgentChatViewImpl({
     return () => document.removeEventListener('visibilitychange', sync)
   }, [backgroundVideo, reducedMotion, videoFailed])
 
-  const sessionTitle = session.alias?.trim() || session.title?.trim() || (session.agent === 'codex' ? 'Codex 聊天' : 'Claude 聊天')
+  const sessionTitle = session.alias?.trim() || session.title?.trim() || '新会话'
   const selectedModel = session.models?.find((model) => model.value === session.model || model.resolvedModel === session.model)
   const modelLabel = selectedModel?.displayName || session.model || '默认模型'
   const modelSelectionDisabled = session.readOnly || session.state !== 'idle' || (session.models?.length ?? 0) === 0

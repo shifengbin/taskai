@@ -7,14 +7,28 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"taskai/internal/settings"
+)
+
+const (
+	claudeTitleTimeout    = 30 * time.Second
+	claudeTitleRetryDelay = 3 * time.Second
+	maxClaudeTitleRetries = 5
 )
 
 func (session *Session) startClaude() error {
 	session.sessionRef = newSessionRef()
 	if session.resumeRef != "" {
 		session.sessionRef = session.resumeRef
+	}
+	if title := readClaudeSessionTitle(session.Directory, session.sessionRef); title != "" {
+		session.mu.Lock()
+		session.title = title
+		session.titleResolved = true
+		session.mu.Unlock()
 	}
 	arguments := session.claudeArguments()
 	started, err := startAgentProcess(session.executable(), session.Directory, arguments, []string{"TASKAI_TASK_ID=" + session.TaskID})
@@ -100,7 +114,24 @@ func (session *Session) sendClaude(parts []InputPart) error {
 	if err != nil {
 		return err
 	}
-	return session.writeClaudeUserMessage(content, newSessionRef(), false)
+	session.supersedeClaudeTitle()
+	if err := session.writeClaudeUserMessage(content, newSessionRef(), false); err != nil {
+		return err
+	}
+	// 标题生成基于首条用户消息，不必等待助手回复，避免首回合较慢时标题一直是占位。
+	session.maybeRequestClaudeTitle()
+	return nil
+}
+
+// supersedeClaudeTitle 把上一回合尚未返回的标题请求视为已取消，让本回合结束后重新请求。
+func (session *Session) supersedeClaudeTitle() {
+	session.mu.Lock()
+	if session.claudeTitleRequest != "" {
+		session.claudeTitleRequest = ""
+		session.titleGenerating = false
+	}
+	session.claudeTitleRetries = 0
+	session.mu.Unlock()
 }
 
 // steerClaude 在回合执行中把用户消息写入输入流。Claude CLI 默认在当前回合的下一个工具结果后读取，
@@ -182,15 +213,128 @@ func (session *Session) writeClaudeUserMessage(content []map[string]any, id stri
 }
 
 func (session *Session) sendClaudeControl(subtype string, payload map[string]any) error {
+	return session.sendClaudeControlWithID(subtype, newSessionRef(), payload)
+}
+
+func (session *Session) sendClaudeControlWithID(subtype, requestID string, payload map[string]any) error {
 	request := map[string]any{"subtype": subtype}
 	for key, value := range payload {
 		request[key] = value
 	}
 	return session.writeJSON(map[string]any{
 		"type":       "control_request",
-		"request_id": newSessionRef(),
+		"request_id": requestID,
 		"request":    request,
 	})
+}
+
+// readClaudeSessionTitle 读取 Claude 会话记录里已有的原生标题，优先 custom-title。
+func readClaudeSessionTitle(directory, sessionRef string) string {
+	source, err := findClaudeHistorySource(directory, sessionRef)
+	if err != nil || len(source.files) == 0 {
+		return ""
+	}
+	var aiTitle, customTitle string
+	_ = scanHistoryLines(source.files[0], func(line []byte) error {
+		var entry claudeHistoryLine
+		if json.Unmarshal(line, &entry) != nil || entry.IsMeta || entry.IsSidechain {
+			return nil
+		}
+		switch entry.Type {
+		case "ai-title":
+			if entry.AITitle != "" {
+				aiTitle = entry.AITitle
+			}
+		case "custom-title":
+			if entry.CustomTitle != "" {
+				customTitle = entry.CustomTitle
+			}
+		}
+		return nil
+	})
+	for _, candidate := range []string{customTitle, aiTitle} {
+		if title := historyTitle(candidate); title != "" {
+			return title
+		}
+	}
+	return ""
+}
+
+// requestClaudeTitleAfterTurn 在每个回合结束后重置自动重试计数并请求标题。
+func (session *Session) requestClaudeTitleAfterTurn() {
+	session.mu.Lock()
+	session.claudeTitleRetries = 0
+	session.mu.Unlock()
+	session.maybeRequestClaudeTitle()
+}
+
+// scheduleClaudeTitleRetry 在标题生成失败后延迟重试，避免临时接口错误导致标题一直停留在占位文案。
+func (session *Session) scheduleClaudeTitleRetry() {
+	session.mu.Lock()
+	if session.closed || session.titleResolved || session.titleGenerating || session.claudeTitleRetries >= maxClaudeTitleRetries {
+		session.mu.Unlock()
+		return
+	}
+	session.claudeTitleRetries++
+	done := session.done
+	session.mu.Unlock()
+	go func() {
+		timer := time.NewTimer(claudeTitleRetryDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			session.maybeRequestClaudeTitle()
+		case <-done:
+		}
+	}()
+}
+
+// claudeTitleDescription 构造 Claude 标题生成描述；CLI 对少于 10 个字符的描述直接返回空标题。
+func claudeTitleDescription(message string) string {
+	description := strings.TrimSpace(strings.ReplaceAll(message, "\n", " "))
+	if description == "" {
+		return "请根据当前会话内容生成标题"
+	}
+	if utf8.RuneCountInString(description) < 10 {
+		description = "用户发送的消息内容：" + description
+	}
+	return description
+}
+
+// maybeRequestClaudeTitle 请求 Claude 自己生成会话标题。
+func (session *Session) maybeRequestClaudeTitle() {
+	session.mu.Lock()
+	if session.closed || session.titleResolved {
+		session.mu.Unlock()
+		return
+	}
+	if session.titleGenerating && time.Since(session.claudeTitleSentAt) < claudeTitleTimeout {
+		session.mu.Unlock()
+		return
+	}
+	description := claudeTitleDescription(session.firstMessage)
+	requestID := newSessionRef()
+	if session.claudeTitleRequests == nil {
+		session.claudeTitleRequests = make(map[string]bool)
+	}
+	session.claudeTitleRequests[requestID] = true
+	session.titleGenerating = true
+	session.claudeTitleRequest = requestID
+	session.claudeTitleSentAt = time.Now()
+	session.mu.Unlock()
+
+	if err := session.sendClaudeControlWithID("generate_session_title", requestID, map[string]any{
+		"description": description,
+		"persist":     true,
+	}); err != nil {
+		session.mu.Lock()
+		delete(session.claudeTitleRequests, requestID)
+		if session.claudeTitleRequest == requestID {
+			session.titleGenerating = false
+			session.claudeTitleRequest = ""
+		}
+		session.mu.Unlock()
+	}
 }
 
 func (session *Session) sendClaudeInterrupt() error {
@@ -622,6 +766,9 @@ func (session *Session) handleClaudeResult(line []byte) {
 	session.mu.Unlock()
 	session.emit(EventTurnCompleted, TurnEventData{Status: "completed", Error: errorText(turnError), Usage: message.Usage, Queued: queued})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+	if !queued {
+		session.requestClaudeTitleAfterTurn()
+	}
 }
 
 func (session *Session) handleClaudeControlRequest(line []byte) {
@@ -692,6 +839,7 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 			RequestID string `json:"request_id"`
 			Error     string `json:"error"`
 			Response  struct {
+				Title    string `json:"title"`
 				Commands []struct {
 					Name         string `json:"name"`
 					Description  string `json:"description"`
@@ -709,6 +857,31 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 	}
 	if err := json.Unmarshal(line, &message); err != nil {
 		session.noteBadLine(err)
+		return
+	}
+	session.mu.Lock()
+	wasTitleRequest := message.Response.RequestID != "" && session.claudeTitleRequests[message.Response.RequestID]
+	if wasTitleRequest {
+		delete(session.claudeTitleRequests, message.Response.RequestID)
+	}
+	activeTitleRequest := wasTitleRequest && session.claudeTitleRequest == message.Response.RequestID
+	if activeTitleRequest {
+		session.claudeTitleRequest = ""
+		session.titleGenerating = false
+	}
+	session.mu.Unlock()
+	if wasTitleRequest {
+		if activeTitleRequest {
+			if message.Response.Subtype != "error" {
+				session.setSessionTitle(message.Response.Response.Title)
+			}
+			session.mu.Lock()
+			resolved := session.titleResolved
+			session.mu.Unlock()
+			if !resolved {
+				session.scheduleClaudeTitleRetry()
+			}
+		}
 		return
 	}
 	if message.Response.Subtype == "error" && message.Response.Error != "" {

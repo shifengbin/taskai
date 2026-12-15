@@ -71,6 +71,7 @@ func (session *Session) startCodex() error {
 		Thread struct {
 			ID    string `json:"id"`
 			Model string `json:"model"`
+			Name  string `json:"name"`
 		} `json:"thread"`
 		Model string `json:"model"`
 	}
@@ -86,6 +87,10 @@ func (session *Session) startCodex() error {
 		session.model = thread.Thread.Model
 	} else if thread.Model != "" {
 		session.model = thread.Model
+	}
+	if name := strings.TrimSpace(thread.Thread.Name); name != "" {
+		session.title = name
+		session.titleResolved = true
 	}
 	session.mu.Unlock()
 
@@ -183,7 +188,8 @@ func (session *Session) fetchCodexSkills() []Skill {
 	return skills
 }
 
-func (session *Session) fetchCodexModels() []ModelInfo {	result, err := session.rpcRequest("model/list", map[string]any{"limit": 100}, handshakeTimeout)
+func (session *Session) fetchCodexModels() []ModelInfo {
+	result, err := session.rpcRequest("model/list", map[string]any{"limit": 100}, handshakeTimeout)
 	if err != nil {
 		return nil
 	}
@@ -306,6 +312,8 @@ func (session *Session) sendCodex(parts []InputPart) error {
 		session.currentTurnID = response.Turn.ID
 		session.mu.Unlock()
 	}
+	// 标题由首条用户消息生成，不需要等待主回合完成。
+	session.maybeGenerateCodexTitle()
 	return nil
 }
 
@@ -519,6 +527,21 @@ func (session *Session) handleCodexResponse(message codexMessage) {
 }
 
 func (session *Session) handleCodexNotification(message codexMessage) {
+	var envelope struct {
+		ThreadID string `json:"threadId"`
+	}
+	_ = json.Unmarshal(message.Params, &envelope)
+	if session.handleCodexTitleNotification(message.Method, message.Params, envelope.ThreadID) {
+		return
+	}
+	if envelope.ThreadID != "" {
+		session.mu.Lock()
+		mainThreadID := session.sessionRef
+		session.mu.Unlock()
+		if mainThreadID != "" && envelope.ThreadID != mainThreadID {
+			return
+		}
+	}
 	switch message.Method {
 	case "turn/started":
 		var params struct {
@@ -570,6 +593,19 @@ func (session *Session) handleCodexNotification(message codexMessage) {
 		if json.Unmarshal(message.Params, &params) == nil {
 			session.emit(EventToolUpdated, ToolEventData{ItemID: params.ItemID, OutputDelta: params.Message})
 		}
+	case "thread/name/updated":
+		var params struct {
+			ThreadID   string  `json:"threadId"`
+			ThreadName *string `json:"threadName"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil && params.ThreadName != nil {
+			session.mu.Lock()
+			threadID := session.sessionRef
+			session.mu.Unlock()
+			if params.ThreadID == "" || params.ThreadID == threadID {
+				session.setSessionTitle(*params.ThreadName)
+			}
+		}
 	case "error":
 		var params struct {
 			Message string `json:"message"`
@@ -615,6 +651,227 @@ func (session *Session) handleCodexTurnCompleted(params json.RawMessage) {
 		session.emit(EventError, ErrorEventData{Message: errorMessage})
 	}
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+	session.maybeGenerateCodexTitle()
+}
+
+const (
+	codexTitleTimeout      = 60 * time.Second
+	codexTitleMaxRunes     = 36
+	codexTitlePromptMaxLen = 960
+)
+
+const codexTitlePromptPrefix = "Generate a concise, single-line task title of at most 36 characters and under five words where possible. " +
+	"Start with an imperative verb. Capitalize only the first word unless the user's language, proper nouns, acronyms, or code terms require otherwise. " +
+	"Preserve ticket references exactly. Write in the user's language. Do not use quotes, markdown, or trailing punctuation. Do not answer the request.\n\nUser prompt:\n"
+
+// codexTitleOutputSchema 限定标题生成回合返回单个 title 字段，与 Codex 终端界面一致。
+func codexTitleOutputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"title": map[string]any{"type": "string", "minLength": 1, "maxLength": codexTitleMaxRunes},
+		},
+		"required":             []string{"title"},
+		"additionalProperties": false,
+	}
+}
+
+// codexTitlePrompt 根据首条用户消息构造有长度上限的标题生成提示词。
+func codexTitlePrompt(message string) string {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = "（附件）"
+	}
+	remaining := codexTitlePromptMaxLen - len(codexTitlePromptPrefix)
+	if remaining < 0 {
+		remaining = 0
+	}
+	var builder strings.Builder
+	for _, char := range message {
+		size := len(string(char))
+		if builder.Len()+size > remaining {
+			break
+		}
+		builder.WriteRune(char)
+	}
+	return codexTitlePromptPrefix + builder.String()
+}
+
+// parseCodexGeneratedTitle 解析并规范化 Codex 返回的标题 JSON。
+func parseCodexGeneratedTitle(text string) (string, error) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", errors.New("codex 标题不是 JSON 对象")
+	}
+	var value struct {
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &value); err != nil {
+		return "", err
+	}
+	title := strings.TrimSpace(value.Title)
+	title = strings.Trim(title, "\"'`“”‘’")
+	title = strings.Join(strings.Fields(title), " ")
+	title = strings.TrimSpace(strings.TrimRight(title, ".?!"))
+	if title == "" {
+		return "", errors.New("codex 标题为空")
+	}
+	runes := []rune(title)
+	if len(runes) > codexTitleMaxRunes {
+		title = string(runes[:codexTitleMaxRunes])
+	}
+	return title, nil
+}
+
+// maybeGenerateCodexTitle 在回合结束后异步让 Codex 生成标题，不阻塞主会话。
+func (session *Session) maybeGenerateCodexTitle() {
+	session.mu.Lock()
+	if session.Agent != AgentCodex || session.closed || session.titleResolved || session.titleGenerating {
+		session.mu.Unlock()
+		return
+	}
+	threadID := session.sessionRef
+	if threadID == "" {
+		session.mu.Unlock()
+		return
+	}
+	model := session.model
+	message := session.firstMessage
+	session.titleGenerating = true
+	session.codexTitleText = ""
+	session.codexTitleDone = make(chan codexTitleResult, 1)
+	done := session.codexTitleDone
+	session.mu.Unlock()
+
+	go session.generateCodexTitle(threadID, model, message, done)
+}
+
+// generateCodexTitle 创建临时隐藏线程让 Codex 生成标题，再写回原线程名称。
+func (session *Session) generateCodexTitle(mainThreadID, model, message string, done chan codexTitleResult) {
+	defer func() {
+		session.mu.Lock()
+		session.titleGenerating = false
+		session.codexTitleDone = nil
+		session.codexTitleText = ""
+		session.mu.Unlock()
+	}()
+	params := map[string]any{
+		"cwd":            session.Directory,
+		"ephemeral":      true,
+		"approvalPolicy": "never",
+		"sandbox":        "read-only",
+	}
+	if model != "" {
+		params["model"] = model
+	}
+	result, err := session.rpcRequest("thread/start", params, handshakeTimeout)
+	if err != nil {
+		return
+	}
+	var started struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(result, &started) != nil || started.Thread.ID == "" {
+		return
+	}
+	tempThreadID := started.Thread.ID
+	session.mu.Lock()
+	if session.closed {
+		session.mu.Unlock()
+		return
+	}
+	session.codexTitleThreadID = tempThreadID
+	session.mu.Unlock()
+	defer func() {
+		session.mu.Lock()
+		if session.codexTitleThreadID == tempThreadID {
+			session.codexTitleThreadID = ""
+		}
+		session.mu.Unlock()
+		_, _ = session.rpcRequest("thread/unsubscribe", map[string]any{"threadId": tempThreadID}, 3*time.Second)
+	}()
+
+	if _, err := session.rpcRequest("turn/start", map[string]any{
+		"threadId":     tempThreadID,
+		"input":        []map[string]any{{"type": "text", "text": codexTitlePrompt(message)}},
+		"outputSchema": codexTitleOutputSchema(),
+	}, handshakeTimeout); err != nil {
+		return
+	}
+	var title string
+	select {
+	case response := <-done:
+		if response.err != nil {
+			return
+		}
+		title, err = parseCodexGeneratedTitle(response.text)
+	case <-time.After(codexTitleTimeout):
+		return
+	case <-session.done:
+		return
+	}
+	if err != nil || title == "" {
+		return
+	}
+	if _, err := session.rpcRequest("thread/name/set", map[string]any{
+		"threadId": mainThreadID,
+		"name":     title,
+	}, 5*time.Second); err != nil {
+		return
+	}
+	session.setSessionTitle(title)
+}
+
+// handleCodexTitleNotification 处理临时标题线程的通知，避免混入主会话事件。
+func (session *Session) handleCodexTitleNotification(method string, params json.RawMessage, threadID string) bool {
+	session.mu.Lock()
+	tempThreadID := session.codexTitleThreadID
+	done := session.codexTitleDone
+	session.mu.Unlock()
+	if tempThreadID == "" || threadID != tempThreadID {
+		return false
+	}
+	switch method {
+	case "item/completed":
+		var message struct {
+			Item codexItem `json:"item"`
+		}
+		if json.Unmarshal(params, &message) == nil && message.Item.Type == "agentMessage" && message.Item.Text != "" {
+			session.mu.Lock()
+			if session.codexTitleThreadID == tempThreadID {
+				session.codexTitleText = message.Item.Text
+			}
+			session.mu.Unlock()
+		}
+	case "turn/completed":
+		var message struct {
+			Turn struct {
+				Status string `json:"status"`
+				Error  *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"turn"`
+		}
+		result := codexTitleResult{}
+		if err := json.Unmarshal(params, &message); err != nil {
+			result.err = err
+		} else if message.Turn.Error != nil && message.Turn.Error.Message != "" {
+			result.err = errors.New(message.Turn.Error.Message)
+		} else {
+			session.mu.Lock()
+			result.text = session.codexTitleText
+			session.mu.Unlock()
+		}
+		if done != nil {
+			select {
+			case done <- result:
+			default:
+			}
+		}
+	}
+	return true
 }
 
 type codexItem struct {

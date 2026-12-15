@@ -129,6 +129,7 @@ func listCodexHistorySessions(directory string) ([]ExternalSessionSummary, error
 	for _, file := range files {
 		groups[file.sessionRef] = append(groups[file.sessionRef], file)
 	}
+	threadNames := readCodexThreadNames()
 	summaries := make([]ExternalSessionSummary, 0, len(groups))
 	for sessionRef, group := range groups {
 		sortCodexHistoryFiles(group)
@@ -143,7 +144,10 @@ func listCodexHistorySessions(directory string) ([]ExternalSessionSummary, error
 				updatedAt = file.at
 			}
 		}
-		title := readCodexHistoryTitle(paths)
+		title := threadNames[sessionRef]
+		if title == "" {
+			title = readCodexHistoryTitle(paths)
+		}
 		if title == "" {
 			title = "Codex · " + shortSessionRef(sessionRef)
 		}
@@ -152,6 +156,30 @@ func listCodexHistorySessions(directory string) ([]ExternalSessionSummary, error
 		})
 	}
 	return summaries, nil
+}
+
+// codexSessionIndexEntry 是 Codex 会话索引文件中的一行线程名称记录。
+type codexSessionIndexEntry struct {
+	ID         string `json:"id"`
+	ThreadName string `json:"thread_name"`
+}
+
+// readCodexThreadNames 读取会话索引里的线程名称，后出现的记录覆盖旧记录。
+func readCodexThreadNames() map[string]string {
+	names := make(map[string]string)
+	home := codexHistoryHome()
+	if home == "" {
+		return names
+	}
+	_ = scanHistoryLines(filepath.Join(home, "session_index.jsonl"), func(line []byte) error {
+		var entry codexSessionIndexEntry
+		if json.Unmarshal(line, &entry) != nil || strings.TrimSpace(entry.ID) == "" || strings.TrimSpace(entry.ThreadName) == "" {
+			return nil
+		}
+		names[entry.ID] = historyTitle(entry.ThreadName)
+		return nil
+	})
+	return names
 }
 
 var errCodexHistoryTitleFound = errors.New("codex history title found")

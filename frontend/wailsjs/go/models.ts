@@ -249,6 +249,7 @@ export namespace agent {
 	    state: string;
 	    mode: string;
 	    sessionRef?: string;
+	    title?: string;
 	    model?: string;
 	    models?: ModelInfo[];
 	    commands?: Command[];
@@ -267,6 +268,7 @@ export namespace agent {
 	        this.state = source["state"];
 	        this.mode = source["mode"];
 	        this.sessionRef = source["sessionRef"];
+	        this.title = source["title"];
 	        this.model = source["model"];
 	        this.models = this.convertValues(source["models"], ModelInfo);
 	        this.commands = this.convertValues(source["commands"], Command);

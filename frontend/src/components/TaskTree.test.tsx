@@ -1751,3 +1751,38 @@ describe('TaskTree', () => {
     expect(screen.queryByRole('button', {name: '重试命令链'})).not.toBeInTheDocument()
   })
 })
+
+describe('代理会话标题展示', () => {
+  it('优先显示手动标题，其次显示自动标题和兜底文案', () => {
+    const commonProps = {
+      tasks: [runningTask],
+      terminals: [],
+      onSelectTask: vi.fn(),
+      onSelectTerminal: vi.fn(),
+      onCreateTerminal: vi.fn(),
+      onEditTask: vi.fn(),
+      onOpenTaskFolder: vi.fn(),
+      onStartTask: vi.fn(),
+      onFinishTask: vi.fn(),
+      activeStatus: 'running' as const,
+      onChangeStatus: vi.fn(),
+    }
+    const automatic = render(
+      <TaskTree
+        {...commonProps}
+        agentSessions={[{id: 'agent-title', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', status: 'idle', title: '自动标题'}]}
+      />,
+    )
+    expect(screen.getByText('自动标题')).toBeInTheDocument()
+    automatic.unmount()
+
+    render(
+      <TaskTree
+        {...commonProps}
+        agentSessions={[{id: 'agent-title', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', status: 'idle', title: '自动标题', alias: '手动标题'}]}
+      />,
+    )
+    expect(screen.getByText('手动标题')).toBeInTheDocument()
+    expect(screen.queryByText('自动标题')).not.toBeInTheDocument()
+  })
+})

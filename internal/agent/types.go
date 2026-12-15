@@ -23,6 +23,7 @@ const (
 const (
 	EventSessionReady      = "session.ready"
 	EventSessionState      = "session.state"
+	EventSessionTitle      = "session.title"
 	EventMessageDelta      = "message.delta"
 	EventMessageCompleted  = "message.completed"
 	EventReasoningDelta    = "reasoning.delta"
@@ -55,6 +56,7 @@ type SessionInfo struct {
 	State      State                            `json:"state"`
 	Mode       settings.AgentChatPermissionMode `json:"mode"`
 	SessionRef string                           `json:"sessionRef,omitempty"`
+	Title      string                           `json:"title,omitempty"`
 	Model      string                           `json:"model,omitempty"`
 	Models     []ModelInfo                      `json:"models,omitempty"`
 	Commands   []Command                        `json:"commands,omitempty"`
@@ -136,6 +138,11 @@ type SessionReadyData struct {
 type SessionStateData struct {
 	State State  `json:"state"`
 	Mode  string `json:"mode,omitempty"`
+}
+
+// SessionTitleData 是会话自动标题更新事件的数据。
+type SessionTitleData struct {
+	Title string `json:"title"`
 }
 
 type MessageDeltaData struct {

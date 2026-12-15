@@ -307,6 +307,17 @@ type Session struct {
 	mu                  sync.Mutex
 	state               State
 	sessionRef          string
+	title               string
+	titleResolved       bool
+	titleGenerating     bool
+	firstMessage        string
+	claudeTitleRequest  string
+	claudeTitleSentAt   time.Time
+	claudeTitleRequests map[string]bool
+	claudeTitleRetries  int
+	codexTitleThreadID  string
+	codexTitleText      string
+	codexTitleDone      chan codexTitleResult
 	model               string
 	commands            []Command
 	skills              []Skill
@@ -354,6 +365,12 @@ type rpcResponse struct {
 	Error  string
 }
 
+// codexTitleResult 是 Codex 临时标题线程生成的标题文本或失败信息。
+type codexTitleResult struct {
+	text string
+	err  error
+}
+
 func (session *Session) Info() SessionInfo {
 	session.mu.Lock()
 	defer session.mu.Unlock()
@@ -365,11 +382,44 @@ func (session *Session) Info() SessionInfo {
 		State:      session.state,
 		Mode:       session.Mode,
 		SessionRef: session.sessionRef,
+		Title:      session.title,
 		Model:      session.model,
 		Models:     append([]ModelInfo(nil), session.models...),
 		Commands:   append([]Command(nil), session.commands...),
 		Skills:     append([]Skill(nil), session.skills...),
 	}
+}
+
+// recordFirstMessageLocked 记录首条用户文本，作为标题生成提示；调用方需持有 session.mu。
+func (session *Session) recordFirstMessageLocked(parts []InputPart) {
+	if session.firstMessage != "" {
+		return
+	}
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part.Type == "text" && strings.TrimSpace(part.Text) != "" {
+			texts = append(texts, strings.TrimSpace(part.Text))
+		}
+	}
+	session.firstMessage = strings.Join(texts, "\n")
+}
+
+// setSessionTitle 更新自动标题并推送标题事件，返回标题是否发生变化。
+func (session *Session) setSessionTitle(title string) bool {
+	title = strings.TrimSpace(strings.ReplaceAll(title, "\n", " "))
+	if title == "" {
+		return false
+	}
+	session.mu.Lock()
+	if session.closed || session.title == title {
+		session.mu.Unlock()
+		return false
+	}
+	session.title = title
+	session.titleResolved = true
+	session.mu.Unlock()
+	session.emit(EventSessionTitle, SessionTitleData{Title: title})
+	return true
 }
 
 func (session *Session) start() error {
@@ -469,6 +519,7 @@ func (session *Session) Send(parts []InputPart) error {
 	session.working = true
 	session.state = StateWorking
 	session.suppressAgentEvents = false
+	session.recordFirstMessageLocked(parts)
 	mode := string(session.Mode)
 	session.mu.Unlock()
 	session.emit(EventSessionState, SessionStateData{State: StateWorking, Mode: mode})
