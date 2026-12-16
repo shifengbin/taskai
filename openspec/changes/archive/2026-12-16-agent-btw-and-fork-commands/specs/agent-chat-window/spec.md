@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: 聊天命令面板支持 /btw 和 /fork
-代理聊天命令面板 MUST 提供 `/fork`（Claude 和 Codex）和 `/btw`（仅 Claude）；Codex 命令面板 MUST NOT 提供 `/btw`。这两个命令 MUST 在会话空闲或执行中都能执行，且 MUST NOT 把命令本身作为普通消息发送给代理，MUST NOT 打断或排队到当前回合。在 Codex 会话输入 `/btw` MUST 提示暂不支持。
+代理聊天命令面板 MUST 为 Claude 和 Codex 都提供 `/btw` 和 `/fork`。这两个命令 MUST 在会话空闲或执行中都能执行，且 MUST NOT 把命令本身作为普通消息发送给代理，MUST NOT 打断或排队到当前回合。
 
 #### Scenario: Claude 命令面板
 - **WHEN** 打开 Claude 会话命令面板
@@ -11,21 +11,21 @@
 
 #### Scenario: Codex 命令面板
 - **WHEN** 打开 Codex 会话命令面板
-- **THEN** 显示 `/fork`，不显示 `/btw`
+- **THEN** 显示 `/fork` 和 `/btw` 及说明
 
 #### Scenario: 执行中使用命令
 - **WHEN** 会话正在执行，用户发送 `/btw` 问题或 `/fork` 指令
 - **THEN** 命令立即执行，不进入普通消息或消息队列
 
 #### Scenario: Codex 使用 /btw
-- **WHEN** 用户在 Codex 会话输入 `/btw`
-- **THEN** 系统提示暂不支持
+- **WHEN** 用户在 Codex 会话输入 `/btw 问题`
+- **THEN** 系统执行 Codex 侧边旁聊并在旁问面板显示答案，不写入主对话
 
 ### Requirement: 旁问面板显示问答历史
-Claude 会话的旁问 MUST 在聊天区右侧的抽屉面板显示问题和答案，抽屉 MUST 覆盖在聊天区上方、不改变主工作区宽度，且 MUST NOT 写入主对话时间线。面板 MUST 显示当前会话本次应用运行期间的旁问历史，答案 MUST 支持复制；旁问历史 MUST NOT 跨应用重启保留。不带问题的 `/btw` MUST 在有历史时打开面板，没有历史时提示用法。同一会话存在正在等待答案的旁问时 MUST 提示等待，不得影响主会话。切换会话时面板 MUST 只显示该会话的旁问历史。非等待中的旁问 MUST 提供“在后台确认”操作，创建带工具权限的 fork 会话并发送包含问题和已有答案的确认指令，当前会话保持不变。
+代理会话的旁问 MUST 在聊天区右侧的抽屉面板显示问题和答案，抽屉 MUST 覆盖在聊天区上方、不改变主工作区宽度，且 MUST NOT 写入主对话时间线。面板 MUST 显示当前会话本次应用运行期间的旁问历史，答案 MUST 支持复制；旁问历史 MUST NOT 跨应用重启保留。不带问题的 `/btw` MUST 在有历史时打开面板，没有历史时提示用法。同一会话存在正在等待答案的旁问时 MUST 提示等待，不得影响主会话。切换会话时面板 MUST 只显示该会话的旁问历史。非等待中的旁问 MUST 提供“在后台确认”操作，创建带工具权限的 fork 会话并发送包含问题和已有答案的确认指令，当前会话保持不变。
 
 #### Scenario: 显示答案
-- **WHEN** Claude 返回旁问答案
+- **WHEN** 代理返回旁问答案
 - **THEN** 旁问面板显示问题和答案，主对话时间线不出现该内容
 
 #### Scenario: 不带问题打开面板

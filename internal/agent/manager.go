@@ -102,8 +102,8 @@ func (manager *Manager) AskSideQuestion(taskID, sessionID, question string, hist
 	session.mu.Lock()
 	agentKind := session.Agent
 	session.mu.Unlock()
-	if agentKind != AgentClaude {
-		return "", errors.New("Codex 会话暂不支持旁问")
+	if agentKind == AgentCodex {
+		return session.askCodexSideQuestion(question)
 	}
 	return session.AskSideQuestion(question, history)
 }
@@ -374,6 +374,9 @@ type Session struct {
 	claudeTitleRequests  map[string]bool
 	claudeTitleRetries   int
 	pendingSideQuestions map[string]chan sideQuestionResult
+	codexSideThreadID    string
+	codexSideAnswer      string
+	codexSideDone        chan codexSideTurnResult
 	codexTitleThreadID   string
 	codexTitleText       string
 	codexTitleDone       chan codexTitleResult
@@ -397,12 +400,13 @@ type Session struct {
 	pendingSteerUUIDs    map[string]bool
 	interruptRequested   bool
 
-	writeMu    sync.Mutex
-	process    *process
-	done       chan struct{}
-	rpcMu      sync.Mutex
-	pendingRPC map[string]chan rpcResponse
-	nextRPCID  int64
+	codexSideMu sync.Mutex
+	writeMu     sync.Mutex
+	process     *process
+	done        chan struct{}
+	rpcMu       sync.Mutex
+	pendingRPC  map[string]chan rpcResponse
+	nextRPCID   int64
 
 	attachmentDir string
 	attachments   map[string]Attachment
@@ -428,6 +432,12 @@ type rpcResponse struct {
 type sideQuestionResult struct {
 	answer string
 	err    error
+}
+
+// codexSideTurnResult 是 Codex 旁聊线程单个回合的结果。
+type codexSideTurnResult struct {
+	text string
+	err  error
 }
 
 // codexTitleResult 是 Codex 临时标题线程生成的标题文本或失败信息。

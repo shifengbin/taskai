@@ -7,20 +7,19 @@
 - `AgentChatView.tsx` 的命令面板由 `appCommands`（`resume`、`clear`，Codex 还有 `new`、`compact`、`stop`）和代理提供的 `session.commands`、`session.skills` 组成；应用级命令目前只在会话空闲时执行，其余命令作为普通消息发送。
 - Claude CLI 的 `initialize` 响应不包含 `/btw` 和 `/fork`，它们属于终端本地命令；实测 Claude stream-json 控制协议支持 `side_question` 请求，空闲或执行中都可返回答案，参数为 `question` 和 `history`，返回 `response`，且不会写入主会话 JSONL。
 - Claude CLI 支持 `--resume <旧ID> --fork-session --session-id <新ID>` 复制会话；实测在首个新消息前不会创建新的 JSONL 文件。
-- Codex app-server 没有旁问接口，但有 `thread/fork`（参数包含 `threadId`、`cwd`、`model`、`approvalPolicy`、`sandbox`、`ephemeral` 等）。
+- Codex app-server 没有单独旁问接口，但 Codex 内部 `/btw`（`/side` 别名）通过 `thread/fork` 创建继承历史的临时侧边线程并注入边界说明实现；旁聊可读文件/只读检查、支持多轮，不污染主线程。
 - TaskAI 一个任务可以同时打开多个代理会话，所有会话共用任务工作目录，会话可以在后台继续执行并接收统一代理事件。
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- `/btw` 在 Claude 中复用原生 `side_question`，把旁问做成独立面板，不污染主会话。
+- `/btw` 在 Claude 中复用原生 `side_question`，在 Codex 中使用临时 fork 旁聊线程，两者都显示在抽屉面板且不污染主会话。
 - `/fork` 在 Claude/Codex 中都创建同一任务下的独立后台会话，并支持可选首条指令和标题规则。
 - 两个命令在会话执行中可用，不打断、不排队到当前回合。
 
 **Non-Goals:**
 
-- 不支持 Codex 的 `/btw`（只提示暂不支持）。
 - 不为 fork 会话创建额外 git worktree 或分支。
 - 旁问历史不跨应用重启保留；不实现旁问面板的“发到主对话”操作；旁问面板只提供复制和“在后台确认”（创建 fork 会话）。
 - 不把用户手动标题写回 Claude/Codex 原生记录。
@@ -29,17 +28,25 @@
 
 ### 决策 1：应用级命令和可用时机
 
-- 命令面板中 `/fork` 对所有代理展示，`/btw` 只在 Claude 会话展示。`isAppLevelCommand` 将两者识别为应用级命令：`fork` 所有代理拦截，`btw` Claude 拦截，Codex 的 `btw` 只显示“暂不支持”提示，不作为消息发送。
+- 命令面板中 `/fork` 和 `/btw` 对所有代理展示。`isAppLevelCommand` 将两者识别为应用级命令：所有代理都拦截，不作为普通消息发送。
 - 允许 `/btw` 和 `/fork` 在会话 `idle` 或 `working` 时执行；其它应用级命令保持原来只在空闲时执行。执行 `/btw` 不写入主时间线、不进入消息队列、不中断当前回合；执行 `/fork` 不改变当前选中会话和当前回合。
 - `/btw` 解析规则：`/btw` 后内容作为问题；无内容时仅打开面板或显示用法。
 - `/fork` 解析规则：`/fork` 后的文本作为可选指令；无指令时创建空闲副本。
 
 ### 决策 2：Claude 旁问协议与面板状态
 
-- 后端新增旁问接口（例如 `AskAgentSideQuestion(taskID, sessionID, question, history)`），只允许 Claude 会话且会话未关闭。请求通过已有控制通道发送 `control_request`：`subtype: "side_question"`，携带 `question` 和 `history`（前端传入之前保存的 `{question, response}` 列表）。
+- 后端新增旁问接口（例如 `AskAgentSideQuestion(taskID, sessionID, question, history)`）按代理类型分发：Claude 通过已有控制通道发送 `control_request`：`subtype: "side_question"`，携带 `question` 和 `history`（前端传入之前保存的 `{question, response}` 列表）。
 - 在 `handleClaudeControlResponse` 中按 `request_id` 关联旁问响应，成功返回 `response.response` 文本；`control_request_progress` 等系统消息忽略；错误、超时、`side_question_cancelled`、busy 只返回给这次旁问调用，不推送主会话错误事件，不改变主会话状态。
 - 前端按会话 ID 在内存状态里保存旁问记录（仅在本次应用运行期间有效）；切换会话时只读取当前会话记录；会话关闭时清理。面板显示问题、答案和复制按钮；非等待中的条目提供“在后台确认”按钮，复用 fork 流程创建带工具的会话并发送包含问题和已有答案的确认指令；请求等待期间再次 `/btw` 提示等待。
 - 旁问面板做成聊天区右侧的覆盖式抽屉，不压缩主工作区宽度，不写入 `AgentChatSession` 时间线和本地存储；`/btw` 不带问题且无历史时显示用法提示。
+- Codex 旁问：通过现有 app-server 的 `thread/fork` 为当前线程创建临时旁聊线程（`ephemeral: true`、`sandbox: "read-only"`、`approvalPolicy: "never"`），附带 Codex 的侧聊边界说明；同一会话的多次 `/btw` 复用该线程；旁聊线程通知按 `threadId` 隔离，不进入主时间线。
+
+### 决策 2.1：Codex 旁聊线程
+
+- Codex 会话首次执行 `/btw` 且主线程已有对话时，在同一个 Codex app-server 上调用 `thread/fork` 创建 `ephemeral: true` 的临时旁聊线程，传入 `threadId`、`cwd`、`model`、`approvalPolicy: "never"`、`sandbox: "read-only"` 和包含边界说明的 `developerInstructions`，并复用该线程处理同一会话后续 `/btw`，实现多轮侧聊。
+- 旁聊线程的 turn 通过 `turn/start` 发送；按 `threadId` 过滤旁聊通知，收集 `item/completed` 的最终 `agentMessage` 文本并等待 `turn/completed`，不让旁聊消息、工具事件或状态进入主会话事件流。超时后尝试 `turn/interrupt` 并返回旁问错误。
+- 主会话没有消息或没有线程 ID 时提示先发送消息；旁聊线程只读沙箱允许读取/搜索文件和执行检查，不修改工作区，也不在主会话中弹出审批卡片。
+- 旁聊线程只在本次应用运行期间存在；主会话关闭时随 app-server 进程一起释放，不写入主会话记录或历史列表。
 
 ### 决策 3：Fork 会话创建
 
@@ -67,7 +74,8 @@
 - [Codex thread/fork 行为需验证] 需要集成测试或手动验证 `thread/fork` 对活动线程的返回结构和历史持久化 → 实现时先用协议 schema/真实 app-server 验证再接入。
 - [共享工作目录冲突] fork 会话和当前会话共用任务目录，可能同时修改同一文件 → 这是已确认的取舍，任务本身是隔离单位；后续如需隔离再引入 worktree。
 - [旁问超时/并发] Claude 旁问可能返回 busy、超时或被取消 → 后端按请求 ID 隔离错误，前端面板显示失败，不污染主会话。
-- [旁问历史仅内存] 应用重启后旁问历史清空 → 符合已确认范围，不写 localStorage 或任务文件。
+- [旁问历史仅内存] 应用重启后旁问历史和 Codex 临时旁聊线程清空 → 符合已确认范围，不写 localStorage 或任务文件。
+- [Codex 旁聊工具权限] 旁聊线程使用只读沙箱且不弹出审批，无法在旁聊里改文件 → 与“只做非修改检查”的定位一致，需要修改时使用主会话或 `/fork`。
 
 ## Migration Plan
 

@@ -1634,7 +1634,7 @@ describe('会话标题展示', () => {
 })
 
 describe('代理会话命令和旁问面板', () => {
-  it('Claude 命令面板包含 /btw 和 /fork，Codex 只包含 /fork', async () => {
+  it('Claude 和 Codex 命令面板都包含 /btw 和 /fork', async () => {
     const user = userEvent.setup()
     const claude = renderView()
     await user.type(screen.getByLabelText('代理聊天输入框'), '/')
@@ -1646,8 +1646,8 @@ describe('代理会话命令和旁问面板', () => {
     renderView({session: session({agent: 'codex'})})
     await user.type(screen.getByLabelText('代理聊天输入框'), '/')
     const codexPalette = await screen.findByTestId('agent-command-palette')
+    expect(within(codexPalette).getByText('/btw')).toBeInTheDocument()
     expect(within(codexPalette).getByText('/fork')).toBeInTheDocument()
-    expect(within(codexPalette).queryByText('/btw')).not.toBeInTheDocument()
   })
 
   it('执行中可以调用 /btw 和 /fork 且不进入消息队列', async () => {
@@ -1668,14 +1668,13 @@ describe('代理会话命令和旁问面板', () => {
     expect(view.onQueue).not.toHaveBeenCalled()
   })
 
-  it('Codex 输入 /btw 时提示暂不支持且不发送', async () => {
+  it('Codex 会话执行 /btw 时调用旁问且不发送普通消息', async () => {
     const user = userEvent.setup()
     const view = renderView({session: session({agent: 'codex'})})
     const input = screen.getByLabelText('代理聊天输入框')
     await user.type(input, '/btw 问题')
     await user.keyboard('{Enter}')
-    expect(screen.getByTestId('agent-composer-notice')).toHaveTextContent('Codex 会话暂不支持 /btw')
-    expect(view.onAskSideQuestion).not.toHaveBeenCalled()
+    expect(view.onAskSideQuestion).toHaveBeenCalledWith('问题')
     expect(view.onSend).not.toHaveBeenCalled()
     expect(view.onQueue).not.toHaveBeenCalled()
   })

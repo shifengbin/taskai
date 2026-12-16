@@ -818,11 +818,11 @@ function AgentComposer({
     const appCommands: AgentCommand[] = [
       {name: 'resume', description: '恢复历史会话', kind: 'command'},
       {name: 'clear', description: '清空当前对话', kind: 'command'},
-      ...(session.agent === 'claude' ? [{name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command' as const}] : []),
+      {name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command'},
       {name: 'fork', description: '复制当前会话到后台新会话', kind: 'command'},
     ]
     return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
-  }, [session.agent, session.commands, session.skills])
+  }, [session.commands, session.skills])
   const slashToken = slashQuery(input)
   const paletteOpen = slashToken !== undefined && !paletteDismissed
   const filteredPalette = slashToken !== undefined && paletteOpen
@@ -959,12 +959,6 @@ function AgentComposer({
         return
       }
       if (name === 'btw') {
-        if (session.agent !== 'claude') {
-          setNotice('Codex 会话暂不支持 /btw')
-          setInput('')
-          setAttachments([])
-          return
-        }
         if ((sideQuestions ?? []).some((entry) => entry.pending)) {
           setNotice('当前会话已有旁问正在等待答案，请稍后再试')
           setInput('')

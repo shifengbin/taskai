@@ -7,6 +7,8 @@
 - [x] 1.3 在 `internal/agent/codex.go` 实现 Codex fork 会话创建：在源会话 app-server 调用 `thread/fork` 获取新线程，使用恢复流程创建新 TaskAI 会话并继承权限模式、模型和启动命令；验证 fake app-server 测试覆盖 `thread/fork` 参数、新线程接管、失败清理，并确认返回结构。
 - [x] 1.4 在 `internal/agent/manager.go` 增加旁问和 fork 的会话级接口：校验代理类型（旁问仅 Claude）、会话未关闭、目标会话存在、并发请求边界和空会话检测；验证 `go test -race ./internal/agent` 相关用例通过。
 
+- [x] 1.5 在 `internal/agent/codex.go` 实现 Codex `/btw` 侧边旁聊：通过 `thread/fork` 创建临时只读旁聊线程、注入边界说明、复用线程支持多轮追问并过滤旁聊事件；验证 fake app-server 测试覆盖参数、答案返回、多轮复用、事件隔离和空会话提示。
+
 ## 2. 跨层绑定与事件
 
 - [x] 2.1 在 `internal/desktopapi/app.go` 增加旁问和 fork 绑定方法，并补充跨层测试验证创建出的 fork 会话信息、旁问结果和错误返回；验证 `go test ./internal/desktopapi` 通过。

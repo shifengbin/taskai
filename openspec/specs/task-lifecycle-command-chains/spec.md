@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change add-task-lifecycle-command-chains. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: 全局生命周期命令管理
 系统 SHALL 提供全局生命周期命令库。每个自定义命令 MUST 包含稳定 ID、非空名称、非空可执行命令、逐行参数和至少一个钩子适用范围；名称用于用户识别，ID 用于链引用。系统 SHALL 始终提供“创建任务工作目录”“删除任务工作目录”和“同步任务目录链接”三个内置目录命令，且用户不得编辑或删除它们；创建命令仅适用于 `beforeStart`，删除命令仅适用于 `postEnd`，同步命令适用于 `beforeStart`、`postStart` 与 `updateTask` 且不接受链级参数。同步命令的使用说明 MUST 明确其处理任务绑定模板中所有 `directories` 类型字段、字段键无需固定且可由用户自定义。
 
@@ -244,29 +246,6 @@ TBD - created by archiving change add-task-lifecycle-command-chains. Update Purp
 - **WHEN** 系统执行任意生命周期钩子中的命令
 - **THEN** 系统继续按该钩子的既有任务工作区规则执行，不得因任务链选择为空而将命令目录改为当前用户的 Home 目录
 
-### Requirement: 新安装默认提供公司框架预设
-系统 SHALL 在没有持久化数据的新安装中同时创建“默认预设”和“公司框架”两个生命周期命令链预设，并 MUST 将“公司框架”设为默认预设。“公司框架” MUST 使用稳定 ID，其 `beforeStart` MUST 选择 `iterations-ai`，`postEnd` MUST 选择“删除任务工作目录”，`updateTask` MUST 选择稳定仓库更新链，`postStart` 与 `beforeEnd` MUST 保持为空。“默认预设” MUST 继续保留原有创建和删除任务工作目录的映射。两个预设 MUST 继续作为普通预设参与现有编辑、复制、删除和引用校验，任务 MUST 只保存展开后的链映射。
-
-#### Scenario: 新安装生成两个预设并默认选择公司框架
-- **WHEN** 用户首次启动且应用数据目录中不存在持久化数据文件
-- **THEN** 设置包含“默认预设”和“公司框架”，默认预设 ID 指向“公司框架”，且公司框架仅在开始前、结束后和任务更新三个钩子保存指定命令链
-
-#### Scenario: 新任务自动使用公司框架
-- **WHEN** 新安装用户打开新建任务表单
-- **THEN** 表单选择“公司框架”，开始前显示 `iterations-ai`，结束后显示“删除任务工作目录”，任务更新显示“更新框架仓库”，开始后和结束前显示不执行命令链
-
-#### Scenario: 新任务保存展开后的公司框架映射
-- **WHEN** 新安装用户保持默认选择并创建未执行任务，随后重新编辑该任务
-- **THEN** 任务保存并重新显示公司框架对应的三个链 ID，而不保存或依赖公司框架预设 ID
-
-#### Scenario: 已有设置不注入公司框架
-- **WHEN** 应用加载已经存在的持久化设置，无论其中是否已有生命周期预设或默认预设选择
-- **THEN** 系统不得因本次变更新增“公司框架”、切换默认预设或改写已有预设内容
-
-#### Scenario: 公司框架仍可由用户管理
-- **WHEN** 新安装用户编辑、复制或删除“公司框架”预设
-- **THEN** 系统使用现有普通预设规则保存操作，删除当前默认的公司框架时清空默认预设 ID，且不修改已创建任务的链映射
-
 ### Requirement: 系统默认链自动包含目录链接同步
 
 系统 SHALL 提供稳定的“同步任务目录链接”命令链，该链只引用同名系统命令并适用于 `beforeStart`、`postStart` 与 `updateTask`。系统默认“创建任务工作目录”链 MUST 依次执行创建工作目录和同步目录链接；`iterations-ai` 链 MUST 依次执行更新默认分支、创建工作目录、同步目录链接、克隆指定仓库、生成清单和克隆 Git 仓库；“更新仓库”或新安装中的“更新框架仓库”链 MUST 先同步目录链接，再执行更新默认分支、生成清单和克隆 Git 仓库。“删除任务工作目录”链 MUST 保持原命令顺序。系统 MUST NOT 自动修改用户创建的命令链。
@@ -306,3 +285,32 @@ TBD - created by archiving change add-task-lifecycle-command-chains. Update Purp
 #### Scenario: 保留自定义任务选择
 - **WHEN** 既有任务的任一钩子选择不完整匹配旧系统默认映射
 - **THEN** 升级保留该任务全部链选择，不自动增加 `updateTask` 同步链
+
+### Requirement: 新安装默认提供普通 git 仓预设
+
+系统 SHALL 在没有持久化数据的新安装中创建“默认预设”“公司框架”和“普通git仓”三个生命周期命令链预设，并 MUST 将“普通git仓”设为默认预设。“普通git仓” MUST 使用稳定 ID，其 `beforeStart` MUST 选择新内置“git克隆”链，`postEnd` MUST 选择“删除任务工作目录”，`updateTask` MUST 选择新内置“普通git更新”链，`postStart` 与 `beforeEnd` MUST 保持为空。“公司框架” MUST 保持原有 `iterations-ai`、删除任务工作目录和稳定仓库更新链的映射；“默认预设” MUST 继续保留原有创建和删除任务工作目录的映射。三个预设 MUST 继续作为普通预设参与现有编辑、复制、删除和引用校验，任务 MUST 只保存展开后的链映射。升级既有设置时 MUST NOT 补入“普通git仓”或改写已有预设和默认预设选择。
+
+#### Scenario: 新安装生成三个预设并默认选择普通 git 仓
+
+- **WHEN** 用户首次启动且应用数据目录中不存在持久化数据文件
+- **THEN** 设置包含“默认预设”“公司框架”和“普通git仓”，默认预设 ID 指向“普通git仓”，且普通git仓仅在开始前、结束后和任务更新三个钩子保存指定命令链
+
+#### Scenario: 新任务自动使用普通 git 仓
+
+- **WHEN** 新安装用户打开新建任务表单
+- **THEN** 表单选择“普通git仓”，开始前显示“git克隆”，结束后显示“删除任务工作目录”，任务更新显示“普通git更新”，开始后和结束前显示不执行命令链
+
+#### Scenario: 公司框架仍可手动选择
+
+- **WHEN** 新安装用户选择“公司框架”预设
+- **THEN** 表单使用公司框架原有的 iterations-ai、删除任务工作目录和更新框架仓库映射
+
+#### Scenario: 新任务保存展开后的普通 git 仓映射
+
+- **WHEN** 新安装用户保持默认选择并创建未执行任务，随后重新编辑该任务
+- **THEN** 任务保存并重新显示普通git仓对应的三个链 ID，而不保存或依赖预设 ID
+
+#### Scenario: 已有设置不注入普通 git 仓
+
+- **WHEN** 应用加载已经存在的持久化设置，无论其中是否已有生命周期预设或默认预设选择
+- **THEN** 系统不得新增“普通git仓”、切换默认预设或改写已有预设内容

@@ -252,7 +252,7 @@ func TestManagerSideQuestionValidation(t *testing.T) {
 	codexSession.ID = "codex-1"
 	codexSession.TaskID = "task-1"
 	manager.sessions["codex-1"] = codexSession
-	if _, err := manager.AskSideQuestion("task-1", "codex-1", "问题", nil); err == nil || !strings.Contains(err.Error(), "暂不支持") {
+	if _, err := manager.AskSideQuestion("task-1", "codex-1", "问题", nil); err == nil || !strings.Contains(err.Error(), "尚未就绪") {
 		t.Fatalf("Codex 旁问 error = %v", err)
 	}
 	if _, err := manager.AskSideQuestion("task-1", "missing", "问题", nil); err == nil {
