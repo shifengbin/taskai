@@ -180,6 +180,38 @@ const fixedTaskMenuItems = [
   {id: 'system.toggle-shelved', kind: 'toggle-shelved', name: '搁置任务', unshelveName: '取消搁置', showTerminal: false},
 ]
 
+function mockBackgroundAgentSessions(background: string) {
+  saveAgentOpenState({
+    sessions: [
+      {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-one', title: '会话一'},
+      {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-two', title: '会话二'},
+    ],
+    selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-one'},
+  })
+  bindings.GetSettings.mockResolvedValue({
+    workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+    agentChatBackground: background,
+  })
+  bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID: string, _agent: string, sessionRef: string) => ({
+    items: [{
+      id: sessionRef === 'ref-one' ? 'u1' : 'u2',
+      kind: 'user',
+      text: sessionRef === 'ref-one' ? '会话一历史' : '会话二历史',
+    }],
+    nextCursor: '',
+    hasMore: false,
+  }))
+  bindings.ResumeAgentChat.mockImplementation(async (_taskID: string, _agent: string, sessionRef: string) => ({
+    id: sessionRef === 'ref-one' ? 'session-one' : 'session-two',
+    taskId: 'task-1',
+    agent: 'claude',
+    state: 'idle',
+    mode: 'bypass',
+    sessionRef,
+    title: sessionRef === 'ref-one' ? '会话一' : '会话二',
+  }))
+}
+
 function dispatchPointerEvent(target: Element, type: string, pointerId: number, clientX: number, clientY: number) {
   const event = new MouseEvent(type, {bubbles: true, cancelable: true, button: 0, clientX, clientY})
   Object.defineProperty(event, 'pointerId', {configurable: true, value: pointerId})
@@ -1594,7 +1626,7 @@ describe('App confirmation flows', () => {
     await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({terminalFontFamily: 'Fira Code'})))
   })
 
-  it('选择聊天背景后保存并应用到聊天窗口', async () => {
+  it('选择聊天背景后保存并应用到右侧内容区', async () => {
     const user = userEvent.setup()
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-bg', title: '背景测试'}],
@@ -1614,13 +1646,13 @@ describe('App confirmation flows', () => {
     expect(await screen.findByText('背景测试历史')).toBeInTheDocument()
     await user.click(screen.getByRole('button', {name: '设置'}))
     await user.click(await screen.findByRole('button', {name: '选择背景'}))
-    expect(await screen.findByAltText('聊天背景预览')).toHaveAttribute('src', `/agent-chat-background/${name}`)
+    expect(await screen.findByAltText('背景预览')).toHaveAttribute('src', `/agent-chat-background/${name}`)
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatBackground: name})))
-    const view = screen.getByTestId('agent-chat-view')
-    expect(view).toHaveClass('agent-chat-view-with-background')
-    expect(view.style.getPropertyValue('--agent-chat-background-image')).toBe(`url("/agent-chat-background/${name}")`)
+    const layer = screen.getByTestId('content-pane-background')
+    expect(layer).toHaveClass('taskai-content-background--image')
+    expect(layer.style.getPropertyValue('--agent-chat-background-image')).toBe(`url("/agent-chat-background/${name}")`)
   })
 
   it('取消设置不保存背景，背景文件缺失时显示提示', async () => {
@@ -1632,13 +1664,13 @@ describe('App confirmation flows', () => {
 
     await user.click(await screen.findByRole('button', {name: '设置'}))
     await user.click(await screen.findByRole('button', {name: '选择背景'}))
-    fireEvent.error(await screen.findByAltText('聊天背景预览'))
+    fireEvent.error(await screen.findByAltText('背景预览'))
     expect(await screen.findByText('背景文件缺失或无法读取，请重新选择。')).toBeInTheDocument()
     await user.click(screen.getByRole('button', {name: '取消'}))
     expect(bindings.SaveSettings).not.toHaveBeenCalled()
   })
 
-  it('选择视频背景后预览并应用到聊天窗口', async () => {
+  it('选择视频背景后预览并应用到右侧内容区', async () => {
     const user = userEvent.setup()
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-video', title: '视频背景测试'}],
@@ -1664,11 +1696,84 @@ describe('App confirmation flows', () => {
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatBackground: name})))
-    const view = screen.getByTestId('agent-chat-view')
-    const chatVideo = view.querySelector('video')
+    const layer = screen.getByTestId('content-pane-background')
+    const chatVideo = layer.querySelector('video')
     expect(chatVideo).not.toBeNull()
     expect(chatVideo).toHaveAttribute('src', `http://127.0.0.1:39000/agent-chat-background/${name}`)
-    expect(view).not.toHaveClass('agent-chat-view-with-background')
+    expect(layer).not.toHaveClass('taskai-content-background--image')
+  })
+
+  it('切换代理会话和任务详情时不重建右侧公共背景', async () => {
+    const user = userEvent.setup()
+    const name = 'agent-chat-background-0123456789abcdef.mp4'
+    mockBackgroundAgentSessions(name)
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    try {
+      render(<App/>)
+
+      expect(await screen.findByText('会话一历史')).toBeInTheDocument()
+      const layer = screen.getByTestId('content-pane-background')
+      const video = layer.querySelector('video') as HTMLVideoElement
+      expect(video).not.toBeNull()
+      expect(video).toHaveAttribute('src', `http://127.0.0.1:39000/agent-chat-background/${name}`)
+      play.mockClear()
+      pause.mockClear()
+
+      await user.click(await screen.findByRole('tab', {name: /执行中/}))
+      const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+      await user.click(within(taskTree).getByRole('button', {name: /会话二/}))
+      await waitFor(() => expect(within(screen.getByTestId('agent-chat-timeline')).getByText('会话二历史')).toBeInTheDocument())
+      expect(screen.getByTestId('content-pane-background')).toBe(layer)
+      expect(layer.querySelector('video')).toBe(video)
+      expect(play).not.toHaveBeenCalled()
+      expect(pause).not.toHaveBeenCalled()
+
+      await user.click(within(taskTree).getByText('清理临时文件'))
+      await waitFor(() => expect(screen.queryByTestId('agent-chat-view')).not.toBeInTheDocument())
+      expect(screen.getByTestId('content-pane-background')).toBe(layer)
+      expect(layer.querySelector('video')).toBe(video)
+    } finally {
+      play.mockRestore()
+      pause.mockRestore()
+    }
+  })
+
+  it('切到终端时暂停公共背景视频并在返回代理会话后恢复', async () => {
+    const user = userEvent.setup()
+    const name = 'agent-chat-background-0123456789abcdef.mp4'
+    mockBackgroundAgentSessions(name)
+    bindings.CreateTerminal.mockResolvedValue({id: 'terminal-1', taskId: 'task-1', state: 'active', title: 'zsh', command: 'zsh'})
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    try {
+      render(<App/>)
+
+      expect(await screen.findByText('会话一历史')).toBeInTheDocument()
+      const layer = screen.getByTestId('content-pane-background')
+      const video = layer.querySelector('video') as HTMLVideoElement
+      await user.click(await screen.findByRole('tab', {name: /执行中/}))
+      const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+      play.mockClear()
+      pause.mockClear()
+
+      await user.click(screen.getByRole('button', {name: '任务操作'}))
+      await user.click(screen.getByRole('menuitem', {name: '新增终端'}))
+      expect(await screen.findByText('终端视图')).toBeInTheDocument()
+      expect(pause).toHaveBeenCalled()
+      expect(screen.getByTestId('content-pane-background')).toBe(layer)
+      expect(layer.querySelector('video')).toBe(video)
+
+      play.mockClear()
+      await user.click(within(taskTree).getByRole('button', {name: /会话一/}))
+      await waitFor(() => expect(screen.getByTestId('agent-chat-timeline')).toBeInTheDocument())
+      expect(play).toHaveBeenCalled()
+      expect(screen.getByTestId('content-pane-background')).toBe(layer)
+      expect(layer.querySelector('video')).toBe(video)
+    } finally {
+      play.mockRestore()
+      pause.mockRestore()
+    }
   })
 
   it('减少动态效果时视频背景预览不自动播放', async () => {

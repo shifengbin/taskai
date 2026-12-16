@@ -64,8 +64,6 @@ export interface AgentChatViewProps {
   onLoadOlderHistory?(): void
   onRetryRestore?(): void
   focusRequest?: number
-  backgroundImage?: string
-  backgroundVideo?: string
   onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
   onClearChat(): void
   onRetryLastMessage(): void
@@ -115,8 +113,6 @@ function AgentChatViewImpl({
   onLoadOlderHistory = () => {},
   onRetryRestore,
   focusRequest = 0,
-  backgroundImage,
-  backgroundVideo,
   onCheckAttachmentPaths,
   onClearChat,
   onRetryLastMessage,
@@ -145,9 +141,6 @@ function AgentChatViewImpl({
   const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
-  const [videoReady, setVideoReady] = useState(false)
-  const [videoFailed, setVideoFailed] = useState(false)
-  const videoRef = useRef<HTMLVideoElement | null>(null)
   const reducedMotion = usePrefersReducedMotion()
   const entries = useMemo(() => groupThinkingWithTools(chat.items), [chat.items])
   // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
@@ -194,38 +187,11 @@ function AgentChatViewImpl({
     historyRequestRef.current = false
   }, [session.id])
 
-  useEffect(() => {
-    setVideoReady(false)
-    setVideoFailed(false)
-  }, [backgroundVideo])
-
-  // 背景视频持续循环播放；仅页面隐藏时暂停，恢复可见后继续。
-  useEffect(() => {
-    const video = videoRef.current
-    if (!video || !backgroundVideo || reducedMotion || videoFailed) {
-      return
-    }
-    const sync = () => {
-      if (document.hidden) {
-        video.pause()
-        return
-      }
-      const playing = video.play()
-      if (playing) {
-        void playing.catch(() => {})
-      }
-    }
-    sync()
-    document.addEventListener('visibilitychange', sync)
-    return () => document.removeEventListener('visibilitychange', sync)
-  }, [backgroundVideo, reducedMotion, videoFailed])
-
   const sessionTitle = session.alias?.trim() || session.title?.trim() || '新会话'
   const selectedModel = session.models?.find((model) => model.value === session.model || model.resolvedModel === session.model)
   const modelLabel = selectedModel?.displayName || session.model || '默认模型'
   const modelSelectionDisabled = session.readOnly || session.state !== 'idle' || (session.models?.length ?? 0) === 0
   const activity = workingActivity(session, chat)
-  const showVideo = Boolean(backgroundVideo) && !reducedMotion && !videoFailed
 
   const scrollToBottom = () => {
     const element = scrollRef.current
@@ -338,33 +304,12 @@ function AgentChatViewImpl({
 
   return (
     <div
-      className={cn('relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink', backgroundImage && 'agent-chat-view-with-background')}
+      className="taskai-agent-chat relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink"
       data-testid="agent-chat-view"
-      style={{
-        '--wails-drop-target': 'drop',
-        ...(backgroundImage ? {'--agent-chat-background-image': `url("${backgroundImage}")`} : {}),
-      } as CSSProperties}
+      style={{'--wails-drop-target': 'drop'} as CSSProperties}
       onPaste={(event) => composerRef.current?.handlePaste(event)}
     >
-      {showVideo && (
-        <>
-          <video
-            ref={videoRef}
-            className={cn('pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-300', videoReady ? 'opacity-100' : 'opacity-0')}
-            src={backgroundVideo}
-            autoPlay
-            loop
-            muted
-            playsInline
-            aria-hidden="true"
-            tabIndex={-1}
-            onCanPlay={() => setVideoReady(true)}
-            onError={() => setVideoFailed(true)}
-          />
-          <div className="pointer-events-none absolute inset-0" style={{backgroundColor: 'var(--snap-surface)'}}/>
-        </>
-      )}
-      {/* 内容层始终位于视频和遮罩之上。 */}
+      {/* 内容层位于右侧内容区公共背景和遮罩之上。 */}
       <div className="relative z-10 flex h-full min-h-0 min-w-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
@@ -818,11 +763,11 @@ function AgentComposer({
     const appCommands: AgentCommand[] = [
       {name: 'resume', description: '恢复历史会话', kind: 'command'},
       {name: 'clear', description: '清空当前对话', kind: 'command'},
-      ...(session.agent === 'claude' ? [{name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command' as const}] : []),
+      {name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command'},
       {name: 'fork', description: '复制当前会话到后台新会话', kind: 'command'},
     ]
     return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
-  }, [session.agent, session.commands, session.skills])
+  }, [session.commands, session.skills])
   const slashToken = slashQuery(input)
   const paletteOpen = slashToken !== undefined && !paletteDismissed
   const filteredPalette = slashToken !== undefined && paletteOpen
@@ -959,12 +904,6 @@ function AgentComposer({
         return
       }
       if (name === 'btw') {
-        if (session.agent !== 'claude') {
-          setNotice('Codex 会话暂不支持 /btw')
-          setInput('')
-          setAttachments([])
-          return
-        }
         if ((sideQuestions ?? []).some((entry) => entry.pending)) {
           setNotice('当前会话已有旁问正在等待答案，请稍后再试')
           setInput('')
