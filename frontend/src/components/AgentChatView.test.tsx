@@ -1,7 +1,7 @@
 import {cloneElement, useState, type ComponentType} from 'react'
 import {act, cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {AgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
@@ -29,10 +29,6 @@ vi.mock('react-markdown', async (importOriginal) => {
       return ActualMarkdown(props)
     },
   }
-})
-
-beforeEach(() => {
-  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
 })
 
 afterEach(() => {
@@ -86,8 +82,6 @@ function renderView(overrides: {
   onLoadOlderHistory?: ReturnType<typeof vi.fn>
   onRetryRestore?: ReturnType<typeof vi.fn>
   focusRequest?: number
-  backgroundImage?: string
-  backgroundVideo?: string
   onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
@@ -157,8 +151,6 @@ function renderView(overrides: {
       onLoadOlderHistory={onLoadOlderHistory}
       onRetryRestore={overrides.onRetryRestore}
       focusRequest={overrides.focusRequest ?? 0}
-      backgroundImage={overrides.backgroundImage}
-      backgroundVideo={overrides.backgroundVideo}
       onCheckAttachmentPaths={onCheckAttachmentPaths}
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
@@ -282,20 +274,6 @@ function mockTextSelection(rect: {left: number; top: number; right: number; bott
     removeAllRanges,
   } as unknown as Selection)
   return removeAllRanges
-}
-
-/** 模拟视频播放接口，便于断言暂停和恢复。 */
-function mockVideoPlayback() {
-  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
-  const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
-  return {
-    play,
-    pause,
-    restore: () => {
-      play.mockRestore()
-      pause.mockRestore()
-    },
-  }
 }
 
 describe('AgentChatView', () => {
@@ -953,148 +931,6 @@ describe('AgentChatView', () => {
     fireEvent.click(screen.getByRole('button', {name: '切换会话'}))
     fireEvent.wheel(screen.getByTestId('agent-chat-timeline'), {deltaY: -120})
     expect(onLoadOlderHistory).toHaveBeenCalledTimes(2)
-  })
-
-  it('applies the chat background image with a theme scrim', () => {
-    renderView({backgroundImage: '/agent-chat-background/agent-chat-background-0123456789abcdef.png'})
-    const view = screen.getByTestId('agent-chat-view')
-    expect(view).toHaveClass('agent-chat-view-with-background')
-    expect(view.style.getPropertyValue('--agent-chat-background-image')).toBe('url("/agent-chat-background/agent-chat-background-0123456789abcdef.png")')
-  })
-
-  it('keeps the default surface without a background image', () => {
-    renderView()
-    const view = screen.getByTestId('agent-chat-view')
-    expect(view).not.toHaveClass('agent-chat-view-with-background')
-    expect(view.style.getPropertyValue('--agent-chat-background-image')).toBe('')
-  })
-
-  it('renders a muted looping video background', () => {
-    renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-    const video = document.querySelector('video') as HTMLVideoElement
-    expect(video).toBeInTheDocument()
-    expect(video).toHaveAttribute('src', '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4')
-    expect(video.autoplay).toBe(true)
-    expect(video.loop).toBe(true)
-    expect(video.muted).toBe(true)
-    expect(video.playsInline).toBe(true)
-    expect(screen.getByLabelText('代理聊天输入框')).toBeInTheDocument()
-  })
-
-  it('does not immediately replay the background video on ended or pause', () => {
-    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
-    try {
-      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-      const video = document.querySelector('video') as HTMLVideoElement
-      play.mockClear()
-      video.currentTime = 12
-      fireEvent.ended(video)
-      fireEvent.pause(video)
-      expect(play).not.toHaveBeenCalled()
-      expect(video.currentTime).toBe(12)
-    } finally {
-      play.mockRestore()
-    }
-  })
-
-  it('keeps the background video playing while the agent is working', () => {
-    const media = mockVideoPlayback()
-    try {
-      renderView({
-        session: session({state: 'working'}),
-        backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
-      })
-      expect(media.play).toHaveBeenCalled()
-      expect(media.pause).not.toHaveBeenCalled()
-    } finally {
-      media.restore()
-    }
-  })
-
-  it('keeps the background video playing while waiting for a question', () => {
-    const media = mockVideoPlayback()
-    try {
-      renderView({
-        session: session({state: 'idle', status: 'question'}),
-        backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
-      })
-      expect(media.play).toHaveBeenCalled()
-      expect(media.pause).not.toHaveBeenCalled()
-    } finally {
-      media.restore()
-    }
-  })
-
-  it('does not pause when the session state changes during a turn', () => {
-    const media = mockVideoPlayback()
-    try {
-      const view = renderView({
-        session: session({state: 'idle'}),
-        backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4',
-      })
-      media.play.mockClear()
-      media.pause.mockClear()
-      view.rerender(cloneElement(view.element, {
-        session: session({state: 'working', status: 'working'}),
-      }))
-      expect(media.pause).not.toHaveBeenCalled()
-    } finally {
-      media.restore()
-    }
-  })
-
-  it('plays the background video when the session is idle', () => {
-    const media = mockVideoPlayback()
-    try {
-      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-      expect(media.play).toHaveBeenCalled()
-    } finally {
-      media.restore()
-    }
-  })
-
-  it('pauses when hidden and resumes when visible', () => {
-    const media = mockVideoPlayback()
-    try {
-      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-      media.play.mockClear()
-      Object.defineProperty(document, 'hidden', {configurable: true, value: true})
-      act(() => {
-        document.dispatchEvent(new Event('visibilitychange'))
-      })
-      expect(media.pause).toHaveBeenCalled()
-
-      Object.defineProperty(document, 'hidden', {configurable: true, value: false})
-      act(() => {
-        document.dispatchEvent(new Event('visibilitychange'))
-      })
-      expect(media.play).toHaveBeenCalled()
-    } finally {
-      delete (document as {hidden?: boolean}).hidden
-      media.restore()
-    }
-  })
-
-  it('hides the video background after a playback error', async () => {
-    renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-    const video = document.querySelector('video') as HTMLVideoElement
-    fireEvent.error(video)
-    await waitFor(() => expect(document.querySelector('video')).toBeNull())
-  })
-
-  it('does not render a video background when reduced motion is requested', () => {
-    const original = window.matchMedia
-    window.matchMedia = vi.fn().mockReturnValue({
-      matches: true,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }) as unknown as typeof window.matchMedia
-    try {
-      renderView({backgroundVideo: '/agent-chat-background/agent-chat-background-0123456789abcdef.mp4'})
-      expect(document.querySelector('video')).toBeNull()
-    } finally {
-      window.matchMedia = original
-    }
   })
 
   it('focuses the chat input when a focus request arrives', () => {

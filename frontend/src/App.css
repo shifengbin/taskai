@@ -50,6 +50,9 @@ html, body, #root {
     linear-gradient(color-mix(in srgb, var(--snap-outline) 30%, transparent) 1px, transparent 1px);
   background-size: 32px 32px;
 }
+.taskai-content-pane[data-has-background="true"] .taskai-agent-chat {
+  background-color: transparent;
+}
 
 /* 任务卡：Nebula 的细边框、任务色内嵌标记和透明表面。 */
 .taskai-task-row {

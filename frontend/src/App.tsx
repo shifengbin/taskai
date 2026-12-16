@@ -52,6 +52,7 @@ import {GitLabImportDialog} from './components/GitLabImportDialog'
 import {TerminalShortcutSettings} from './components/TerminalShortcutSettings'
 import {TerminalView} from './components/TerminalView'
 import {SelectedAgentChatView} from './components/AgentChatView'
+import {ContentPaneBackground} from './components/ContentPaneBackground'
 import {
 	appendUserMessage,
 	applyAgentEvent,
@@ -2305,7 +2306,13 @@ const closeTerminal = async (terminal: TerminalRecord) => {
             }}
             className="taskai-panel-resizer w-[6px] cursor-col-resize bg-snap-outline/25 transition-colors hover:bg-snap-cobalt"
           />
-          <div className="taskai-content-pane" style={{minWidth: 0, minHeight: 0}}>
+          <div className="taskai-content-pane" data-has-background={agentBackgroundKind ? 'true' : undefined} style={{minWidth: 0, minHeight: 0}}>
+            <ContentPaneBackground
+              backgroundImage={agentBackgroundKind === 'image' ? agentBackgroundURL : undefined}
+              backgroundVideo={agentBackgroundKind === 'video' ? agentBackgroundVideoURL : undefined}
+              paused={Boolean(selectedTerminal)}
+            />
+            <div className="relative z-10 h-full min-h-0 min-w-0">
             {selectedAgentSession ? (
               <SelectedAgentChatView
                 key={selectedAgentSession.id}
@@ -2337,8 +2344,6 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 onLoadOlderHistory={() => void loadOlderAgentHistory(selectedAgentSession)}
                 onRetryRestore={selectedAgentSession.readOnly ? () => void retryReadOnlyAgentSession(selectedAgentSession) : undefined}
                 focusRequest={agentInputFocusRequest}
-                backgroundImage={agentBackgroundKind === 'image' ? agentBackgroundURL : undefined}
-                backgroundVideo={agentBackgroundKind === 'video' ? agentBackgroundVideoURL : undefined}
                 onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
                 onClearChat={() => clearAgentChat(selectedAgentSession)}
                 onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
@@ -2402,6 +2407,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 				onCopyLifecycleCommandInput={(taskID) => void copyLifecycleCommandInput(taskID).catch((error) => showError(error, setMessage))}
 			/>
             )}
+            </div>
           </div>
         </div>
       </div>
@@ -2793,7 +2799,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <option value="dark">暗色</option>
                   </select>
                 </Field>
-                <Field label="聊天代理背景" hint="支持图片和视频，背景会铺满整个代理聊天页面，并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用。">
+                <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景。">
                   <div className="grid gap-2">
                     {settingsDraft?.agentChatBackground?.trim() ? (
                       <div className="relative h-28 overflow-hidden rounded-snap border-2 border-snap-outline">
@@ -2812,7 +2818,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                           <img
                             data-testid="agent-chat-background-preview"
                             src={agentChatBackgroundURL(settingsDraft.agentChatBackground)}
-                            alt="聊天背景预览"
+                            alt="背景预览"
                             className="h-full w-full object-cover"
                             onError={() => setAgentChatBackgroundPreviewError('背景文件缺失或无法读取，请重新选择。')}
                           />
