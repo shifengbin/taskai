@@ -293,6 +293,20 @@ export namespace agent {
 		    return a;
 		}
 	}
+	export class SideQuestionTurn {
+	    question: string;
+	    response: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new SideQuestionTurn(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.question = source["question"];
+	        this.response = source["response"];
+	    }
+	}
 
 }
 

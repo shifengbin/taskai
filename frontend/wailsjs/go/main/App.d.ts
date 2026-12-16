@@ -19,6 +19,8 @@ export function AddAgentAttachmentPaths(arg1:string,arg2:string,arg3:Array<strin
 
 export function AnswerAgentQuestion(arg1:string,arg2:string,arg3:string,arg4:Array<agent.QuestionAnswer>):Promise<void>;
 
+export function AskAgentSideQuestion(arg1:string,arg2:string,arg3:string,arg4:Array<agent.SideQuestionTurn>):Promise<string>;
+
 export function CheckAgentAttachmentPaths(arg1:Array<string>):Promise<Array<agent.AttachmentPathCheck>>;
 
 export function ClearSelectedTerminal():Promise<void>;
@@ -72,6 +74,8 @@ export function DetectShells():Promise<Array<string>>;
 export function ExecuteTaskMenuCommand(arg1:string,arg2:string,arg3:number,arg4:number):Promise<application.TaskMenuCommandResult>;
 
 export function FinishTask(arg1:string):Promise<task.Task>;
+
+export function ForkAgentChat(arg1:string,arg2:string):Promise<agent.SessionInfo>;
 
 export function GetAgentChatBackgroundBaseURL():Promise<string>;
 

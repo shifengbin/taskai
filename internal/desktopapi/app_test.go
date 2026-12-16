@@ -1825,6 +1825,106 @@ func TestAppPublishesAgentSessionTitleEvent(t *testing.T) {
 	}
 }
 
+func TestAppAgentSideQuestionAndFork(t *testing.T) {
+	claudeHome := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeHome)
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	created, err := app.CreateTask("代理旁问和分叉", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeForkScript(t, t.TempDir())
+
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	_, directory, _, err := app.taskOperationContext(created.ID)
+	if err != nil {
+		t.Fatalf("taskOperationContext() error = %v", err)
+	}
+	projectFolder := filepath.Join(claudeHome, "projects", testClaudeSlug(directory))
+	if err := os.MkdirAll(projectFolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(projectFolder, info.SessionRef+".jsonl"),
+		[]byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"你好"}]}}`+"\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	answer, err := app.AskAgentSideQuestion(created.ID, info.ID, "之前问了什么？", []agent.SideQuestionTurn{{Question: "你好", Response: "问候"}})
+	if err != nil {
+		t.Fatalf("AskAgentSideQuestion() error = %v", err)
+	}
+	if answer != "旁问答案" {
+		t.Fatalf("旁问答案 = %q", answer)
+	}
+	if _, err := app.AskAgentSideQuestion(created.ID, "missing-session", "问题", nil); err == nil {
+		t.Fatal("不存在的会话旁问应返回错误")
+	}
+
+	forked, err := app.ForkAgentChat(created.ID, info.ID)
+	if err != nil {
+		t.Fatalf("ForkAgentChat() error = %v", err)
+	}
+	defer app.CloseAgentChat(created.ID, forked.ID)
+	if forked.ID == info.ID || forked.Agent != agent.AgentClaude || forked.SessionRef == "" || forked.SessionRef == info.SessionRef {
+		t.Fatalf("fork 会话信息 = %#v", forked)
+	}
+	if _, err := app.ForkAgentChat(created.ID, "missing-session"); err == nil {
+		t.Fatal("不存在的会话 fork 应返回错误")
+	}
+	if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
+		t.Fatalf("CloseAgentChat() error = %v", err)
+	}
+}
+
+func testClaudeSlug(path string) string {
+	var builder strings.Builder
+	for _, char := range path {
+		if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' {
+			builder.WriteRune(char)
+		} else {
+			builder.WriteByte('-')
+		}
+	}
+	return builder.String()
+}
+
+func writeFakeClaudeForkScript(t *testing.T, directory string) {
+	t.Helper()
+	script := `#!/bin/sh
+sid=""
+prev=""
+fork=0
+for arg in "$@"; do
+  if [ "$prev" = "--session-id" ]; then sid="$arg"; fi
+  if [ "$arg" = "--fork-session" ]; then fork=1; fi
+  prev="$arg"
+done
+if [ "$fork" = "0" ]; then
+  printf '{"type":"system","subtype":"init","session_id":"%s","model":"test-model","slash_commands":[],"skills":[]}\n' "$sid"
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"side_question"'*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"response":"旁问答案"}}}\n' "$rid"
+      ;;
+  esac
+done
+`
+	path := filepath.Join(directory, "claude")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(claude) error = %v", err)
+	}
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func writeFakeClaudeTitleScript(t *testing.T, directory string) {
 	t.Helper()
 	script := `#!/bin/sh

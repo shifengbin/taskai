@@ -14,6 +14,10 @@ export function AnswerAgentQuestion(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['AnswerAgentQuestion'](arg1, arg2, arg3, arg4);
 }
 
+export function AskAgentSideQuestion(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['AskAgentSideQuestion'](arg1, arg2, arg3, arg4);
+}
+
 export function CheckAgentAttachmentPaths(arg1) {
   return window['go']['main']['App']['CheckAgentAttachmentPaths'](arg1);
 }
@@ -120,6 +124,10 @@ export function ExecuteTaskMenuCommand(arg1, arg2, arg3, arg4) {
 
 export function FinishTask(arg1) {
   return window['go']['main']['App']['FinishTask'](arg1);
+}
+
+export function ForkAgentChat(arg1, arg2) {
+  return window['go']['main']['App']['ForkAgentChat'](arg1, arg2);
 }
 
 export function GetAgentChatBackgroundBaseURL() {

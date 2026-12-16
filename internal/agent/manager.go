@@ -49,7 +49,7 @@ func NewManager(publish func(Event)) *Manager {
 }
 
 func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, command string) (SessionInfo, error) {
-	return manager.startSession(taskID, directory, agentKind, mode, model, "", command)
+	return manager.startSession(taskID, directory, agentKind, mode, model, "", command, "")
 }
 
 func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef, command string) (SessionInfo, error) {
@@ -57,10 +57,66 @@ func (manager *Manager) Resume(taskID, directory, agentKind string, mode setting
 	if sessionRef == "" {
 		return SessionInfo{}, errors.New("恢复会话的 ID 不能为空")
 	}
-	return manager.startSession(taskID, directory, agentKind, mode, "", sessionRef, command)
+	return manager.startSession(taskID, directory, agentKind, mode, "", sessionRef, command, "")
 }
 
-func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, resumeRef, command string) (SessionInfo, error) {
+// Fork 把当前会话复制成一个新的后台会话，原会话保持不变。
+func (manager *Manager) Fork(taskID, sessionID string) (SessionInfo, error) {
+	source := manager.session(taskID, sessionID)
+	if source == nil {
+		return SessionInfo{}, errors.New("代理会话不存在")
+	}
+	source.mu.Lock()
+	agentKind := source.Agent
+	directory := source.Directory
+	mode := source.Mode
+	model := source.model
+	command := source.Command
+	sourceRef := source.sessionRef
+	unavailable := source.closed || source.state == StateExited || strings.TrimSpace(sourceRef) == ""
+	source.mu.Unlock()
+	if unavailable || !sessionHasConversation(agentKind, directory, sourceRef) {
+		return SessionInfo{}, errors.New("当前会话还没有可复制的内容，请先发送一条消息")
+	}
+	if agentKind == AgentCodex {
+		newRef, err := source.forkCodexThread()
+		if err != nil {
+			return SessionInfo{}, err
+		}
+		info, err := manager.startSession(taskID, directory, AgentCodex, mode, model, newRef, command, sourceRef)
+		if err != nil {
+			_, _ = source.rpcRequest("thread/delete", map[string]any{"threadId": newRef}, 3*time.Second)
+			return SessionInfo{}, err
+		}
+		return info, nil
+	}
+	return manager.startSession(taskID, directory, agentKind, mode, model, "", command, sourceRef)
+}
+
+// AskSideQuestion 在当前会话上发起旁问，不写入主会话记录。
+func (manager *Manager) AskSideQuestion(taskID, sessionID, question string, history []SideQuestionTurn) (string, error) {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return "", errors.New("代理会话不存在")
+	}
+	session.mu.Lock()
+	agentKind := session.Agent
+	session.mu.Unlock()
+	if agentKind != AgentClaude {
+		return "", errors.New("Codex 会话暂不支持旁问")
+	}
+	return session.AskSideQuestion(question, history)
+}
+
+func sessionHasConversation(agentKind, directory, sessionRef string) bool {
+	page, err := ReadExternalHistory(directory, agentKind, sessionRef, "")
+	if err != nil {
+		return false
+	}
+	return len(page.Items) > 0
+}
+
+func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, resumeRef, command, forkRef string) (SessionInfo, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return SessionInfo{}, errors.New("任务 ID 不能为空")
 	}
@@ -86,9 +142,10 @@ func (manager *Manager) startSession(taskID, directory, agentKind string, mode s
 		Mode:                mode,
 		model:               strings.TrimSpace(model),
 		resumeRef:           resumeRef,
+		forkRef:             strings.TrimSpace(forkRef),
 		publish:             manager.publish,
 		state:               StateStarting,
-		suppressAgentEvents: resumeRef != "",
+		suppressAgentEvents: resumeRef != "" || strings.TrimSpace(forkRef) != "",
 		done:                make(chan struct{}),
 		pendingRPC:          make(map[string]chan rpcResponse),
 		pendingApprovals:    make(map[string]pendingApproval),
@@ -303,40 +360,42 @@ type Session struct {
 	Mode      settings.AgentChatPermissionMode
 	publish   func(Event)
 	resumeRef string
+	forkRef   string
 
-	mu                  sync.Mutex
-	state               State
-	sessionRef          string
-	title               string
-	titleResolved       bool
-	titleGenerating     bool
-	firstMessage        string
-	claudeTitleRequest  string
-	claudeTitleSentAt   time.Time
-	claudeTitleRequests map[string]bool
-	claudeTitleRetries  int
-	codexTitleThreadID  string
-	codexTitleText      string
-	codexTitleDone      chan codexTitleResult
-	model               string
-	commands            []Command
-	skills              []Skill
-	models              []ModelInfo
-	working             bool
-	closed              bool
-	closeReason         string
-	currentTurnID       string
-	currentMessageID    string
-	badLines            int
-	badLineStreak       int
-	suppressAgentEvents bool
-	stderrLines         []string
-	allowedTools        map[string]bool
-	pendingApprovals    map[string]pendingApproval
-	questionToolUses    map[string]bool
-	pendingSteers       int
-	pendingSteerUUIDs   map[string]bool
-	interruptRequested  bool
+	mu                   sync.Mutex
+	state                State
+	sessionRef           string
+	title                string
+	titleResolved        bool
+	titleGenerating      bool
+	firstMessage         string
+	claudeTitleRequest   string
+	claudeTitleSentAt    time.Time
+	claudeTitleRequests  map[string]bool
+	claudeTitleRetries   int
+	pendingSideQuestions map[string]chan sideQuestionResult
+	codexTitleThreadID   string
+	codexTitleText       string
+	codexTitleDone       chan codexTitleResult
+	model                string
+	commands             []Command
+	skills               []Skill
+	models               []ModelInfo
+	working              bool
+	closed               bool
+	closeReason          string
+	currentTurnID        string
+	currentMessageID     string
+	badLines             int
+	badLineStreak        int
+	suppressAgentEvents  bool
+	stderrLines          []string
+	allowedTools         map[string]bool
+	pendingApprovals     map[string]pendingApproval
+	questionToolUses     map[string]bool
+	pendingSteers        int
+	pendingSteerUUIDs    map[string]bool
+	interruptRequested   bool
 
 	writeMu    sync.Mutex
 	process    *process
@@ -363,6 +422,12 @@ type pendingApproval struct {
 type rpcResponse struct {
 	Result json.RawMessage
 	Error  string
+}
+
+// sideQuestionResult 是 Claude 旁问控制请求的结果。
+type sideQuestionResult struct {
+	answer string
+	err    error
 }
 
 // codexTitleResult 是 Codex 临时标题线程生成的标题文本或失败信息。

@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm'
 import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSkill, QueuedAgentMessage} from '../agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {usePrefersReducedMotion} from '../motion'
 import {agentSystemNotificationTitle, parseAgentSystemNotification, type AgentSystemNotification} from '../agent-notification'
@@ -75,6 +75,13 @@ export interface AgentChatViewProps {
   onAddNote?(note: TerminalNote): void
   onClearNotes?(): void
   onClearNotesAfterActionChange?(clearAfterAction: boolean): void
+  sideQuestions?: AgentSideQuestionEntry[]
+  sideQuestionOpen?: boolean
+  onOpenSideQuestion?(): void
+  onCloseSideQuestion?(): void
+  onAskSideQuestion?(question: string): void
+  onConfirmSideQuestion?(entry: AgentSideQuestionEntry): void
+  onFork?(prompt: string): void
 }
 
 function AgentChatViewImpl({
@@ -119,6 +126,13 @@ function AgentChatViewImpl({
   onAddNote = () => {},
   onClearNotes = () => {},
   onClearNotesAfterActionChange = () => {},
+  sideQuestions = [],
+  sideQuestionOpen = false,
+  onOpenSideQuestion = () => {},
+  onCloseSideQuestion = () => {},
+  onAskSideQuestion = () => {},
+  onConfirmSideQuestion = () => {},
+  onFork = () => {},
 }: AgentChatViewProps) {
   const [showJump, setShowJump] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -351,7 +365,8 @@ function AgentChatViewImpl({
         </>
       )}
       {/* 内容层始终位于视频和遮罩之上。 */}
-      <div className="relative z-10 flex h-full min-h-0 min-w-0 flex-col">
+      <div className="relative z-10 flex h-full min-h-0 min-w-0">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
         <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
         <div className="min-w-0 flex-1">
@@ -562,6 +577,10 @@ function AgentChatViewImpl({
         externalSessionsError={externalSessionsError}
         onClearChat={onClearChat}
         focusRequest={focusRequest}
+        sideQuestions={sideQuestions}
+        onOpenSideQuestion={onOpenSideQuestion}
+        onAskSideQuestion={onAskSideQuestion}
+        onFork={onFork}
       />
 
       <SnapDialog open={noteDialogOpen} onOpenChange={(open) => { if (!open) closeNoteDialog() }}>
@@ -580,6 +599,61 @@ function AgentChatViewImpl({
           </SnapDialogFooter>
         </SnapDialogContent>
       </SnapDialog>
+      </div>
+      {sideQuestionOpen && (
+        <aside
+          className="absolute inset-y-0 right-0 z-30 flex w-96 max-w-[90%] flex-col border-l-2 border-snap-outline bg-snap-surface shadow-2xl"
+          aria-label="旁问面板"
+          data-testid="agent-side-question-panel"
+        >
+          <div className="flex items-center justify-between gap-2 border-b-2 border-snap-outline px-3 py-2">
+            <span className="font-display text-sm font-bold">旁问</span>
+            <IconButton aria-label="关闭旁问面板" title="关闭旁问面板" size="sm" onClick={onCloseSideQuestion}>
+              <X className="h-4 w-4"/>
+            </IconButton>
+          </div>
+          <div className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto p-3">
+            {sideQuestions.length === 0 ? (
+              <p className="text-sm text-snap-muted">使用 /btw 问题 向当前会话旁问，不会写入主对话记录。</p>
+            ) : sideQuestions.map((entry) => (
+              <div key={entry.id} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm" data-testid={`agent-side-question-${entry.id}`}>
+                <div className="whitespace-pre-wrap break-words font-bold text-snap-ink">问：{entry.question}</div>
+                {entry.pending ? (
+                  <div className="text-xs text-snap-muted">正在等待答案…</div>
+                ) : entry.error ? (
+                  <div className="text-xs text-snap-error">{entry.error}</div>
+                ) : (
+                  <div className="whitespace-pre-wrap break-words text-snap-ink">答：{entry.answer}</div>
+                )}
+                {!entry.pending && (
+                  <div className="flex justify-end gap-3">
+                    {entry.answer && (
+                      <button
+                        type="button"
+                        aria-label="复制旁问答案"
+                        title="复制旁问答案"
+                        className="flex items-center gap-1 text-xs font-bold text-snap-cobalt"
+                        onClick={() => void ClipboardSetText(entry.answer ?? '')}
+                      >
+                        <ClipboardCopy className="h-3.5 w-3.5"/>复制
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="在后台确认"
+                      title="复制当前对话到新后台会话，使用工具确认这个旁问"
+                      className="text-xs font-bold text-snap-violet"
+                      onClick={() => onConfirmSideQuestion?.(entry)}
+                    >
+                      在后台确认
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </aside>
+      )}
       </div>
     </div>
   )
@@ -642,6 +716,10 @@ type AgentComposerProps = {
   externalSessionsError?: string
   onClearChat(): void
   focusRequest?: number
+  sideQuestions?: AgentSideQuestionEntry[]
+  onOpenSideQuestion?(): void
+  onAskSideQuestion?(question: string): void
+  onFork?(prompt: string): void
 }
 
 // 输入区独立组件：输入、附件和命令面板的状态只影响自身，不重渲染消息时间线。
@@ -669,8 +747,13 @@ function AgentComposer({
   externalSessionsError,
   onClearChat,
   focusRequest = 0,
+  sideQuestions = [],
+  onOpenSideQuestion = () => {},
+  onAskSideQuestion = () => {},
+  onFork = () => {},
 }: AgentComposerProps) {
   const [input, setInput] = useState('')
+  const [notice, setNotice] = useState('')
   const [attachments, setAttachments] = useState<AgentAttachment[]>([])
   const [paletteIndex, setPaletteIndex] = useState(0)
   const [paletteDismissed, setPaletteDismissed] = useState(false)
@@ -735,9 +818,11 @@ function AgentComposer({
     const appCommands: AgentCommand[] = [
       {name: 'resume', description: '恢复历史会话', kind: 'command'},
       {name: 'clear', description: '清空当前对话', kind: 'command'},
+      ...(session.agent === 'claude' ? [{name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command' as const}] : []),
+      {name: 'fork', description: '复制当前会话到后台新会话', kind: 'command'},
     ]
     return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
-  }, [session.commands, session.skills])
+  }, [session.agent, session.commands, session.skills])
   const slashToken = slashQuery(input)
   const paletteOpen = slashToken !== undefined && !paletteDismissed
   const filteredPalette = slashToken !== undefined && paletteOpen
@@ -833,11 +918,13 @@ function AgentComposer({
     }
     const commandMatch = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text)
     if (commandMatch && isAppLevelCommand(session.agent, commandMatch[1])) {
-      // 应用级命令只在空闲时执行，执行中不进入队列。
-      if (session.state !== 'idle') {
+      const name = commandMatch[1]
+      // 旁问和 fork 允许在执行中直接调用，其它应用级命令只在空闲时执行。
+      const allowDuringWorking = name === 'btw' || name === 'fork'
+      if (session.state !== 'idle' && !allowDuringWorking) {
         return
       }
-      const name = commandMatch[1]
+      setNotice('')
       if (name === 'resume') {
         onLoadExternalSessions()
         setResumeDialogOpen(true)
@@ -869,6 +956,40 @@ function AgentComposer({
       if (name === 'stop') {
         onStop()
         setInput('')
+        return
+      }
+      if (name === 'btw') {
+        if (session.agent !== 'claude') {
+          setNotice('Codex 会话暂不支持 /btw')
+          setInput('')
+          setAttachments([])
+          return
+        }
+        if ((sideQuestions ?? []).some((entry) => entry.pending)) {
+          setNotice('当前会话已有旁问正在等待答案，请稍后再试')
+          setInput('')
+          return
+        }
+        const question = (commandMatch[2] ?? '').trim()
+        if (question) {
+          onAskSideQuestion(question)
+          setInput('')
+          setAttachments([])
+          return
+        }
+        if ((sideQuestions ?? []).length > 0) {
+          onOpenSideQuestion?.()
+          setInput('')
+          return
+        }
+        setNotice('用法：/btw 问题')
+        setInput('')
+        return
+      }
+      if (name === 'fork') {
+        onFork?.((commandMatch[2] ?? '').trim())
+        setInput('')
+        setAttachments([])
         return
       }
     }
@@ -1047,6 +1168,9 @@ function AgentComposer({
   return (
     <>
       <div className="relative border-t-2 border-snap-outline p-3" data-testid="agent-chat-composer">
+        {notice && (
+          <div className="mb-2 text-xs font-bold text-snap-muted" role="status" data-testid="agent-composer-notice">{notice}</div>
+        )}
         {attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {attachments.map((attachment) => (
@@ -1115,7 +1239,10 @@ function AgentComposer({
             value={input}
             placeholder={session.state === 'starting' ? '会话正在启动…' : session.state === 'working' ? '代理执行中，回车加入队列' : '输入消息，/ 打开命令面板'}
             disabled={session.state === 'starting' || session.state === 'exited'}
-            onChange={(event) => setInput(event.target.value)}
+            onChange={(event) => {
+              setInput(event.target.value)
+              setNotice('')
+            }}
             onKeyDown={handleKeyDown}
             onCompositionStart={() => { composingRef.current = true }}
             onCompositionEnd={() => { composingRef.current = false }}
@@ -1766,7 +1893,7 @@ function slashQuery(value: string): string | undefined {
 
 /** 判断斜杠命令是否由聊天窗口自己处理，而不是作为消息发给代理。 */
 function isAppLevelCommand(agent: AgentSessionRecord['agent'], name: string): boolean {
-  if (name === 'resume' || name === 'clear') {
+  if (name === 'resume' || name === 'clear' || name === 'fork' || name === 'btw') {
     return true
   }
   return agent === 'codex' && (name === 'new' || name === 'compact' || name === 'stop')

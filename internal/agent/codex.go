@@ -88,7 +88,7 @@ func (session *Session) startCodex() error {
 	} else if thread.Model != "" {
 		session.model = thread.Model
 	}
-	if name := strings.TrimSpace(thread.Thread.Name); name != "" {
+	if name := strings.TrimSpace(thread.Thread.Name); name != "" && session.forkRef == "" {
 		session.title = name
 		session.titleResolved = true
 	}
@@ -315,6 +315,45 @@ func (session *Session) sendCodex(parts []InputPart) error {
 	// 标题由首条用户消息生成，不需要等待主回合完成。
 	session.maybeGenerateCodexTitle()
 	return nil
+}
+
+// forkCodexThread 在源会话的 app-server 上复制当前线程，返回新线程 ID。
+func (session *Session) forkCodexThread() (string, error) {
+	session.mu.Lock()
+	threadID := session.sessionRef
+	directory := session.Directory
+	mode := session.Mode
+	model := session.model
+	unavailable := session.closed || session.state == StateExited || threadID == ""
+	session.mu.Unlock()
+	if unavailable {
+		return "", errors.New("当前会话还没有可复制的内容，请先发送一条消息")
+	}
+	params := map[string]any{
+		"threadId":       threadID,
+		"cwd":            directory,
+		"approvalPolicy": codexApprovalPolicy(mode),
+		"sandbox":        codexSandboxMode(mode),
+	}
+	if model != "" {
+		params["model"] = model
+	}
+	result, err := session.rpcRequest("thread/fork", params, handshakeTimeout)
+	if err != nil {
+		return "", fmt.Errorf("复制 codex 线程: %w", err)
+	}
+	var response struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(result, &response); err != nil {
+		return "", fmt.Errorf("解析复制的 codex 线程: %w", err)
+	}
+	if response.Thread.ID == "" {
+		return "", errors.New("codex app-server 未返回复制线程 ID")
+	}
+	return response.Thread.ID, nil
 }
 
 // steerCodex 把消息插入 Codex 正在执行的回合。

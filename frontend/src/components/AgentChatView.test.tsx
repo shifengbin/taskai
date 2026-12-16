@@ -1,10 +1,10 @@
 import {cloneElement, useState, type ComponentType} from 'react'
-import {act, cleanup, fireEvent, render, screen, waitFor} from '@testing-library/react'
+import {act, cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {AgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
-import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type QueuedAgentMessage} from '../agent-chat'
+import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
 
 const runtime = vi.hoisted(() => ({
   ClipboardGetText: vi.fn().mockResolvedValue(''),
@@ -91,6 +91,13 @@ function renderView(overrides: {
   onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
+  sideQuestions?: AgentSideQuestionEntry[]
+  sideQuestionOpen?: boolean
+  onOpenSideQuestion?: ReturnType<typeof vi.fn>
+  onCloseSideQuestion?: ReturnType<typeof vi.fn>
+  onAskSideQuestion?: ReturnType<typeof vi.fn>
+  onConfirmSideQuestion?: ReturnType<typeof vi.fn>
+  onFork?: ReturnType<typeof vi.fn>
   view?: ComponentType<AgentChatViewProps>
 } = {}) {
   const onSend = overrides.onSend ?? vi.fn()
@@ -112,6 +119,11 @@ function renderView(overrides: {
   const onCheckAttachmentPaths = overrides.onCheckAttachmentPaths ?? vi.fn().mockImplementation(async (paths: string[]) => paths.map((path) => ({path, kind: 'file', size: 1})) as AgentAttachmentPathCheck[])
   const onClearChat = overrides.onClearChat ?? vi.fn()
   const onRetryLastMessage = overrides.onRetryLastMessage ?? vi.fn()
+  const onOpenSideQuestion = overrides.onOpenSideQuestion ?? vi.fn()
+  const onCloseSideQuestion = overrides.onCloseSideQuestion ?? vi.fn()
+  const onAskSideQuestion = overrides.onAskSideQuestion ?? vi.fn()
+  const onConfirmSideQuestion = overrides.onConfirmSideQuestion ?? vi.fn()
+  const onFork = overrides.onFork ?? vi.fn()
   const View = overrides.view ?? AgentChatView
   const element = (
     <View
@@ -151,10 +163,17 @@ function renderView(overrides: {
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
       notes={overrides.notes ?? []}
+      sideQuestions={overrides.sideQuestions ?? []}
+      sideQuestionOpen={overrides.sideQuestionOpen ?? false}
+      onOpenSideQuestion={onOpenSideQuestion}
+      onCloseSideQuestion={onCloseSideQuestion}
+      onAskSideQuestion={onAskSideQuestion}
+      onConfirmSideQuestion={onConfirmSideQuestion}
+      onFork={onFork}
     />
   )
   const result = render(element)
-  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage}
+  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onFork}
 }
 
 /** 无思考工具组切换测试用的可控聊天视图。 */
@@ -1611,5 +1630,115 @@ describe('会话标题展示', () => {
     renderView({session: session({title: '自动标题', alias: '手动标题'})})
     expect(screen.getByText('手动标题')).toBeInTheDocument()
     expect(screen.queryByText('自动标题')).not.toBeInTheDocument()
+  })
+})
+
+describe('代理会话命令和旁问面板', () => {
+  it('Claude 命令面板包含 /btw 和 /fork，Codex 只包含 /fork', async () => {
+    const user = userEvent.setup()
+    const claude = renderView()
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    const claudePalette = await screen.findByTestId('agent-command-palette')
+    expect(within(claudePalette).getByText('/btw')).toBeInTheDocument()
+    expect(within(claudePalette).getByText('/fork')).toBeInTheDocument()
+    claude.unmount()
+
+    renderView({session: session({agent: 'codex'})})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    const codexPalette = await screen.findByTestId('agent-command-palette')
+    expect(within(codexPalette).getByText('/fork')).toBeInTheDocument()
+    expect(within(codexPalette).queryByText('/btw')).not.toBeInTheDocument()
+  })
+
+  it('执行中可以调用 /btw 和 /fork 且不进入消息队列', async () => {
+    const user = userEvent.setup()
+    const view = renderView({session: session({state: 'working'})})
+    const input = screen.getByLabelText('代理聊天输入框')
+
+    await user.type(input, '/btw 当前进度？')
+    await user.keyboard('{Enter}')
+    expect(view.onAskSideQuestion).toHaveBeenCalledWith('当前进度？')
+    expect(view.onSend).not.toHaveBeenCalled()
+    expect(view.onQueue).not.toHaveBeenCalled()
+
+    await user.type(input, '/fork 检查登录测试')
+    await user.keyboard('{Enter}')
+    expect(view.onFork).toHaveBeenCalledWith('检查登录测试')
+    expect(view.onSend).not.toHaveBeenCalled()
+    expect(view.onQueue).not.toHaveBeenCalled()
+  })
+
+  it('Codex 输入 /btw 时提示暂不支持且不发送', async () => {
+    const user = userEvent.setup()
+    const view = renderView({session: session({agent: 'codex'})})
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/btw 问题')
+    await user.keyboard('{Enter}')
+    expect(screen.getByTestId('agent-composer-notice')).toHaveTextContent('Codex 会话暂不支持 /btw')
+    expect(view.onAskSideQuestion).not.toHaveBeenCalled()
+    expect(view.onSend).not.toHaveBeenCalled()
+    expect(view.onQueue).not.toHaveBeenCalled()
+  })
+
+  it('/btw 无问题时按历史决定打开面板或提示用法', async () => {
+    const user = userEvent.setup()
+    const withHistory = renderView({sideQuestions: [{id: 's1', question: '之前的问题', answer: '答案'}]})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/btw')
+    await user.keyboard('{Enter}{Enter}')
+    expect(withHistory.onOpenSideQuestion).toHaveBeenCalled()
+    withHistory.unmount()
+
+    renderView()
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/btw')
+    await user.keyboard('{Enter}{Enter}')
+    expect(screen.getByTestId('agent-composer-notice')).toHaveTextContent('用法：/btw 问题')
+  })
+
+  it('已有旁问等待答案时再次 /btw 提示等待', async () => {
+    const user = userEvent.setup()
+    const view = renderView({sideQuestions: [{id: 'pending', question: '等待中', pending: true}]})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/btw 新问题')
+    await user.keyboard('{Enter}')
+    expect(screen.getByTestId('agent-composer-notice')).toHaveTextContent('当前会话已有旁问正在等待答案')
+    expect(view.onAskSideQuestion).not.toHaveBeenCalled()
+  })
+
+  it('旁问面板显示问答历史、错误和复制操作', async () => {
+    const user = userEvent.setup()
+    runtime.ClipboardSetText.mockClear()
+    const view = renderView({
+      sideQuestionOpen: true,
+      sideQuestions: [
+        {id: 's1', question: '之前问了什么？', answer: 'TCP 三次握手'},
+        {id: 's2', question: '会失败的问题', error: '旁问超时'},
+        {id: 's3', question: '等待中的问题', pending: true},
+      ],
+    })
+    const panel = screen.getByTestId('agent-side-question-panel')
+    expect(within(panel).getByText('问：之前问了什么？')).toBeInTheDocument()
+    expect(within(panel).getByText('答：TCP 三次握手')).toBeInTheDocument()
+    expect(within(panel).getByText('旁问超时')).toBeInTheDocument()
+    expect(within(panel).getByText('正在等待答案…')).toBeInTheDocument()
+    expect(within(panel).getAllByLabelText('在后台确认')).toHaveLength(2)
+    await user.click(within(panel).getByLabelText('复制旁问答案'))
+    expect(runtime.ClipboardSetText).toHaveBeenCalledWith('TCP 三次握手')
+    await user.click(within(panel).getAllByLabelText('在后台确认')[0])
+    expect(view.onConfirmSideQuestion).toHaveBeenCalledWith(expect.objectContaining({id: 's1', question: '之前问了什么？', answer: 'TCP 三次握手'}))
+    await user.click(within(panel).getByLabelText('关闭旁问面板'))
+    expect(view.onCloseSideQuestion).toHaveBeenCalled()
+  })
+
+  it('旁问面板空状态提示用法并随会话切换只显示当前会话记录', () => {
+    const view = renderView({sideQuestionOpen: true, sideQuestions: []})
+    expect(screen.getByTestId('agent-side-question-panel')).toHaveTextContent('使用 /btw 问题 向当前会话旁问')
+    view.rerender(cloneElement(view.element, {
+      sideQuestions: [{id: 'a', question: '会话 A 的问题', answer: '会话 A 的答案'}],
+    }))
+    expect(screen.getByText('问：会话 A 的问题')).toBeInTheDocument()
+    view.rerender(cloneElement(view.element, {
+      sideQuestions: [{id: 'b', question: '会话 B 的问题', answer: '会话 B 的答案'}],
+    }))
+    expect(screen.getByText('问：会话 B 的问题')).toBeInTheDocument()
+    expect(screen.queryByText('问：会话 A 的问题')).not.toBeInTheDocument()
   })
 })

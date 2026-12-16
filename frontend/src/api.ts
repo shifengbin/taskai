@@ -78,9 +78,11 @@ import {
 	AddAgentAttachmentPaths,
 	AddAgentAttachmentData,
 	AnswerAgentQuestion,
+	AskAgentSideQuestion,
 	CheckAgentAttachmentPaths,
 	CloseAgentChat,
 	CompactAgentChat,
+	ForkAgentChat,
 	GetAgentChatBackgroundBaseURL,
 	GetAgentSession,
 	InterruptAgentTurn,
@@ -104,7 +106,7 @@ import {gitlab as gitLabModel} from '../wailsjs/go/models'
 import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 
 import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo} from './agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo, AgentSideQuestionHistory} from './agent-chat'
 import {normalizeTerminalTheme} from './terminal-theme'
 
 export const api = {
@@ -222,6 +224,8 @@ export const api = {
 	getAgentSession: (taskID: string, sessionID: string) => GetAgentSession(taskID, sessionID) as Promise<AgentSessionInfo>,
 	sendAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => SendAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part))),
 	steerAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => SteerAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part))),
+	askAgentSideQuestion: (taskID: string, sessionID: string, question: string, history: AgentSideQuestionHistory[]) => AskAgentSideQuestion(taskID, sessionID, question, history.map((item) => agentModel.SideQuestionTurn.createFrom(item))) as Promise<string>,
+	forkAgentChat: (taskID: string, sessionID: string) => ForkAgentChat(taskID, sessionID) as Promise<AgentSessionInfo>,
 	interruptAgentTurn: (taskID: string, sessionID: string) => InterruptAgentTurn(taskID, sessionID),
 	setAgentPermissionMode: (taskID: string, sessionID: string, mode: AgentChatPermissionMode) => SetAgentPermissionMode(taskID, sessionID, mode),
 	setAgentModel: (taskID: string, sessionID: string, model: string) => SetAgentModel(taskID, sessionID, model),

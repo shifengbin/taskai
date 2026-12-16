@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -19,9 +20,12 @@ const (
 	maxClaudeTitleRetries = 5
 )
 
+// claudeSideQuestionTimeout 是单次旁问等待答案的最长时间，测试中可缩短。
+var claudeSideQuestionTimeout = 60 * time.Second
+
 func (session *Session) startClaude() error {
 	session.sessionRef = newSessionRef()
-	if session.resumeRef != "" {
+	if session.resumeRef != "" && session.forkRef == "" {
 		session.sessionRef = session.resumeRef
 	}
 	if title := readClaudeSessionTitle(session.Directory, session.sessionRef); title != "" {
@@ -63,7 +67,9 @@ func (session *Session) claudeArguments() []string {
 	if model := session.model; model != "" && model != "default" {
 		arguments = append(arguments, "--model", model)
 	}
-	if session.resumeRef != "" {
+	if session.forkRef != "" {
+		arguments = append(arguments, "--resume", session.forkRef, "--fork-session", "--session-id", session.sessionRef)
+	} else if session.resumeRef != "" {
 		arguments = append(arguments, "--resume", session.resumeRef)
 	} else {
 		arguments = append(arguments, "--session-id", session.sessionRef)
@@ -334,6 +340,58 @@ func (session *Session) maybeRequestClaudeTitle() {
 			session.claudeTitleRequest = ""
 		}
 		session.mu.Unlock()
+	}
+}
+
+// AskSideQuestion 在 Claude 会话上发起旁问，不写入主会话记录，也不影响当前回合。
+func (session *Session) AskSideQuestion(question string, history []SideQuestionTurn) (string, error) {
+	question = strings.TrimSpace(question)
+	if question == "" {
+		return "", errors.New("旁问内容不能为空")
+	}
+	session.mu.Lock()
+	if session.closed || session.state == StateExited {
+		session.mu.Unlock()
+		return "", ErrSessionExited
+	}
+	if session.pendingSideQuestions == nil {
+		session.pendingSideQuestions = make(map[string]chan sideQuestionResult)
+	}
+	requestID := newSessionRef()
+	resultCh := make(chan sideQuestionResult, 1)
+	session.pendingSideQuestions[requestID] = resultCh
+	session.mu.Unlock()
+
+	if history == nil {
+		history = []SideQuestionTurn{}
+	}
+	if err := session.sendClaudeControlWithID("side_question", requestID, map[string]any{
+		"question": question,
+		"history":  history,
+	}); err != nil {
+		session.mu.Lock()
+		delete(session.pendingSideQuestions, requestID)
+		session.mu.Unlock()
+		return "", err
+	}
+	timer := time.NewTimer(claudeSideQuestionTimeout)
+	defer timer.Stop()
+	select {
+	case result := <-resultCh:
+		return result.answer, result.err
+	case <-timer.C:
+		session.mu.Lock()
+		if _, found := session.pendingSideQuestions[requestID]; found {
+			// 保留空占位以忽略超时后迟到的响应。
+			session.pendingSideQuestions[requestID] = nil
+		}
+		session.mu.Unlock()
+		return "", errors.New("旁问超时")
+	case <-session.done:
+		session.mu.Lock()
+		delete(session.pendingSideQuestions, requestID)
+		session.mu.Unlock()
+		return "", ErrSessionExited
 	}
 }
 
@@ -840,6 +898,7 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 			Error     string `json:"error"`
 			Response  struct {
 				Title    string `json:"title"`
+				Answer   string `json:"response"`
 				Commands []struct {
 					Name         string `json:"name"`
 					Description  string `json:"description"`
@@ -860,6 +919,10 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 		return
 	}
 	session.mu.Lock()
+	sideQuestionCh, isSideQuestion := session.pendingSideQuestions[message.Response.RequestID]
+	if isSideQuestion {
+		delete(session.pendingSideQuestions, message.Response.RequestID)
+	}
 	wasTitleRequest := message.Response.RequestID != "" && session.claudeTitleRequests[message.Response.RequestID]
 	if wasTitleRequest {
 		delete(session.claudeTitleRequests, message.Response.RequestID)
@@ -870,6 +933,27 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 		session.titleGenerating = false
 	}
 	session.mu.Unlock()
+	if isSideQuestion {
+		if sideQuestionCh != nil {
+			result := sideQuestionResult{}
+			if message.Response.Subtype == "error" {
+				reason := strings.TrimSpace(message.Response.Error)
+				if reason == "" {
+					reason = "旁问失败"
+				}
+				result.err = errors.New(reason)
+			} else if answer := strings.TrimSpace(message.Response.Response.Answer); answer == "" {
+				result.err = errors.New("旁问没有返回答案")
+			} else {
+				result.answer = answer
+			}
+			select {
+			case sideQuestionCh <- result:
+			default:
+			}
+		}
+		return
+	}
 	if wasTitleRequest {
 		if activeTitleRequest {
 			if message.Response.Subtype != "error" {

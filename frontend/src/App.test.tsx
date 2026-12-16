@@ -82,6 +82,8 @@ const bindings = vi.hoisted(() => ({
   CreateCommandTerminal: vi.fn(),
   ExecuteTaskMenuCommand: vi.fn(),
   ResumeAgentChat: vi.fn(),
+  AskAgentSideQuestion: vi.fn(),
+  ForkAgentChat: vi.fn(),
   SendAgentMessage: vi.fn(),
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
@@ -386,6 +388,221 @@ describe('App confirmation flows', () => {
     expect(within(taskTree).getByText('新会话')).toBeInTheDocument()
     expect(within(taskTree).queryByText('旧的第一条消息标题')).not.toBeInTheDocument()
     expect(within(taskTree).queryByText('这是第一条消息')).not.toBeInTheDocument()
+  })
+
+  it('/btw 在旁问面板显示答案并携带历史继续旁问', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-side'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-side'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '主会话消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'side-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-side',
+    })
+    bindings.AskAgentSideQuestion.mockResolvedValueOnce('TCP 三次握手').mockResolvedValueOnce('传输层')
+
+    render(<App/>)
+
+    expect(await screen.findByText('主会话消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/btw 之前问了什么？')
+    await user.keyboard('{Enter}')
+    expect(bindings.AskAgentSideQuestion).toHaveBeenCalledWith('task-1', 'side-session', '之前问了什么？', [])
+    const panel = await screen.findByTestId('agent-side-question-panel')
+    expect(await within(panel).findByText('答：TCP 三次握手')).toBeInTheDocument()
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    expect(within(timeline).queryByText('之前问了什么？')).not.toBeInTheDocument()
+
+    await user.type(input, '/btw 它发生在哪一层？')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(bindings.AskAgentSideQuestion).toHaveBeenCalledTimes(2))
+    expect(bindings.AskAgentSideQuestion).toHaveBeenLastCalledWith(
+      'task-1', 'side-session', '它发生在哪一层？',
+      [expect.objectContaining({question: '之前问了什么？', response: 'TCP 三次握手'})],
+    )
+    expect(await within(panel).findByText('答：传输层')).toBeInTheDocument()
+    const stored = Array.from({length: window.localStorage.length}, (_, index) => window.localStorage.getItem(window.localStorage.key(index) ?? '') ?? '')
+    expect(stored.join('\n')).not.toContain('TCP 三次握手')
+
+    await user.click(within(panel).getByLabelText('关闭旁问面板'))
+    expect(screen.queryByTestId('agent-side-question-panel')).not.toBeInTheDocument()
+    await user.type(input, '/btw')
+    await user.keyboard('{Enter}{Enter}')
+    expect(screen.getByTestId('agent-side-question-panel')).toBeInTheDocument()
+  })
+
+  it('旁问答案可在后台 fork 会话中用工具确认', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-side'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-side'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '主会话消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'side-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-side',
+    })
+    bindings.AskAgentSideQuestion.mockResolvedValue('初步答案')
+    bindings.ForkAgentChat.mockResolvedValue({
+      id: 'forked-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-forked',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('主会话消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/btw 配置项在哪个文件？')
+    await user.keyboard('{Enter}')
+    const panel = await screen.findByTestId('agent-side-question-panel')
+    expect(await within(panel).findByText('答：初步答案')).toBeInTheDocument()
+    await user.click(within(panel).getByLabelText('在后台确认'))
+    await waitFor(() => expect(bindings.ForkAgentChat).toHaveBeenCalledWith('task-1', 'side-session'))
+    await waitFor(() => expect(bindings.SendAgentMessage).toHaveBeenCalledWith(
+      'task-1', 'forked-session',
+      [expect.objectContaining({type: 'text', text: '请使用工具读取相关文件确认这个旁问：配置项在哪个文件？\n之前的初步回答：初步答案'})],
+    ))
+  })
+
+  it('/fork 带指令时创建后台会话、复制时间线并保持当前会话选中', async () => {
+    const user = userEvent.setup()
+    let agentEventListener: ((event: Record<string, unknown>) => void) | undefined
+    runtime.EventsOn.mockImplementation((eventName, listener) => {
+      if (eventName === 'task-agent:event') {
+        agentEventListener = listener as (event: Record<string, unknown>) => void
+      }
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source', title: '分析项目结构'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '原始消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'source-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-source', title: '分析项目结构',
+    })
+    bindings.ForkAgentChat.mockResolvedValue({
+      id: 'forked-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-forked',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('原始消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/fork 检查登录测试')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(bindings.ForkAgentChat).toHaveBeenCalledWith('task-1', 'source-session'))
+    await waitFor(() => expect(bindings.SendAgentMessage).toHaveBeenCalledWith(
+      'task-1', 'forked-session', [expect.objectContaining({type: 'text', text: '检查登录测试'})],
+    ))
+    const currentTimeline = screen.getByTestId('agent-chat-timeline')
+    expect(within(currentTimeline).getByText('原始消息')).toBeInTheDocument()
+    expect(within(currentTimeline).queryByText('检查登录测试')).not.toBeInTheDocument()
+
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    expect(within(taskTree).getByText('分析项目结构')).toBeInTheDocument()
+    await user.click(within(taskTree).getByRole('button', {name: /新会话/}))
+    await waitFor(() => expect(within(screen.getByTestId('agent-chat-timeline')).getByText('检查登录测试')).toBeInTheDocument())
+    expect(within(screen.getByTestId('agent-chat-timeline')).getByText('原始消息')).toBeInTheDocument()
+
+    if (!agentEventListener) {
+      throw new Error('未注册代理事件监听器')
+    }
+    act(() => agentEventListener?.({
+      taskId: 'task-1', sessionId: 'forked-session', agent: 'claude', type: 'session.title', data: {title: '检查登录测试'},
+    }))
+    expect(within(taskTree).getAllByText('检查登录测试').length).toBeGreaterThan(0)
+  })
+
+  it('/fork 不带指令时继承标题副本且不自动发送消息', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '原始消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'source-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-source', title: '分析项目结构',
+    })
+    bindings.ForkAgentChat.mockResolvedValue({
+      id: 'forked-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-forked',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('原始消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/fork')
+    await user.keyboard('{Enter}{Enter}')
+    await waitFor(() => expect(bindings.ForkAgentChat).toHaveBeenCalledWith('task-1', 'source-session'))
+    expect(bindings.SendAgentMessage).not.toHaveBeenCalled()
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    expect(within(taskTree).getByText('分析项目结构 副本')).toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-chat-timeline')).getByText('原始消息')).toBeInTheDocument()
+  })
+
+  it('/fork 在当前标题为新会话时保持新会话标题', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '原始消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'source-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-source',
+    })
+    bindings.ForkAgentChat.mockResolvedValue({
+      id: 'forked-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-forked',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('原始消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/fork')
+    await user.keyboard('{Enter}{Enter}')
+    await waitFor(() => expect(bindings.ForkAgentChat).toHaveBeenCalled())
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    expect(within(taskTree).queryByText(/副本/)).not.toBeInTheDocument()
+    expect(within(taskTree).getAllByText('新会话').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('/fork 失败时显示错误且不新增会话', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-source'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '原始消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'source-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-source', title: '分析项目结构',
+    })
+    bindings.ForkAgentChat.mockRejectedValue(new Error('当前会话还没有可复制的内容，请先发送一条消息'))
+
+    render(<App/>)
+
+    expect(await screen.findByText('原始消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/fork')
+    await user.keyboard('{Enter}{Enter}')
+    expect(await screen.findByRole('alert')).toHaveTextContent('当前会话还没有可复制的内容，请先发送一条消息')
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    expect(within(taskTree).getAllByText('分析项目结构').length).toBeGreaterThan(0)
+    expect(within(taskTree).queryByText(/副本/)).not.toBeInTheDocument()
   })
 
   it('启动时恢复自建聊天项会话时传入启动命令', async () => {

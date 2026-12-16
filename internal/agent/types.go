@@ -92,6 +92,12 @@ type InputPart struct {
 	AttachmentID string `json:"attachmentId,omitempty"`
 }
 
+// SideQuestionTurn 是 Claude 旁问历史中的一轮问答。
+type SideQuestionTurn struct {
+	Question string `json:"question"`
+	Response string `json:"response"`
+}
+
 type ApprovalDecision string
 
 const (

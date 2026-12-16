@@ -92,6 +92,21 @@ export interface QueuedAgentMessage {
   attachments: AgentAttachment[]
 }
 
+/** 向 Claude 传递的旁问历史问答对。 */
+export interface AgentSideQuestionHistory {
+  question: string
+  response: string
+}
+
+/** 旁问面板中的一条记录，只保存在应用内存中。 */
+export interface AgentSideQuestionEntry {
+  id: string
+  question: string
+  answer?: string
+  error?: string
+  pending?: boolean
+}
+
 /** 替换排队消息的文字，保留 skill 和附件的原有顺序；文字为空时移除文字部分。 */
 export function queuedMessageWithText(message: QueuedAgentMessage, text: string): QueuedAgentMessage {
   const value = text.trim()

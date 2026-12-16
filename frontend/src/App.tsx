@@ -70,6 +70,8 @@ import {
 	type AgentInputPart,
 	type AgentQuestionAnswer,
 	type AgentSessionRecord,
+	type AgentSideQuestionEntry,
+	type AgentSideQuestionHistory,
 	type QueuedAgentMessage,
 } from './agent-chat'
 import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
@@ -207,6 +209,8 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [selectedAgentSessionID, setSelectedAgentSessionID] = useState<string>()
   const [agentInputFocusRequest, setAgentInputFocusRequest] = useState(0)
   const [agentChatStates, setAgentChatStates] = useState<Record<string, AgentChatState>>({})
+  const [agentSideQuestions, setAgentSideQuestions] = useState<Record<string, AgentSideQuestionEntry[]>>({})
+  const [sideQuestionPanelOpen, setSideQuestionPanelOpen] = useState(false)
   const [agentMessageQueues, setAgentMessageQueues] = useState<Record<string, QueuedAgentMessage[]>>({})
   const [agentHistoryPages, setAgentHistoryPages] = useState<Record<string, {cursor: string; hasMore: boolean; loading: boolean}>>({})
   const [externalAgentSessions, setExternalAgentSessions] = useState<AgentHistorySummary[]>([])
@@ -216,6 +220,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const selectedAgentSessionIDRef = useRef<string | undefined>(undefined)
   const agentSessionsRef = useRef<AgentSessionRecord[]>([])
   const agentChatStatesRef = useRef<Record<string, AgentChatState>>({})
+  const agentSideQuestionsRef = useRef<Record<string, AgentSideQuestionEntry[]>>({})
   const agentMessageQueuesRef = useRef<Record<string, QueuedAgentMessage[]>>({})
   const lastAgentSessionStatesRef = useRef<Record<string, AgentSessionRecord['state']>>({})
   const sendAgentMessageRef = useRef(sendAgentMessage)
@@ -438,6 +443,10 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   useEffect(() => {
     agentChatStatesRef.current = agentChatStates
   }, [agentChatStates])
+
+  useEffect(() => {
+    agentSideQuestionsRef.current = agentSideQuestions
+  }, [agentSideQuestions])
 
   useEffect(() => {
     sendAgentMessageRef.current = sendAgentMessage
@@ -1203,6 +1212,80 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, alias} : item))
   }
 
+  /** 更新按会话保存的内存旁问记录。 */
+  const updateAgentSideQuestions = (update: (current: Record<string, AgentSideQuestionEntry[]>) => Record<string, AgentSideQuestionEntry[]>) => {
+    const next = update(agentSideQuestionsRef.current)
+    agentSideQuestionsRef.current = next
+    setAgentSideQuestions(next)
+  }
+
+  /** 发起 Claude 旁问，答案只进入旁问面板，不写入主会话时间线。 */
+  const askAgentSideQuestion = (session: AgentSessionRecord, question: string) => {
+    const trimmed = question.trim()
+    if (!trimmed) {
+      return
+    }
+    const existing = agentSideQuestionsRef.current[session.id] ?? []
+    if (existing.some((entry) => entry.pending)) {
+      showErrorMessage('当前会话已有旁问正在等待答案，请稍后再试')
+      return
+    }
+    const entry: AgentSideQuestionEntry = {
+      id: `side-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      question: trimmed,
+      pending: true,
+    }
+    updateAgentSideQuestions((current) => ({
+      ...current,
+      [session.id]: [...(current[session.id] ?? []), entry],
+    }))
+    setSideQuestionPanelOpen(true)
+    const history: AgentSideQuestionHistory[] = existing
+      .filter((item) => !item.pending && !item.error && item.answer)
+      .map((item) => ({question: item.question, response: item.answer ?? ''}))
+    void api.askAgentSideQuestion(session.taskId, session.id, trimmed, history).then((answer) => {
+      updateAgentSideQuestions((current) => ({
+        ...current,
+        [session.id]: (current[session.id] ?? []).map((item) => item.id === entry.id ? {...item, answer, pending: false} : item),
+      }))
+    }).catch((error) => {
+      updateAgentSideQuestions((current) => ({
+        ...current,
+        [session.id]: (current[session.id] ?? []).map((item) => item.id === entry.id ? {...item, error: errorMessage(error), pending: false} : item),
+      }))
+    })
+  }
+
+  /** 用带工具权限的后台 fork 会话确认旁问答案。 */
+  const confirmAgentSideQuestion = async (session: AgentSessionRecord, entry: AgentSideQuestionEntry) => {
+    const lines = [`请使用工具读取相关文件确认这个旁问：${entry.question}`]
+    if (entry.answer) {
+      lines.push(`之前的初步回答：${entry.answer}`)
+    }
+    await forkAgentSession(session, lines.join('\n'))
+  }
+
+  /** 复制当前会话为新的后台会话，带指令时让新会话立即开始执行。 */
+  const forkAgentSession = async (session: AgentSessionRecord, prompt: string) => {
+    try {
+      const info = await api.forkAgentChat(session.taskId, session.id)
+      const displayTitle = session.alias?.trim() || session.title?.trim() || '新会话'
+      const inheritedTitle = !prompt && displayTitle !== '新会话' ? `${displayTitle} 副本` : undefined
+      const record: AgentSessionRecord = {...createAgentSessionRecord(info), title: prompt ? undefined : inheritedTitle}
+      const sourceChat = agentChatStatesRef.current[session.id]
+      setAgentSessions((current) => [...current, record])
+      setAgentChatStates((current) => ({
+        ...current,
+        [record.id]: {...createAgentChatState(), items: sourceChat ? sourceChat.items.map((item) => ({...item})) : []},
+      }))
+      if (prompt) {
+        await sendAgentMessage(record, [{type: 'text', text: prompt}], prompt, [])
+      }
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
   async function sendAgentMessage(session: AgentSessionRecord, parts: AgentInputPart[], text: string, attachments: AgentAttachment[]) {
     const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
     setAgentChatStates((current) => ({
@@ -1405,11 +1488,20 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       delete next[session.id]
       return next
     })
+    updateAgentSideQuestions((current) => {
+      if (!(session.id in current)) {
+        return current
+      }
+      const next = {...current}
+      delete next[session.id]
+      return next
+    })
     const noteKey = terminalEventKey(session.taskId, session.id)
     setTerminalNotes((current) => clearTerminalNotes(current, noteKey))
     setTerminalNoteClearPreferences((current) => clearTerminalNoteClearPreferences(current, noteKey))
     if (selectedAgentSessionID === session.id) {
       setSelectedAgentSessionID(undefined)
+      setSideQuestionPanelOpen(false)
     }
   }
 
@@ -2275,6 +2367,13 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     setTerminalNoteClearPreferences((current) => setTerminalNoteClearAfterAction(current, selectedAgentNoteKey, clearAfterAction))
                   }
                 }}
+                sideQuestions={agentSideQuestions[selectedAgentSession.id] ?? []}
+                sideQuestionOpen={sideQuestionPanelOpen}
+                onOpenSideQuestion={() => setSideQuestionPanelOpen(true)}
+                onCloseSideQuestion={() => setSideQuestionPanelOpen(false)}
+                onAskSideQuestion={(question) => askAgentSideQuestion(selectedAgentSession, question)}
+                onConfirmSideQuestion={(entry) => void confirmAgentSideQuestion(selectedAgentSession, entry)}
+                onFork={(prompt) => void forkAgentSession(selectedAgentSession, prompt)}
               />
             ) : selectedTerminal ? (
               <TerminalView

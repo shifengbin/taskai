@@ -1378,6 +1378,16 @@ func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef, command string) (
 	return app.agents.Resume(taskID, directory, agentKind, current.AgentChatPermissionMode, sessionRef, command)
 }
 
+// AskAgentSideQuestion 在当前 Claude 会话上发起旁问，不写入主会话记录。
+func (app *App) AskAgentSideQuestion(taskID, sessionID, question string, history []agent.SideQuestionTurn) (string, error) {
+	return app.agents.AskSideQuestion(taskID, sessionID, question, history)
+}
+
+// ForkAgentChat 把当前代理会话复制为一个新的后台会话。
+func (app *App) ForkAgentChat(taskID, sessionID string) (agent.SessionInfo, error) {
+	return app.agents.Fork(taskID, sessionID)
+}
+
 // ListAgentSessionHistory 列出当前任务目录下 Claude/Codex 的原生会话记录。
 func (app *App) ListAgentSessionHistory(taskID string) ([]agent.ExternalSessionSummary, error) {
 	_, directory, _, err := app.taskOperationContext(taskID)
