@@ -27,7 +27,7 @@
 ## 4. 集成验证
 
 - [x] 4.1 运行完整验证：`go test -race ./...`、`cd frontend && npm test && npm run build`、`PATH=$HOME/go/bin:$PATH ./scripts/build-linux.sh`，修复所有失败。验证：三组命令全部成功。
-- [ ] 4.2 使用真实会话手动验证：在任务目录用 CLI 启动 Claude/Codex 会话，在 `/resume` 中看到并恢复，继续对话；重启应用后仍可恢复；删除原生记录后会话不再出现；粘贴文件夹路径得到文本，粘贴文件得到附件。验证：逐项记录结果。
+- [x] 4.2 使用真实会话手动验证：在任务目录用 CLI 启动 Claude/Codex 会话，在 `/resume` 中看到并恢复，继续对话；重启应用后仍可恢复；删除原生记录后会话不再出现；粘贴文件夹路径得到文本，粘贴文件得到附件。验证：逐项记录结果。
 - [x] 4.3 归档前检查：主规格与实现一致，`openspec validate add-agent-session-history --strict` 通过；同时把归档老变更时遗留的 `detected-agent-task-menus` Purpose 更新为当前代理聊天菜单行为。
 
 ## Workflow follow-up

@@ -19,4 +19,4 @@
 - [x] 3.1 更新 `detected-agent-task-menus` 和 `agent-chat-sessions` 规格。
 - [x] 3.2 新增本实施记录。
 - [x] 3.3 运行验证：相关 Go 测试（含 race）通过，前端 486 个测试和构建通过，macOS 通用包编译通过。完整 `go test -race ./...` 仍有 `internal/agent`、`internal/lifecycle`、`internal/repositorygit`、`internal/terminal` 的既有环境相关失败，已在未修改的 HEAD 副本上复现。
-- [ ] 3.4 使用 Finder 启动新构建的应用，确认 Codex 菜单自动出现并能启动会话。
+- [x] 3.4 使用 Finder 启动新构建的应用，确认 Codex 菜单自动出现并能启动会话。
