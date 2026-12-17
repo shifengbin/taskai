@@ -1,0 +1,932 @@
+/*
+ * 精简会话样式：参考 openbot 对话界面的视觉与交互（柔和表面、圆角气泡、
+ * 聚合代理活动指示器、流光文字）。本文件只在
+ * .taskai-agent-chat[data-display-style="compact"] 下生效，与现有详细样式隔离。
+ */
+
+.taskai-agent-chat[data-display-style="compact"] {
+  --compact-bg-canvas: #f5f5f6;
+  --compact-composer-bg: rgba(255, 255, 255, 0.78);
+  --compact-agent-bubble-bg: rgba(255, 255, 255, 0.78);
+  --compact-bg-surface: #ffffff;
+  --compact-bg-surface-raised: #fcfcfc;
+  --compact-bg-control: #ffffff;
+  --compact-bg-control-hover: #f0f0f2;
+  --compact-border: rgba(20, 20, 20, 0.07);
+  --compact-border-strong: rgba(20, 20, 20, 0.1);
+  --compact-hover: rgba(20, 20, 20, 0.05);
+  --compact-text-primary: #141414;
+  --compact-text-secondary: #3a3a3c;
+  --compact-text-muted: #6b6b70;
+  --compact-text-dim: #8e8e93;
+  --compact-accent: #007cf7;
+  --compact-accent-text: #0064c8;
+  --compact-accent-soft: rgba(0, 124, 247, 0.12);
+  --compact-accent-strong: rgba(0, 124, 247, 0.26);
+  --compact-success-text: #187a41;
+  --compact-success-soft: rgba(31, 168, 90, 0.12);
+  --compact-warning-text: #9c5200;
+  --compact-danger: #e8222d;
+  --compact-danger-text: #c0141d;
+  --compact-danger-soft: rgba(232, 34, 45, 0.12);
+  --compact-danger-border: rgba(232, 34, 45, 0.35);
+  --compact-hunk-bg: rgba(84, 174, 255, 0.12);
+  --compact-hunk-text: #57606a;
+  --compact-radius-card: 14px;
+  --compact-radius-bubble: 22px;
+  color: var(--compact-text-primary);
+  background-color: var(--compact-bg-canvas);
+}
+
+.dark .taskai-agent-chat[data-display-style="compact"] {
+  --compact-bg-canvas: #1a1a1a;
+  --compact-composer-bg: rgba(33, 33, 33, 0.78);
+  --compact-agent-bubble-bg: rgba(33, 33, 33, 0.78);
+  --compact-bg-surface: #212121;
+  --compact-bg-surface-raised: #242424;
+  --compact-bg-control: #212121;
+  --compact-bg-control-hover: #2a2a2a;
+  --compact-border: rgba(255, 255, 255, 0.05);
+  --compact-border-strong: rgba(255, 255, 255, 0.09);
+  --compact-hover: rgba(255, 255, 255, 0.06);
+  --compact-text-primary: #ffffff;
+  --compact-text-secondary: #dcdcdc;
+  --compact-text-muted: #979797;
+  --compact-text-dim: #6a6a6a;
+  --compact-accent: #007cf7;
+  --compact-accent-text: #42a0ff;
+  --compact-accent-soft: rgba(0, 124, 247, 0.16);
+  --compact-accent-strong: rgba(0, 124, 247, 0.34);
+  --compact-success-text: #31cf76;
+  --compact-success-soft: rgba(49, 207, 118, 0.16);
+  --compact-warning-text: #ff9412;
+  --compact-danger: #ff6069;
+  --compact-danger-text: #ff6069;
+  --compact-danger-soft: rgba(255, 96, 105, 0.12);
+  --compact-danger-border: rgba(255, 96, 105, 0.35);
+  --compact-hunk-bg: rgba(56, 139, 253, 0.16);
+  --compact-hunk-text: #8b949e;
+}
+
+/* —— 顶部栏 —— */
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header {
+  min-height: 56px;
+  gap: 8px;
+  border-bottom: 1px solid var(--compact-border);
+  background: transparent;
+  padding: 10px 16px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header > svg {
+  box-sizing: border-box;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  padding: 6px;
+  border-radius: 9px;
+  background: var(--compact-accent-soft);
+  color: var(--compact-accent-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header .font-display {
+  color: var(--compact-text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: normal;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header .text-xs {
+  color: var(--compact-text-muted);
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="切换模型"],
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="代理权限模式"] {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  padding: 5px 8px;
+  color: var(--compact-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="切换模型"]:hover:not(:disabled),
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="代理权限模式"]:hover:not(:disabled) {
+  background: var(--compact-hover);
+  color: var(--compact-text-primary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="更多"],
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="关闭会话"] {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--compact-text-muted);
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="更多"]:hover,
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header button[aria-label="关闭会话"]:hover {
+  background: var(--compact-hover);
+  color: var(--compact-text-primary);
+  transform: none;
+}
+
+/* —— 消息时间线 —— */
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-timeline"] {
+  padding: 18px 20px 24px;
+  color: var(--compact-text-primary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-message-row--agent {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble {
+  box-sizing: border-box;
+  width: fit-content;
+  min-width: 0;
+  max-width: min(100%, 720px);
+  border: 1px solid transparent;
+  border-radius: var(--compact-radius-bubble);
+  padding: 8px 12px;
+  color: var(--compact-text-primary);
+  font-size: 15px;
+  line-height: 1.625;
+  letter-spacing: -0.15px;
+  overflow-wrap: anywhere;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble--user {
+  max-width: min(92%, 800px);
+  background: var(--compact-accent-soft);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble--agent {
+  background: var(--compact-agent-bubble-bg);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble .agent-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble .agent-markdown > :first-child {
+  margin-top: 0;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble .agent-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-markdown a {
+  color: var(--compact-accent-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-markdown blockquote {
+  border-left-color: var(--compact-border-strong);
+  color: var(--compact-text-secondary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-markdown code {
+  border: 1px solid var(--compact-border);
+  border-radius: 5px;
+  background: var(--compact-bg-canvas);
+  color: var(--compact-text-primary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-markdown pre code {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-code-block pre {
+  border: 1px solid var(--compact-border);
+  border-radius: 12px;
+  background: var(--compact-bg-canvas);
+  padding: 10px 12px;
+  font-size: 0.78rem;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-code-block > button {
+  border: 1px solid var(--compact-border);
+  border-radius: 6px;
+  background: var(--compact-bg-surface);
+  color: var(--compact-text-muted);
+  font-size: 0.7rem;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-markdown th,
+.taskai-agent-chat[data-display-style="compact"] .agent-markdown td {
+  border-color: var(--compact-border);
+}
+
+/* —— 聚合代理活动指示器（openbot 风格） —— */
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity {
+  min-width: 0;
+  color: var(--compact-text-secondary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-content {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-avatar {
+  display: inline-flex;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--compact-accent-soft);
+  color: var(--compact-accent-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-avatar svg {
+  width: 18px;
+  height: 18px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-toggle {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  padding: 2px 4px;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-toggle:hover {
+  background: var(--compact-hover);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-label {
+  position: relative;
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--compact-text-primary);
+  font-size: 13px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-text-fill-color: var(--compact-text-primary);
+}
+
+/* 流光文字：复制 openbot ActivityShine 的遮罩扫过效果。 */
+.taskai-agent-chat[data-display-style="compact"] .agent-activity-shine {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -200%;
+  width: 300%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent 30%,
+    var(--compact-text-primary) 45%,
+    var(--compact-text-primary) 55%,
+    transparent 70%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent 30%,
+    var(--compact-text-primary) 45%,
+    var(--compact-text-primary) 55%,
+    transparent 70%
+  );
+  animation: agent-compact-shine-window 2.25s steps(5, end) infinite;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-activity-shine-text {
+  display: block;
+  width: calc(100% / 3);
+  margin-left: calc(200% / 3);
+  overflow: hidden;
+  color: var(--compact-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-text-fill-color: var(--compact-text-muted);
+  animation: agent-compact-shine-text 2.25s steps(5, end) infinite;
+}
+
+@keyframes agent-compact-shine-window {
+  0%,
+  18% {
+    transform: translateX(0);
+  }
+  34% {
+    transform: translateX(calc(200% / 3 * 0.409));
+  }
+  50% {
+    transform: translateX(calc(200% / 3 * 0.802));
+  }
+  66% {
+    transform: translateX(calc(200% / 3 * 0.96));
+  }
+  82%,
+  100% {
+    transform: translateX(calc(200% / 3));
+  }
+}
+
+@keyframes agent-compact-shine-text {
+  0%,
+  18% {
+    transform: translateX(0);
+  }
+  34% {
+    transform: translateX(calc(-200% * 0.409));
+  }
+  50% {
+    transform: translateX(calc(-200% * 0.802));
+  }
+  66% {
+    transform: translateX(calc(-200% * 0.96));
+  }
+  82%,
+  100% {
+    transform: translateX(-200%);
+  }
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps {
+  display: grid;
+  justify-items: start;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-bar {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-header {
+  display: flex;
+  height: auto;
+  min-width: 0;
+  flex-shrink: 1;
+  align-items: center;
+  gap: 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  padding: 2px 6px;
+  color: var(--compact-text-muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-header:hover,
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity[data-open] .agent-compact-steps-header {
+  background: var(--compact-hover);
+  color: var(--compact-text-primary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-summary {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-failed {
+  flex: 0 0 auto;
+  color: var(--compact-danger-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-changes {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-add {
+  color: var(--compact-success-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-del {
+  color: var(--compact-danger-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-icon,
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-step-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: var(--compact-text-muted);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-chevron {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: var(--compact-text-muted);
+  transition: transform 160ms ease;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity[data-open] .agent-compact-chevron {
+  transform: rotate(90deg);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-panel {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  animation: agent-compact-steps-in 180ms ease-out;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity[data-live] .agent-compact-steps-panel {
+  padding: 0 0 8px 40px;
+}
+
+@keyframes agent-compact-steps-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-viewport {
+  max-height: 320px;
+  margin-left: 4px;
+  overflow: hidden auto;
+  border-left: 1px solid var(--compact-border);
+  padding-left: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-list {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 0;
+  list-style: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-step {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--compact-text-secondary);
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-step-icon {
+  margin-top: 2px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-step-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-step[data-kind="reasoning"] .agent-compact-step-text {
+  color: var(--compact-text-muted);
+  font-style: italic;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card {
+  min-width: 0;
+  flex: 1 1 auto;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--compact-text-secondary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card > button {
+  gap: 6px;
+  border-radius: 6px;
+  padding: 2px 6px;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card > button:hover {
+  background: var(--compact-hover);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card > button .font-bold {
+  color: var(--compact-text-primary);
+  font-weight: 500;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card > button .font-mono {
+  color: var(--compact-text-muted);
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card > button > span:last-child:not(.font-mono) {
+  color: var(--compact-text-muted);
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card > div {
+  margin-top: 4px;
+  border-top: 1px solid var(--compact-border);
+  padding: 6px;
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-card pre {
+  border: 1px solid var(--compact-border);
+  border-radius: 8px;
+  background: var(--compact-bg-canvas);
+  padding: 8px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-line {
+  font-size: 11px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-line--add {
+  background: var(--compact-success-soft);
+  color: var(--compact-success-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-line--del {
+  background: var(--compact-danger-soft);
+  color: var(--compact-danger-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-line--hunk {
+  background: var(--compact-hunk-bg);
+  color: var(--compact-hunk-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-line--header,
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-line--context {
+  color: var(--compact-text-secondary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-count-add {
+  color: var(--compact-success-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-diff-count-del {
+  color: var(--compact-danger-text);
+}
+
+/* —— 系统通知、错误与交互卡片 —— */
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-system-notification"] {
+  border: 1px solid var(--compact-border);
+  border-radius: var(--compact-radius-card);
+  background: var(--compact-bg-surface);
+  padding: 10px 12px;
+  color: var(--compact-text-muted);
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-error-card {
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--compact-danger-border);
+  border-radius: var(--compact-radius-card);
+  background: var(--compact-danger-soft);
+  padding: 12px 14px;
+  color: var(--compact-danger-text);
+  font-size: 13px;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-error-card button {
+  color: inherit;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] {
+  border: 1px solid var(--compact-border);
+  border-radius: var(--compact-radius-card);
+  background: var(--compact-bg-surface);
+  padding: 16px;
+  color: var(--compact-text-primary);
+  font-size: 14px;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] > div:first-child {
+  color: var(--compact-text-secondary);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] pre {
+  border: 1px solid var(--compact-border);
+  border-radius: 10px;
+  background: var(--compact-bg-canvas);
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] button {
+  border: 1px solid var(--compact-border-strong);
+  border-radius: 9px;
+  background: var(--compact-bg-surface);
+  padding: 6px 12px;
+  color: var(--compact-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] button[data-variant="primary"] {
+  border-color: var(--compact-accent);
+  background: var(--compact-accent);
+  color: #ffffff;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] button[data-variant="danger"] {
+  border-color: var(--compact-danger-border);
+  background: var(--compact-danger-soft);
+  color: var(--compact-danger-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] button:disabled {
+  opacity: 0.5;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-question-"] {
+  border: 1px solid var(--compact-border);
+  border-radius: var(--compact-radius-card);
+  background: var(--compact-bg-surface);
+  padding: 16px;
+  color: var(--compact-text-primary);
+  font-size: 14px;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-question-"] > div:first-child {
+  color: var(--compact-text-secondary);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-question-"] button[aria-pressed] {
+  border: 1px solid var(--compact-border);
+  border-radius: 10px;
+  background: transparent;
+  padding: 8px 10px;
+  color: var(--compact-text-primary);
+  font-size: 13px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-question-"] button[aria-pressed]:hover {
+  background: var(--compact-hover);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-question-"] button[aria-pressed="true"] {
+  border-color: var(--compact-accent-strong);
+  background: var(--compact-accent-soft);
+  color: var(--compact-accent-text);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-question-"] input {
+  border: 1px solid var(--compact-border-strong);
+  border-radius: 9px;
+  background: var(--compact-bg-surface);
+  padding: 6px 10px;
+  color: var(--compact-text-primary);
+  font-size: 13px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-primary-button {
+  border: 0;
+  border-radius: 9px;
+  background: var(--compact-accent);
+  padding: 6px 12px;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* —— 工作状态与输入区 —— */
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-working-status"] {
+  padding: 2px 20px 6px;
+  color: var(--compact-text-muted);
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-jump {
+  border: 1px solid var(--compact-border);
+  background: var(--compact-bg-surface);
+  color: var(--compact-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] {
+  margin: 0 12px 12px;
+  border: 1px solid var(--compact-border-strong);
+  border-radius: var(--compact-radius-card);
+  background: var(--compact-composer-bg);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  padding: 10px;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"]:focus-within {
+  border-color: var(--compact-text-dim);
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-composer-input {
+  min-height: 36px;
+  flex: 1 1 0%;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 6px 4px;
+  color: var(--compact-text-primary);
+  font-size: 15px;
+  line-height: 1.5;
+  outline: none;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-composer-input::placeholder {
+  color: var(--compact-text-dim);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="添加附件"] {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  padding: 0;
+  color: var(--compact-text-muted);
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="添加附件"]:hover {
+  background: var(--compact-hover);
+  color: var(--compact-text-primary);
+  transform: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="发送代理消息"] {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--compact-accent);
+  padding: 0;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="加入队列"] {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--compact-accent-soft);
+  padding: 0;
+  color: var(--compact-accent-text);
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="停止代理回合"] {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--compact-hover);
+  padding: 0;
+  color: var(--compact-text-primary);
+  box-shadow: none;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="发送代理消息"]:disabled,
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="加入队列"]:disabled {
+  opacity: 0.4;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="发送代理消息"]:hover:not(:disabled),
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="加入队列"]:hover:not(:disabled),
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-chat-composer"] button[aria-label="停止代理回合"]:hover {
+  filter: brightness(0.96);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-attachment-"] {
+  border: 1px solid var(--compact-border);
+  border-radius: 10px;
+  background: var(--compact-bg-surface-raised);
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-message-queue"] {
+  gap: 6px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-queued-"] {
+  border: 1px solid var(--compact-border);
+  border-radius: 10px;
+  background: transparent;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-command-palette"] {
+  border: 1px solid var(--compact-border);
+  border-radius: var(--compact-radius-card);
+  background: var(--compact-bg-surface);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-command-palette"] button {
+  border-left-width: 0;
+  border-radius: 0;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-command-palette"] button[aria-selected="true"] {
+  background: var(--compact-accent-soft);
+  color: var(--compact-text-primary);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-side-question-panel"] {
+  border-left: 1px solid var(--compact-border);
+  background: var(--compact-bg-surface);
+  box-shadow: -12px 0 30px rgba(0, 0, 0, 0.12);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid="agent-side-question-panel"] > div:first-child {
+  border-bottom: 1px solid var(--compact-border);
+}
+
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-side-question-"] {
+  border: 1px solid var(--compact-border);
+  border-radius: 12px;
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .taskai-agent-chat[data-display-style="compact"] .agent-activity-shine {
+    display: none;
+  }
+  .taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-panel {
+    animation: none;
+  }
+  .taskai-agent-chat[data-display-style="compact"] .agent-compact-chevron {
+    transition: none;
+  }
+}

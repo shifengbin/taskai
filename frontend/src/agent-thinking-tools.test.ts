@@ -1,6 +1,6 @@
 import {describe, expect, it} from 'vitest'
 import type {AgentChatItem} from './agent-chat'
-import {groupThinkingWithTools, toolExecutionSummary} from './agent-thinking-tools'
+import {groupCompactAgentActivity, groupThinkingWithTools, toolExecutionSummary} from './agent-thinking-tools'
 
 function tool(id: string, overrides: Partial<AgentChatItem> = {}): AgentChatItem {
   return {id, kind: 'tool', name: 'Bash', title: `命令 ${id}`, status: 'success', ...overrides}
@@ -134,6 +134,35 @@ describe('groupThinkingWithTools', () => {
     expect(entries.map((entry) => entry.kind)).toEqual(['thinking-tools'])
     const thinking = entries[0]
     expect(thinking.kind === 'thinking-tools' && thinking.tools.map((item) => item.id)).toEqual(['f1', 't1'])
+  })
+})
+
+describe('groupCompactAgentActivity', () => {
+  it('把连续的思考、工具和文件变更聚合为一个步骤块', () => {
+    const entries = groupCompactAgentActivity([
+      {id: 'r1', kind: 'reasoning', text: '先检查目录'},
+      tool('t1'),
+      fileTool('f1'),
+      tool('t2'),
+      {id: 'a1', kind: 'assistant', text: '完成'},
+    ])
+    expect(entries.map((entry) => entry.kind)).toEqual(['compact-activity', 'item'])
+    const activity = entries[0]
+    expect(activity.kind === 'compact-activity' && activity.steps.map((item) => item.id)).toEqual(['r1', 't1', 'f1', 't2'])
+  })
+
+  it('跳过空思考，非活动条目会断开聚合', () => {
+    const entries = groupCompactAgentActivity([
+      {id: 'r1', kind: 'reasoning', text: '  '},
+      tool('t1'),
+      {id: 'e1', kind: 'error', text: '失败'},
+      tool('t2'),
+      {id: 'q1', kind: 'question', questions: []},
+      {id: 'r2', kind: 'reasoning', text: '继续'},
+    ])
+    expect(entries.map((entry) => entry.kind)).toEqual(['compact-activity', 'item', 'compact-activity', 'item', 'compact-activity'])
+    const first = entries[0]
+    expect(first.kind === 'compact-activity' && first.steps.map((item) => item.id)).toEqual(['t1'])
   })
 })
 

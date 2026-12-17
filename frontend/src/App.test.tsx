@@ -239,6 +239,7 @@ function mockBackgroundAgentSessions(background: string) {
     selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-one'},
   })
   bindings.GetSettings.mockResolvedValue({
+    agentChatDisplayStyle: 'detailed',
     workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     agentChatBackground: background,
   })
@@ -309,6 +310,7 @@ describe('App confirmation flows', () => {
       id: 'task-1', title: '清理临时文件', description: '', status: 'running', createdAt: '2026-07-22T00:00:00Z',
     }])
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     })
     bindings.GetUpdateState.mockResolvedValue({status: 'idle'})
@@ -1037,6 +1039,7 @@ describe('App confirmation flows', () => {
 			lockedTask,
 		])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems, activeTaskStatus: 'pending',
 		})
 		bindings.DeleteTasks.mockResolvedValue([lockedTask])
@@ -1074,6 +1077,7 @@ describe('App confirmation flows', () => {
 			{id: 'completed-1', title: '已归档任务', description: '', status: 'completed', createdAt: '2026-07-22T00:00:00Z'},
 		])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems, activeTaskStatus: 'completed',
 		})
 		bindings.DeleteTasks.mockResolvedValue([])
@@ -1096,6 +1100,7 @@ describe('App confirmation flows', () => {
 			{id: 'completed-1', title: '保留选择任务', description: '', status: 'completed', createdAt: '2026-07-22T00:00:00Z'},
 		])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems, activeTaskStatus: 'completed',
 		})
 		bindings.DeleteTasks.mockRejectedValue(new Error('任务记录无法删除'))
@@ -1120,6 +1125,7 @@ describe('App confirmation flows', () => {
 			{id: 'completed-1', title: '已完成任务', description: '', status: 'completed', createdAt: '2026-07-21T00:00:00Z'},
 		])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems, activeTaskStatus: 'completed',
 		})
 		render(<App/>)
@@ -1268,6 +1274,7 @@ describe('App confirmation flows', () => {
       templateFields: {environment: 'production', deploy: true, note: '仅供参考'},
     }])
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskTemplateId: 'release',
       taskTemplates: [{
@@ -1308,6 +1315,7 @@ describe('App confirmation flows', () => {
   it('暗色任务详情使用高对比栏目标题并占满右侧区域', async () => {
     const user = userEvent.setup()
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'dark', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     })
     render(<App/>)
@@ -1324,6 +1332,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     let resolveFinishTask: ((task: TaskRecord) => void) | undefined
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'running',
     })
@@ -1361,6 +1370,7 @@ describe('App confirmation flows', () => {
       }
     })
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'running',
     })
@@ -1387,6 +1397,7 @@ describe('App confirmation flows', () => {
       id: 'task-1', title: '清理临时文件', description: '', status: 'pending', createdAt: '2026-07-22T00:00:00Z',
     }])
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'pending',
     })
@@ -1408,6 +1419,7 @@ describe('App confirmation flows', () => {
       id: 'task-1', title: '清理临时文件', description: '', status: 'pending', createdAt: '2026-07-22T00:00:00Z',
     }])
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'pending',
     })
@@ -1431,6 +1443,7 @@ describe('App confirmation flows', () => {
       id: 'task-1', title: '清理临时文件', description: '', status: 'pending', createdAt: '2026-07-22T00:00:00Z',
     }])
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'pending',
     })
@@ -1458,6 +1471,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     bindings.SaveSettings.mockImplementation(async (next) => next)
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'running',
     })
@@ -1492,6 +1506,7 @@ describe('App confirmation flows', () => {
       {id: 'task-2', title: '后处理的任务', description: '', status: 'running', createdAt: '2026-07-22T00:00:00Z'},
     ])
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       activeTaskStatus: 'running',
     })
@@ -1594,6 +1609,7 @@ describe('App confirmation flows', () => {
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     expect(bindings.SaveSettings).toHaveBeenCalledWith({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces',
 		gitScanDepth: 3,
       taskTreeWidth: 360,
@@ -1960,6 +1976,7 @@ describe('App confirmation flows', () => {
 	it('保存的不可用字体仍显示在可展开的当前字体摘要中', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+		  agentChatDisplayStyle: 'detailed',
 		  workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', terminalFontFamily: 'Removed Mono', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     })
     bindings.ListTerminalFonts.mockResolvedValue([{family: '', spacing: 'mono'}])
@@ -1987,6 +2004,7 @@ describe('App confirmation flows', () => {
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     expect(bindings.SaveSettings).toHaveBeenCalledWith({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces',
 		gitScanDepth: 3,
       taskTreeWidth: 360,
@@ -2020,6 +2038,7 @@ describe('App confirmation flows', () => {
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     expect(bindings.SaveSettings).toHaveBeenCalledWith({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces',
 		gitScanDepth: 3,
       taskTreeWidth: 360,
@@ -2078,6 +2097,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     bindings.SaveSettings.mockImplementation(async (next) => next)
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: [
         ...fixedTaskMenuItems,
         {id: 'menu.codex', kind: 'command', name: 'Codex', command: 'codex', showTerminal: true},
@@ -2116,6 +2136,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     bindings.SaveSettings.mockImplementation(async (next) => next)
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: [
         ...fixedTaskMenuItems,
         {id: 'menu.codex', kind: 'command', name: 'Codex', command: 'codex', showTerminal: true},
@@ -2148,6 +2169,7 @@ describe('App confirmation flows', () => {
   it('生效程序下拉仅列出可显示终端的程序', async () => {
     const user = userEvent.setup()
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: [
         ...fixedTaskMenuItems,
         {id: 'menu.codex', kind: 'command', name: 'Codex', command: 'codex', showTerminal: true},
@@ -2169,6 +2191,7 @@ describe('App confirmation flows', () => {
   it('读取未保存修饰键的按键动作时仍可打开快捷键设置', async () => {
     const user = userEvent.setup()
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
       terminalShortcuts: [{
         id: 'shortcut-1', shortcut: 'Shift+Enter',
@@ -2203,6 +2226,126 @@ describe('App confirmation flows', () => {
 
     expect(await screen.findByText('快捷键 "Shift+Enter" 重复')).toBeInTheDocument()
     expect(screen.getByRole('dialog', {name: '设置'})).toBeInTheDocument()
+  })
+
+  it('设置中切换会话界面样式并保存后生效，取消不改变选择', async () => {
+    const user = userEvent.setup()
+    bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
+      taskMenuItems: fixedTaskMenuItems,
+    })
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    expect(screen.getByRole('radio', {name: /详细/})).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('radio', {name: /精简/}))
+    await user.click(screen.getByRole('button', {name: '取消'}))
+    expect(bindings.SaveSettings).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', {name: '设置'}))
+    expect(screen.getByRole('radio', {name: /详细/})).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('radio', {name: /精简/}))
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatDisplayStyle: 'compact'})))
+    await waitFor(() => expect(screen.queryByRole('dialog', {name: '设置'})).not.toBeInTheDocument())
+    await user.click(screen.getByRole('button', {name: '设置'}))
+    expect(screen.getByRole('radio', {name: /精简/})).toHaveAttribute('aria-checked', 'true')
+  })
+
+  it('保存会话界面样式失败时保留设置弹窗并提示错误', async () => {
+    const user = userEvent.setup()
+    bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
+      taskMenuItems: fixedTaskMenuItems,
+    })
+    bindings.SaveSettings.mockRejectedValue(new Error('会话样式保存失败'))
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    await user.click(screen.getByRole('radio', {name: /精简/}))
+    await user.click(screen.getByRole('button', {name: '保存'}))
+
+    expect(await screen.findByText('会话样式保存失败')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', {name: '设置'})).toBeInTheDocument()
+  })
+
+  it('未选择会话界面样式时启动弹出不可跳过的选择框', async () => {
+    const user = userEvent.setup()
+    bindings.GetSettings.mockResolvedValue({
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+    })
+    render(<App/>)
+
+    const dialog = await screen.findByRole('dialog', {name: '选择会话界面样式'})
+    expect(within(dialog).getByRole('radio', {name: /详细/})).toBeInTheDocument()
+    expect(within(dialog).getByRole('radio', {name: /精简/})).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', {name: '关闭'})).not.toBeInTheDocument()
+
+    await user.keyboard('{Escape}')
+    expect(screen.getByRole('dialog', {name: '选择会话界面样式'})).toBeInTheDocument()
+
+    const overlay = document.querySelector('.bg-snap-ink\\/40')
+    expect(overlay).not.toBeNull()
+    fireEvent.pointerDown(overlay as Element)
+    fireEvent.click(overlay as Element)
+    expect(screen.getByRole('dialog', {name: '选择会话界面样式'})).toBeInTheDocument()
+  })
+
+  it('选择会话界面样式后立即保存，重启不再弹出', async () => {
+    const user = userEvent.setup()
+    bindings.GetSettings.mockResolvedValue({
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+    })
+    render(<App/>)
+
+    const dialog = await screen.findByRole('dialog', {name: '选择会话界面样式'})
+    await user.click(within(dialog).getByRole('radio', {name: /精简/}))
+
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatDisplayStyle: 'compact'})))
+    await waitFor(() => expect(screen.queryByRole('dialog', {name: '选择会话界面样式'})).not.toBeInTheDocument())
+
+    cleanup()
+    bindings.GetSettings.mockResolvedValue({
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+      agentChatDisplayStyle: 'compact',
+    })
+    render(<App/>)
+    await screen.findByRole('button', {name: '设置'})
+    expect(screen.queryByRole('dialog', {name: '选择会话界面样式'})).not.toBeInTheDocument()
+  })
+
+  it('首次选择样式保存失败时保持弹窗并可重试', async () => {
+    const user = userEvent.setup()
+    bindings.GetSettings.mockResolvedValue({
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+    })
+    bindings.SaveSettings
+      .mockRejectedValueOnce(new Error('样式保存失败'))
+      .mockImplementationOnce(async (next) => next)
+    render(<App/>)
+
+    const dialog = await screen.findByRole('dialog', {name: '选择会话界面样式'})
+    const compact = within(dialog).getByRole('radio', {name: /精简/})
+    await user.click(compact)
+
+    expect(await screen.findByText('样式保存失败')).toBeInTheDocument()
+    expect(screen.getByRole('dialog', {name: '选择会话界面样式'})).toBeInTheDocument()
+    expect(compact).toBeEnabled()
+
+    await user.click(compact)
+    await waitFor(() => expect(screen.queryByRole('dialog', {name: '选择会话界面样式'})).not.toBeInTheDocument())
+    expect(bindings.SaveSettings).toHaveBeenCalledTimes(2)
+  })
+
+  it('加载设置失败时不弹出样式选择框', async () => {
+    bindings.GetSettings.mockRejectedValue(new Error('设置读取失败'))
+    render(<App/>)
+
+    expect(await screen.findByText('设置读取失败')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog', {name: '选择会话界面样式'})).not.toBeInTheDocument()
   })
 
   it('设置弹窗扩展内容宽度并允许分类标签横向滚动', async () => {
@@ -2292,6 +2435,7 @@ describe('App confirmation flows', () => {
 	it('保存非模板设置后重新打开设置仍显示已保存模板', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{
 				id: 'release', name: '发布模板', fields: [{key: 'environment', displayName: '环境', inputType: 'string', required: false, defaultValue: '', injectEnvironment: false}],
@@ -2324,6 +2468,7 @@ describe('App confirmation flows', () => {
 			{id: 'completed-archive', title: '已归档', description: '', status: 'completed', createdAt: '2026-07-22T00:00:00Z', taskTemplateId: 'archive', templateFields: {retention: '30d'}},
 		])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [
 				{id: 'release', name: '发布模板', fields: [{key: 'environment', displayName: '环境', inputType: 'string', required: false, defaultValue: '', injectEnvironment: false}]},
@@ -2355,6 +2500,7 @@ describe('App confirmation flows', () => {
 			id: 'legacy-pending', title: '旧任务', description: '', status: 'pending', createdAt: '2026-07-22T00:00:00Z', templateFields: {environment: 'production'},
 		}])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [
 				{id: 'release', name: '发布模板', fields: [{key: 'environment', displayName: '环境', inputType: 'string', required: false, defaultValue: '', injectEnvironment: false}]},
@@ -2452,6 +2598,7 @@ describe('App confirmation flows', () => {
 	it('当前模板字段在新建任务中显示默认值并随表单保存', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{
 				id: 'release', name: '发布任务', fields: [
@@ -2492,6 +2639,7 @@ describe('App confirmation flows', () => {
 			.mockResolvedValueOnce('/tmp/project-b/src')
 			.mockResolvedValueOnce('/tmp/project-b/src')
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{id: 'directories', name: '项目目录', fields: [
 				{key: 'sources', displayName: '源码目录', inputType: 'directories', required: true, defaultValue: [], injectEnvironment: false, multiple: true, updatable: true},
@@ -2533,6 +2681,7 @@ describe('App confirmation flows', () => {
 			taskTemplateId: 'directories', templateFields: {source: ['/tmp/project-a/src']},
 		}])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{id: 'directories', name: '项目目录', fields: [
 				{key: 'source', displayName: '源码目录', inputType: 'directories', required: true, defaultValue: [], injectEnvironment: false, multiple: false, updatable: false},
@@ -2570,6 +2719,7 @@ describe('App confirmation flows', () => {
 			taskTemplateId: 'directories', templateFields: {source: ['/tmp/project-a/src']},
 		}])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [
 				{id: 'directories', name: '项目目录', fields: [
@@ -2598,6 +2748,7 @@ describe('App confirmation flows', () => {
 	it('单目录选择后透传后端拒绝信息并保留任务表单', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{id: 'directories', name: '项目目录', fields: [
 				{key: 'source', displayName: '源码目录', inputType: 'directories', required: true, defaultValue: [], injectEnvironment: false, multiple: false, updatable: true},
@@ -2619,6 +2770,7 @@ describe('App confirmation flows', () => {
 	it('默认分支模板要求输入分支', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{id: 'preset.task-template.default-branch', name: '默认分支', fields: [
 				{key: 'branch', displayName: '默认分支', inputType: 'string', required: true, defaultValue: '', injectEnvironment: false},
@@ -2647,6 +2799,7 @@ describe('App confirmation flows', () => {
 			templateFields: {environment: 'production', legacy: 'preserved'},
 		}])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{id: 'release', name: '发布任务', fields: [
 				{key: 'environment', displayName: '环境', inputType: 'string', required: true, defaultValue: 'staging', injectEnvironment: false},
@@ -2673,6 +2826,7 @@ describe('App confirmation flows', () => {
 	it('模板必填字符串和布尔字段阻止提交，满足后才创建任务', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			taskTemplates: [{id: 'release', name: '发布任务', fields: [
 				{key: 'environment', displayName: '环境', inputType: 'string', required: true, defaultValue: '', injectEnvironment: false},
@@ -2708,6 +2862,7 @@ describe('App confirmation flows', () => {
 	it('新建任务套用默认命令链预设，并通过链选择绑定保存', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleChains: [
 				{id: 'start-chain', name: '启动准备', commands: [{commandId: 'system.lifecycle.create-workspace', arguments: []}], applicableHooks: ['postStart']},
@@ -2746,6 +2901,7 @@ describe('App confirmation flows', () => {
 		const gitClone = {id: 'preset.lifecycle-chain.git-clone', name: 'git克隆', commands: [{commandId: 'system.lifecycle.update-default-branch', arguments: []}, {commandId: 'system.lifecycle.create-workspace', arguments: []}, {commandId: 'system.lifecycle.git-clone', arguments: []}], applicableHooks: ['beforeStart']}
 		const gitUpdate = {id: 'preset.lifecycle-chain.git-update', name: '普通git更新', commands: [{commandId: 'system.lifecycle.update-default-branch', arguments: []}, {commandId: 'system.lifecycle.git-clone', arguments: []}], applicableHooks: ['updateTask']}
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleChains: [createWorkspace, deleteWorkspace, iterationsAI, updateRepositories, gitClone, gitUpdate],
 			lifecyclePresets: [
@@ -2792,6 +2948,7 @@ describe('App confirmation flows', () => {
 	it('新建任务选择不使用预设时显式保存空命令链映射', async () => {
 		const user = userEvent.setup()
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleChains: [{id: 'prepare', name: '开始前准备', commands: [], applicableHooks: ['beforeStart']}],
 			lifecyclePresets: [{id: 'default', name: '默认流程', chains: {beforeStart: 'prepare'}}], defaultLifecyclePresetId: 'default',
@@ -2821,6 +2978,7 @@ describe('App confirmation flows', () => {
 			lifecycleChains: {beforeStart: beforeStartChain.id, postStart: postStartChain.id},
 		}])
 		const scopedSettings = {
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 		lifecycleChains: [beforeStartChain, postStartChain], lifecyclePresets: [{id: 'scoped-default', name: '范围默认预设', chains: {beforeStart: beforeStartChain.id, postStart: postStartChain.id}}], defaultLifecyclePresetId: 'scoped-default',
 		}
@@ -2864,6 +3022,7 @@ describe('App confirmation flows', () => {
 			lifecycleChains: {beforeStart: beforeStartChain.id},
 		}])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleChains: [beforeStartChain, postStartChain], lifecyclePresets: [{id: 'prepare', name: '准备预设', chains: {beforeStart: beforeStartChain.id}}],
 		})
@@ -2892,6 +3051,7 @@ describe('App confirmation flows', () => {
 		const user = userEvent.setup()
 		const beforeStartChain = {id: 'prepare-chain', name: '开始前准备', commands: [{commandId: 'prepare', arguments: []}], applicableHooks: ['beforeStart']}
 		const lifecycleSettings = {
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleChains: [beforeStartChain], lifecyclePresets: [{id: 'default', name: '默认预设', chains: {beforeStart: beforeStartChain.id}}], defaultLifecyclePresetId: 'default',
 		}
@@ -2929,6 +3089,7 @@ describe('App confirmation flows', () => {
 			lifecycleChains: {postEnd: postEndChain.id},
 		}])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleChains: [postEndChain], lifecyclePresets: [], activeTaskStatus: 'completed',
 		})
@@ -2955,6 +3116,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockResolvedValue([beforeStartCommand, postStartCommand])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [beforeStartCommand, postStartCommand], lifecycleChains: [], lifecyclePresets: [],
 		})
@@ -3018,6 +3180,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockResolvedValue([gitCommand])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [gitCommand], lifecycleChains: [], lifecyclePresets: [],
 		})
@@ -3051,6 +3214,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockResolvedValue([gitCommand])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [gitCommand], lifecycleChains: [], lifecyclePresets: [],
 		})
@@ -3082,6 +3246,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockResolvedValue([cloneRepositoryCommand])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [cloneRepositoryCommand], lifecycleChains: [], lifecyclePresets: [],
 		})
@@ -3117,6 +3282,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockResolvedValue([updateDefaultBranchCommand])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [updateDefaultBranchCommand], lifecycleChains: [], lifecyclePresets: [],
 		})
@@ -3150,6 +3316,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockImplementation(async () => [command])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([chain])
 		bindings.GetSettings.mockImplementation(async () => ({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [command], lifecycleChains: [chain], lifecyclePresets: [],
 		}))
@@ -3179,6 +3346,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecycleCommands.mockResolvedValue([command])
 		bindings.ListLifecycleCommandChains.mockResolvedValue([chain])
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			lifecycleCommands: [command], lifecycleChains: [chain], lifecyclePresets: [],
 		})
@@ -4168,6 +4336,7 @@ describe('App confirmation flows', () => {
 
   it('暗色模式分隔条使用快门波普描边色', async () => {
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'dark', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     })
     render(<App/>)
@@ -4187,6 +4356,7 @@ describe('App confirmation flows', () => {
 
   it('暗色模式根容器标注 data-color-scheme=dark 并在文档根附 dark 类以激活暗色令牌', async () => {
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'dark', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
     })
     render(<App/>)
@@ -4531,6 +4701,7 @@ describe('App confirmation flows', () => {
 		['http', false],
 	] as const)('终端画面变化仅在 %s 模式下上报', async (statusManagementMode, shouldReport) => {
 		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed',
 			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
 			statusManagementMode,
 		})
@@ -4758,6 +4929,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     let resolveCommand: (result: {terminal: {id: string, taskId: string, state: 'active'}}) => void
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [{id: 'custom-codex', kind: 'command', name: 'Codex', command: 'codex', showTerminal: true}],
     })
@@ -4793,6 +4965,7 @@ describe('App confirmation flows', () => {
       }
     })
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [{id: 'custom-codex', kind: 'command', name: 'Codex', command: 'codex', showTerminal: true}],
     })
@@ -4820,6 +4993,7 @@ describe('App confirmation flows', () => {
   it('自定义菜单通过保存的菜单项 ID 统一执行命令', async () => {
     const user = userEvent.setup()
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [
         {id: 'custom-codex', kind: 'command', name: 'Codex', command: 'codex', arguments: ['--full-auto'], showTerminal: true},
@@ -4845,6 +5019,7 @@ describe('App confirmation flows', () => {
   it('检测到的代理菜单按保存顺序显示在设置、任务操作和右键菜单', async () => {
     const user = userEvent.setup()
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [
         ...fixedTaskMenuItems,
@@ -4885,6 +5060,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     bindings.SaveSettings.mockImplementation(async (next) => next)
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [
         ...fixedTaskMenuItems,
@@ -5004,6 +5180,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     bindings.SaveSettings.mockImplementation(async (next) => next)
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [
         {id: 'system.edit-task', kind: 'edit-task', name: '编辑任务', showTerminal: false},
@@ -5050,6 +5227,7 @@ describe('App confirmation flows', () => {
     const user = userEvent.setup()
     bindings.SaveSettings.mockImplementation(async (next) => next)
     bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
       workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh',
       taskMenuItems: [
         {id: 'system.edit-task', kind: 'edit-task', name: '编辑任务', showTerminal: false},

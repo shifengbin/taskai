@@ -52,6 +52,8 @@ import {GitLabImportDialog} from './components/GitLabImportDialog'
 import {TerminalShortcutSettings} from './components/TerminalShortcutSettings'
 import {TerminalView} from './components/TerminalView'
 import {KeepAliveAgentChatView} from './components/AgentChatView'
+import {AgentChatStyleCards} from './components/AgentChatStyleCards'
+import {normalizeAgentChatDisplayStyle, resolvedAgentChatDisplayStyle} from './agent-chat-style'
 import {ContentPaneBackground} from './components/ContentPaneBackground'
 import {
 	appendUserMessage,
@@ -128,6 +130,7 @@ import {
 	type ExtraInfoField,
 	type ExtraInfoParameterInputType,
 	type AgentChatPermissionMode,
+	type AgentChatDisplayStyle,
 	type AgentKind,
 	type GitLabImportResult,
 	type LifecycleCommand,
@@ -290,6 +293,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [draftDescription, setDraftDescription] = useState('')
   const [draftColor, setDraftColor] = useState(defaultTaskColor)
   const [settingsDraft, setSettingsDraft] = useState<SettingsRecord>()
+  const [agentChatStyleSaving, setAgentChatStyleSaving] = useState(false)
   const [agentChatBackgroundSelecting, setAgentChatBackgroundSelecting] = useState(false)
   const [agentChatBackgroundError, setAgentChatBackgroundError] = useState<string>()
   const [agentChatBackgroundPreviewError, setAgentChatBackgroundPreviewError] = useState<string>()
@@ -663,6 +667,8 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const agentBackgroundKind = agentChatBackgroundKind(settings?.agentChatBackground)
   const agentBackgroundURL = agentChatBackgroundURL(settings?.agentChatBackground)
   const agentBackgroundVideoURL = agentChatBackgroundURL(settings?.agentChatBackground, agentChatBackgroundBaseURL)
+  const agentChatStyleChoiceOpen = Boolean(settings) && normalizeAgentChatDisplayStyle(settings?.agentChatDisplayStyle) === ''
+  const agentChatDisplayStyle = resolvedAgentChatDisplayStyle(settings?.agentChatDisplayStyle)
 
   // 把 dark class 挂在 <html> 上（而非仅 .taskai-app）：Radix Dialog/Toast/Tooltip 与
   // 自绘 createPortal 菜单都挂载到 document.body，在 .taskai-app 之外；只有把暗色令牌
@@ -1984,6 +1990,21 @@ const closeTerminal = async (terminal: TerminalRecord) => {
     }
   }
 
+  const chooseAgentChatDisplayStyle = async (style: AgentChatDisplayStyle) => {
+    if (!settings || agentChatStyleSaving) {
+      return
+    }
+    setAgentChatStyleSaving(true)
+    try {
+      const saved = await api.saveSettings({...settings, agentChatDisplayStyle: style})
+      setSettings(saved)
+    } catch (error) {
+      showError(error, setMessage)
+    } finally {
+      setAgentChatStyleSaving(false)
+    }
+  }
+
   const changeActiveTaskStatus = async (status: TaskStatus) => {
     const previousStatus = activeTaskStatus
 		if (taskDeletionSelectionMode && status !== activeTaskStatus) {
@@ -2131,6 +2152,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
       taskTreeWidth: current?.taskTreeWidth ?? treeWidth,
 		colorScheme: current?.colorScheme ?? colorScheme,
 		agentChatBackground: current?.agentChatBackground ?? settings?.agentChatBackground,
+		agentChatDisplayStyle: current?.agentChatDisplayStyle ?? settings?.agentChatDisplayStyle,
 		terminalFontFamily: current?.terminalFontFamily ?? settings?.terminalFontFamily ?? '',
 		terminalFontSize: normalizeTerminalFontSize(current?.terminalFontSize ?? settings?.terminalFontSize),
 		terminalTheme: normalizeTerminalTheme(current?.terminalTheme ?? settings?.terminalTheme),
@@ -2403,6 +2425,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                   <KeepAliveAgentChatView
                     visible={active}
                     session={session}
+                    displayStyle={agentChatDisplayStyle}
                     chat={agentChatStates[session.id] ?? EMPTY_AGENT_CHAT_STATE}
                     queuedMessages={agentMessageQueues[session.id] ?? EMPTY_QUEUED_MESSAGES}
                     onSend={(parts, text, attachments) => void sendAgentMessage(session, parts, text, attachments)}
@@ -2862,6 +2885,26 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 			</SnapDialogContent>
 		</SnapDialog>
 
+      <SnapDialog open={agentChatStyleChoiceOpen} onOpenChange={() => {}}>
+        <SnapDialogContent
+          showClose={false}
+          className="max-w-2xl"
+          onEscapeKeyDown={(event) => event.preventDefault()}
+          onInteractOutside={(event) => event.preventDefault()}
+        >
+          <SnapDialogHeader>
+            <SnapDialogTitle>选择会话界面样式</SnapDialogTitle>
+            <SnapDialogDescription>选择 agent 聊天界面的展示样式，之后可以在设置中随时修改。</SnapDialogDescription>
+          </SnapDialogHeader>
+          <AgentChatStyleCards
+            value={settings ? normalizeAgentChatDisplayStyle(settings.agentChatDisplayStyle) : ''}
+            onChange={(style) => void chooseAgentChatDisplayStyle(style)}
+            disabled={agentChatStyleSaving}
+          />
+          {agentChatStyleSaving && <p role="status" className="text-xs text-snap-muted">正在保存样式…</p>}
+        </SnapDialogContent>
+      </SnapDialog>
+
       <SnapDialog open={settingsDialogOpen} onOpenChange={(open) => { if (!open) closeSettingsDialog() }}>
         <SnapDialogContent className="max-w-6xl">
           <SnapDialogHeader>
@@ -2937,6 +2980,12 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     {agentChatBackgroundPreviewError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundPreviewError}</span>}
                   </div>
                 </Field>
+				<Field label="会话界面样式" hint="选择“详细”保留完整卡片信息，选择“精简”使用类似聊天的轻量界面；点击保存后生效。">
+					<AgentChatStyleCards
+						value={settingsDraft?.agentChatDisplayStyle}
+						onChange={(style) => updateSettingsDraft({agentChatDisplayStyle: style})}
+					/>
+				</Field>
 				<Field label="终端字体">
 					<div className="grid gap-2">
 						{terminalFontsLoading && <span role="status" className="text-sm text-snap-muted">正在读取系统字体…</span>}

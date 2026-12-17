@@ -5,6 +5,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {AgentChatView, KeepAliveAgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
+import type {AgentChatDisplayStyle} from '../types'
 
 const runtime = vi.hoisted(() => ({
   ClipboardGetText: vi.fn().mockResolvedValue(''),
@@ -57,6 +58,7 @@ function chatState(items: AgentChatItem[] = []): AgentChatState {
 function renderView(overrides: {
   session?: AgentSessionRecord
   chat?: AgentChatState
+  displayStyle?: AgentChatDisplayStyle
   queuedMessages?: QueuedAgentMessage[]
   onSend?: ReturnType<typeof vi.fn>
   onQueue?: ReturnType<typeof vi.fn>
@@ -128,6 +130,7 @@ function renderView(overrides: {
     <View
       session={overrides.session ?? session()}
       chat={overrides.chat ?? chatState()}
+      displayStyle={overrides.displayStyle}
       queuedMessages={overrides.queuedMessages ?? []}
       onSend={onSend}
       onQueue={onQueue}
@@ -285,6 +288,286 @@ function mockTextSelection(rect: {left: number; top: number; right: number; bott
 }
 
 describe('AgentChatView', () => {
+  it('marks the root with the selected display style and defaults to detailed', () => {
+    renderView({displayStyle: 'compact'})
+    expect(screen.getByTestId('agent-chat-view')).toHaveAttribute('data-display-style', 'compact')
+
+    cleanup()
+    renderView({})
+    expect(screen.getByTestId('agent-chat-view')).toHaveAttribute('data-display-style', 'detailed')
+  })
+
+  it('uses compact header, message bubbles, and keeps notes and copy session ID in the more menu', async () => {
+    const user = userEvent.setup()
+    runtime.ClipboardSetText.mockClear()
+    renderView({
+      displayStyle: 'compact',
+      session: session({sessionRef: 'session-ref-compact'}),
+      notes: [{original: '原句', note: '备注内容'}],
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '你好'},
+        {id: 'a1', kind: 'assistant', text: '回复'},
+      ]),
+    })
+
+    expect(screen.getByRole('button', {name: '切换模型'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '代理权限模式'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '关闭会话'})).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: /对话备注/})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: '复制会话 ID'})).not.toBeInTheDocument()
+
+    const bubble = screen.getByText('你好').parentElement!
+    expect(bubble.className).toContain('agent-compact-bubble--user')
+    expect(bubble.className).not.toContain('border-2')
+    const agentMessage = screen.getByTestId('agent-message-a1')
+    expect(agentMessage.className).toContain('agent-compact-message-row--agent')
+    expect(within(agentMessage).getByText('回复').closest('.agent-compact-bubble--agent')).not.toBeNull()
+
+    await user.click(screen.getByRole('button', {name: '更多'}))
+    await user.click(await screen.findByRole('menuitem', {name: '复制会话 ID'}))
+    expect(runtime.ClipboardSetText).toHaveBeenCalledWith('session-ref-compact')
+
+    await user.click(screen.getByRole('button', {name: '更多'}))
+    await user.click(await screen.findByRole('menuitem', {name: '对话备注（1 条）'}))
+    expect(await screen.findByText(/备注内容/)).toBeInTheDocument()
+  })
+
+  it('keeps detailed header actions direct and shows bordered user bubbles', () => {
+    renderView({
+      displayStyle: 'detailed',
+      session: session({sessionRef: 'session-ref-detailed'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '详细你好'}]),
+    })
+
+    expect(screen.getByRole('button', {name: '对话备注（0 条）'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '复制会话 ID'})).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: '更多'})).not.toBeInTheDocument()
+    const bubble = screen.getByText('详细你好').parentElement!
+    expect(bubble.className).toContain('border-2')
+    expect(bubble.className).toContain('rounded-snap')
+  })
+
+  it('aggregates compact reasoning, tools and file changes into one expandable agent indicator', async () => {
+    const user = userEvent.setup()
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先检查目录结构'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'success', input: {description: '查看目录'}, output: 'file-a'},
+        {id: 'f1', kind: 'tool', name: 'file-change', title: '/tmp/project/a.txt', filePath: '/tmp/project/a.txt', status: 'error', additions: 2, deletions: 1, diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n+extra'},
+        {id: 'a1', kind: 'assistant', text: '完成'},
+      ]),
+    })
+
+    const indicator = screen.getByTestId('agent-compact-activity-r1')
+    const toggle = screen.getByRole('button', {name: '展开步骤：共 3 步，+2 -1，失败 1 个'})
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(indicator).toHaveTextContent('共 3 步')
+    expect(indicator).toHaveTextContent('失败 1 个')
+    expect(within(indicator).getByTestId('agent-compact-step-changes')).toHaveTextContent('+2-1')
+    expect(screen.queryByText('先检查目录结构')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('agent-diff-f1')).not.toBeInTheDocument()
+
+    await user.click(toggle)
+    expect(screen.getByRole('button', {name: '收起步骤：共 3 步，+2 -1，失败 1 个'})).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('list', {name: '助手的步骤'})).toBeInTheDocument()
+    expect(screen.getByText('先检查目录结构')).toBeInTheDocument()
+    const toolCard = screen.getByTestId('agent-tool-t1')
+    expect(toolCard.className).not.toContain('border-2')
+    await user.click(within(toolCard).getByRole('button'))
+    expect(await screen.findByText('file-a')).toBeInTheDocument()
+    const diff = screen.getByTestId('agent-diff-f1')
+    expect(diff.className).not.toContain('border-2')
+    expect(diff).toHaveTextContent('失败')
+    await user.click(within(diff).getByRole('button'))
+    expect(await screen.findByText('+new')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', {name: /收起步骤/}))
+    expect(screen.queryByRole('list', {name: '助手的步骤'})).not.toBeInTheDocument()
+    expect(screen.queryByText('先检查目录结构')).not.toBeInTheDocument()
+  })
+
+  it('accumulates file change line counts after the compact step count', () => {
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '检查文件'},
+        {id: 'f1', kind: 'tool', name: 'file-change', title: 'a.ts', filePath: 'a.ts', status: 'success', additions: 2, deletions: 1, diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+        {id: 'f2', kind: 'tool', name: 'file-change', title: 'b.ts', filePath: 'b.ts', status: 'success', diff: '--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-old\n+new\n+extra'},
+      ]),
+    })
+
+    const changes = screen.getByTestId('agent-compact-step-changes')
+    expect(changes).toHaveTextContent('+4-2')
+    expect(screen.getByRole('button', {name: '展开步骤：共 4 步，+4 -2'})).toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([
+        {id: 'r2', kind: 'reasoning', text: '只思考'},
+        {id: 't2', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'},
+      ]),
+    })
+    expect(screen.queryByTestId('agent-compact-step-changes')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '展开步骤：共 2 步'})).toBeInTheDocument()
+  })
+
+  it('scrolls to the bottom when the user sends a message even if scrolled up and content grows', async () => {
+    const user = userEvent.setup()
+    let height = 1000
+    const view = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'idle'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '旧消息'}]),
+    })
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    Object.defineProperty(timeline, 'scrollHeight', {configurable: true, get: () => height})
+    Object.defineProperty(timeline, 'clientHeight', {configurable: true, get: () => 500})
+    timeline.scrollTop = 500
+    fireEvent.scroll(timeline)
+    timeline.scrollTop = 300
+    fireEvent.scroll(timeline)
+    expect(screen.getByRole('button', {name: '回到底部'})).toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('代理聊天输入框'), '新消息')
+    await user.keyboard('{Enter}')
+    height = 1060
+    view.rerender(cloneElement(view.element, {
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '旧消息'},
+        {id: 'u2', kind: 'user', text: '新消息'},
+      ]),
+      session: session({state: 'working'}),
+    }))
+    // 模拟新内容撑高后浏览器触发 scroll 事件，不应被误判为用户向上滚动。
+    fireEvent.scroll(timeline)
+
+    expect(timeline.scrollTop).toBe(1060)
+    expect(screen.queryByRole('button', {name: '回到底部'})).not.toBeInTheDocument()
+    expect(screen.getByTestId('agent-compact-activity-thinking')).toBeInTheDocument()
+  })
+
+  it('shows a thinking indicator immediately after a message until activity arrives', () => {
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '刚发送的消息'}]),
+    })
+    const pending = screen.getByTestId('agent-compact-activity-thinking')
+    expect(pending).toBeInTheDocument()
+    expect(screen.getByRole('status', {name: '思考中…'})).toBeInTheDocument()
+    expect(pending.querySelector('.agent-activity-shine')).toBeInTheDocument()
+    expect(screen.queryByTestId('agent-working-status')).not.toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'a1', kind: 'assistant', text: '流式回复', streaming: true}]),
+    })
+    expect(screen.queryByTestId('agent-compact-activity-thinking')).not.toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'idle'}),
+      chat: chatState([{id: 'u2', kind: 'user', text: '已结束'}]),
+    })
+    expect(screen.queryByTestId('agent-compact-activity-thinking')).not.toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working', status: 'question'}),
+      chat: chatState([{id: 'u3', kind: 'user', text: '等待确认'}]),
+    })
+    expect(screen.getByTestId('agent-working-status')).toHaveTextContent('等待你的确认')
+    expect(screen.queryByTestId('agent-compact-activity-thinking')).not.toBeInTheDocument()
+  })
+
+  it('shows live compact activity status for running tools and thinking', () => {
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先检查目录'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'running', input: {description: '查看目录'}},
+      ]),
+    })
+    const toggle = screen.getByRole('button', {name: '展开步骤：正在执行：查看目录'})
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle.querySelector('.agent-activity-shine')).toBeInTheDocument()
+    const activity = screen.getByTestId('agent-compact-activity-r1')
+    expect(activity).toHaveAttribute('data-live', '')
+    expect(activity.querySelector('.agent-compact-activity-avatar')).toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'r2', kind: 'reasoning', text: '继续思考'}]),
+    })
+    expect(screen.getByRole('button', {name: '展开步骤：思考中…'})).toBeInTheDocument()
+  })
+
+  it('keeps thick-bordered tool cards in detailed style', () => {
+    renderView({
+      displayStyle: 'detailed',
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先检查目录结构'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'success'},
+        {id: 'f1', kind: 'tool', name: 'file-change', title: '/tmp/project/a.txt', filePath: '/tmp/project/a.txt', status: 'success', additions: 1, deletions: 0, diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n+new'},
+      ]),
+    })
+
+    expect(screen.getByTestId('agent-thinking-tools-r1').className).toContain('border-2')
+    expect(screen.getByTestId('agent-diff-f1').className).toContain('border-2')
+  })
+
+  it('keeps interactive cards, working status and composer actions usable in compact style', async () => {
+    const {onRespondApproval, onAnswerQuestion} = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      sideQuestions: [{id: 's1', question: '旁问问题', answer: '旁问答案'}],
+      sideQuestionOpen: true,
+      chat: chatState([
+        {id: 'a1', kind: 'approval', request: {requestId: 'a1', kind: 'tool', title: 'Bash', description: 'ls', options: []}},
+        {id: 'q1', kind: 'question', questions: [{id: '天气', question: '今天天气如何？', options: ['晴天']}]},
+        {id: 'e1', kind: 'error', text: '出错了'},
+      ]),
+    })
+
+    expect(screen.getByText('允许一次')).toBeVisible()
+    fireEvent.click(screen.getByText('允许一次'))
+    expect(onRespondApproval).toHaveBeenCalledWith('a1', 'allow-once')
+    expect(screen.getByText('需要你的回答')).toBeVisible()
+    fireEvent.click(screen.getByText('晴天'))
+    fireEvent.click(screen.getByText('提交回答'))
+    expect(onAnswerQuestion).toHaveBeenCalledWith('q1', [{questionId: '天气', answers: ['晴天']}])
+    expect(screen.getByText('出错了')).toBeVisible()
+    expect(screen.queryByTestId('agent-working-status')).not.toBeInTheDocument()
+    expect(screen.getByTestId('agent-compact-activity-thinking')).toBeInTheDocument()
+
+    const composer = screen.getByTestId('agent-chat-composer')
+    expect(composer.className).not.toContain('border-t-2')
+    const input = screen.getByRole('textbox', {name: '代理聊天输入框'})
+    expect(input.className).not.toContain('border-2')
+    expect(screen.getByRole('button', {name: '添加附件'})).toBeVisible()
+    expect(screen.getByRole('button', {name: '加入队列'})).toBeVisible()
+    expect(screen.getByRole('button', {name: '停止代理回合'})).toBeVisible()
+    expect(screen.getByTestId('agent-side-question-panel')).toBeInTheDocument()
+    expect(screen.getByText(/旁问问题/)).toBeInTheDocument()
+  })
+
+  it('keeps detailed composer thick borders', () => {
+    renderView({displayStyle: 'detailed'})
+    expect(screen.getByTestId('agent-chat-composer').className).toContain('border-t-2')
+    expect(screen.getByRole('textbox', {name: '代理聊天输入框'}).className).toContain('border-2')
+  })
+
   it('renders user messages and assistant Markdown', () => {
     renderView({
       chat: chatState([
@@ -1321,11 +1604,12 @@ describe('AgentChatView', () => {
     const toolA: AgentChatItem = {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success'}
     const toolB: AgentChatItem = {id: 't2', kind: 'tool', name: 'Bash', title: 'cat README.md', status: 'success'}
     const thinking: AgentChatItem = {id: 'r1', kind: 'reasoning', text: '检查目录'}
-    const props = {thinking, tools: [toolB, toolA], reducedMotion: false}
+    const props = {thinking, tools: [toolB, toolA], reducedMotion: false, displayStyle: 'detailed' as const}
     expect(toolExecutionCardPropsEqual(props, {...props, tools: [toolB, toolA]})).toBe(true)
     expect(toolExecutionCardPropsEqual(props, {...props, tools: [toolB, {...toolA}]})).toBe(false)
     expect(toolExecutionCardPropsEqual(props, {...props, thinking: {...thinking}})).toBe(false)
     expect(toolExecutionCardPropsEqual(props, {...props, reducedMotion: true})).toBe(false)
+    expect(toolExecutionCardPropsEqual(props, {...props, displayStyle: 'compact'})).toBe(false)
   })
 
   it('skips item renders when only parent callbacks change', () => {
@@ -1735,6 +2019,41 @@ describe('聊天窗口保活', () => {
     view.rerender(cloneElement(view.element, {visible: true}))
     expect(screen.getByRole('button', {name: /\[思考\]/})).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByLabelText('代理聊天输入框')).toHaveValue('未发送草稿')
+    expect(screen.getByLabelText('移除附件 a.txt')).toBeInTheDocument()
+  })
+
+  it('keeps messages, draft, attachments and session state when switching display style', async () => {
+    const user = userEvent.setup()
+    const onSelectAttachments = vi.fn().mockResolvedValue([
+      {id: 'att1', name: 'a.txt', path: '/tmp/a.txt', kind: 'file', size: 1, copied: false},
+    ])
+    const view = renderView({
+      displayStyle: 'detailed',
+      session: session({state: 'idle', mode: 'bypass'}),
+      onSelectAttachments,
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '保留的消息'},
+        {id: 'a1', kind: 'assistant', text: '保留的回复'},
+        {id: 'r1', kind: 'reasoning', text: '思考内容'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success', input: {command: 'ls'}},
+      ]),
+    })
+    await user.type(screen.getByLabelText('代理聊天输入框'), '切换样式草稿')
+    await user.click(screen.getByLabelText('添加附件'))
+    expect(await screen.findByLabelText('移除附件 a.txt')).toBeInTheDocument()
+
+    view.rerender(cloneElement(view.element, {displayStyle: 'compact'}))
+    expect(screen.getByTestId('agent-chat-view')).toHaveAttribute('data-display-style', 'compact')
+    expect(screen.getByText('保留的消息')).toBeInTheDocument()
+    expect(screen.getByText('保留的回复')).toBeInTheDocument()
+    expect(screen.getByLabelText('代理聊天输入框')).toHaveValue('切换样式草稿')
+    expect(screen.getByLabelText('移除附件 a.txt')).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '代理权限模式'})).toHaveTextContent('跳过权限')
+
+    view.rerender(cloneElement(view.element, {displayStyle: 'detailed'}))
+    expect(screen.getByTestId('agent-chat-view')).toHaveAttribute('data-display-style', 'detailed')
+    expect(screen.getByText('保留的消息')).toBeInTheDocument()
+    expect(screen.getByLabelText('代理聊天输入框')).toHaveValue('切换样式草稿')
     expect(screen.getByLabelText('移除附件 a.txt')).toBeInTheDocument()
   })
 })

@@ -21,6 +21,14 @@ export interface ToolGroupEntry {
 
 export type AgentChatEntry = AgentChatItemEntry | ThinkingToolsEntry | ToolGroupEntry
 
+export interface CompactActivityEntry {
+  kind: 'compact-activity'
+  key: string
+  steps: AgentChatItem[]
+}
+
+export type CompactAgentChatEntry = AgentChatItemEntry | CompactActivityEntry
+
 /** 把思考过程和它后面的工具、以及没有思考归属的连续工具合并成条目。 */
 export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[] {
   const entries: AgentChatEntry[] = []
@@ -63,6 +71,40 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
     index = next
   }
   return entries
+}
+
+/** 精简样式把连续的思考和工具（含文件变更）聚合成一个可展开的代理活动指示器。 */
+export function groupCompactAgentActivity(items: AgentChatItem[]): CompactAgentChatEntry[] {
+  const entries: CompactAgentChatEntry[] = []
+  let index = 0
+  while (index < items.length) {
+    const item = items[index]
+    if (!isCompactActivityItem(item)) {
+      entries.push({kind: 'item', key: `item-${item.id}`, item})
+      index += 1
+      continue
+    }
+    const steps: AgentChatItem[] = []
+    let next = index
+    while (next < items.length && isCompactActivityItem(items[next])) {
+      const candidate = items[next]
+      if (candidate.kind === 'reasoning' && !candidate.text?.trim()) {
+        next += 1
+        continue
+      }
+      steps.push(candidate)
+      next += 1
+    }
+    if (steps.length > 0) {
+      entries.push({kind: 'compact-activity', key: `compact-activity-${steps[0].id}`, steps})
+    }
+    index = next
+  }
+  return entries
+}
+
+function isCompactActivityItem(item: AgentChatItem): boolean {
+  return item.kind === 'reasoning' || item.kind === 'tool'
 }
 
 /** 带 diff 的文件修改工具必须脱离思考/工具分组，按原顺序单独展示。 */

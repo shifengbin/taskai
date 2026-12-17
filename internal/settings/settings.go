@@ -101,6 +101,25 @@ const (
 	DefaultAgentChatPermissionMode = AgentChatPermissionModeBypass
 )
 
+type AgentChatDisplayStyle string
+
+const (
+	AgentChatDisplayStyleDetailed AgentChatDisplayStyle = "detailed"
+	AgentChatDisplayStyleCompact  AgentChatDisplayStyle = "compact"
+	// AgentChatDisplayStyleUnset 表示用户尚未选择会话界面样式。
+	AgentChatDisplayStyleUnset AgentChatDisplayStyle = ""
+)
+
+// NormalizeAgentChatDisplayStyle 只保留已定义的样式，缺失或非法值按未选择处理。
+func NormalizeAgentChatDisplayStyle(style AgentChatDisplayStyle) AgentChatDisplayStyle {
+	switch style {
+	case AgentChatDisplayStyleDetailed, AgentChatDisplayStyleCompact:
+		return style
+	default:
+		return AgentChatDisplayStyleUnset
+	}
+}
+
 // NormalizeAgentChatPermissionMode keeps persisted settings compatible with
 // older files and rejects unknown values instead of failing application start.
 func NormalizeAgentChatPermissionMode(mode AgentChatPermissionMode) AgentChatPermissionMode {
@@ -313,6 +332,7 @@ type Settings struct {
 	TaskMenuItems                []TaskMenuItem           `json:"taskMenuItems"`
 	AgentChatPermissionMode      AgentChatPermissionMode  `json:"agentChatPermissionMode"`
 	AgentChatBackground          string                   `json:"agentChatBackground"`
+	AgentChatDisplayStyle        AgentChatDisplayStyle    `json:"agentChatDisplayStyle"`
 	AgentModels                  map[string]string        `json:"agentModels,omitempty"`
 	ActiveTaskStatus             TaskStatus               `json:"activeTaskStatus"`
 	StatusManagementMode         StatusManagementMode     `json:"statusManagementMode"`
@@ -1076,6 +1096,7 @@ func Validate(next Settings) (Settings, error) {
 		return Settings{}, err
 	}
 	next.AgentChatBackground = background
+	next.AgentChatDisplayStyle = NormalizeAgentChatDisplayStyle(next.AgentChatDisplayStyle)
 	next.AgentModels = NormalizeAgentModels(next.AgentModels)
 	next.TerminalFontFamily = strings.TrimSpace(next.TerminalFontFamily)
 	next.TerminalFontSize = NormalizeTerminalFontSize(next.TerminalFontSize)

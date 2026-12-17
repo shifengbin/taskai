@@ -163,6 +163,11 @@ func normalizeData(data Data, recoverInterruptedLifecycle bool) (Data, bool, err
 		data.Settings.AgentChatPermissionMode = normalizedAgentChatPermissionMode
 		changed = true
 	}
+	normalizedAgentChatDisplayStyle := settings.NormalizeAgentChatDisplayStyle(data.Settings.AgentChatDisplayStyle)
+	if data.Settings.AgentChatDisplayStyle != normalizedAgentChatDisplayStyle {
+		data.Settings.AgentChatDisplayStyle = normalizedAgentChatDisplayStyle
+		changed = true
+	}
 	normalizedAgentModels := settings.NormalizeAgentModels(data.Settings.AgentModels)
 	if !sameJSON(data.Settings.AgentModels, normalizedAgentModels) {
 		changed = true

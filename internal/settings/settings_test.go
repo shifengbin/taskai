@@ -190,6 +190,36 @@ func TestValidateNormalizesAgentChatBackground(t *testing.T) {
 	}
 }
 
+func TestValidateNormalizesAgentChatDisplayStyle(t *testing.T) {
+	if got := Default(t.TempDir()).AgentChatDisplayStyle; got != AgentChatDisplayStyleUnset {
+		t.Fatalf("Default() AgentChatDisplayStyle = %q，期望空值", got)
+	}
+
+	for _, style := range []AgentChatDisplayStyle{AgentChatDisplayStyleDetailed, AgentChatDisplayStyleCompact} {
+		current := Default(t.TempDir())
+		current.AgentChatDisplayStyle = style
+		validated, err := Validate(current)
+		if err != nil {
+			t.Fatalf("Validate() 样式 %q error = %v", style, err)
+		}
+		if validated.AgentChatDisplayStyle != style {
+			t.Fatalf("AgentChatDisplayStyle = %q，期望 %q", validated.AgentChatDisplayStyle, style)
+		}
+	}
+
+	for _, style := range []AgentChatDisplayStyle{"unknown", " detailed ", "DETAILED"} {
+		current := Default(t.TempDir())
+		current.AgentChatDisplayStyle = style
+		validated, err := Validate(current)
+		if err != nil {
+			t.Fatalf("Validate() 非法样式 %q error = %v", style, err)
+		}
+		if validated.AgentChatDisplayStyle != AgentChatDisplayStyleUnset {
+			t.Fatalf("非法样式 %q 未归一化为空，得到 %q", style, validated.AgentChatDisplayStyle)
+		}
+	}
+}
+
 func TestValidateNormalizesAgentModels(t *testing.T) {
 	current := Default(t.TempDir())
 	current.AgentModels = map[string]string{

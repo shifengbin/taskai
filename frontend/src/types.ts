@@ -11,6 +11,7 @@ export type UpdateStatus = 'idle' | 'available' | 'downloading' | 'downloaded' |
 export type TaskMenuItemKind = 'edit-task' | 'create-terminal' | 'open-folder' | 'toggle-shelved' | 'command' | 'agent-chat'
 export type AgentKind = 'claude' | 'codex'
 export type AgentChatPermissionMode = 'bypass' | 'approval'
+export type AgentChatDisplayStyle = 'detailed' | 'compact'
 export type LifecycleHook = 'beforeStart' | 'postStart' | 'beforeEnd' | 'postEnd' | 'updateTask'
 export type LifecycleExecutionState = 'running' | 'failed'
 export type LifecycleWorkspaceOwnership = 'unknown' | 'not-created' | 'created'
@@ -302,6 +303,7 @@ export interface SettingsRecord {
 	taskMenuItems: TaskMenuItem[]
 	agentChatPermissionMode?: AgentChatPermissionMode
 	agentChatBackground?: string
+	agentChatDisplayStyle?: AgentChatDisplayStyle
 	agentModels?: Record<string, string>
 	activeTaskStatus: TaskStatus
 	statusManagementMode: StatusManagementMode

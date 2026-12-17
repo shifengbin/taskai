@@ -4,6 +4,7 @@ import '@fontsource/sora'
 import '@fontsource/chakra-petch'
 import '@fontsource-variable/jetbrains-mono'
 import './style.css'
+import './compact-chat.css'
 import App from './App'
 
 const container = document.getElementById('root')

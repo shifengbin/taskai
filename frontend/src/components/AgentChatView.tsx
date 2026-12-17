@@ -1,14 +1,14 @@
 import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
 import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Send, Square, TextCursorInput, X} from 'lucide-react'
+import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, MoreHorizontal, Paperclip, Puzzle, Send, Sparkles, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
-import type {AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
+import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {usePrefersReducedMotion} from '../motion'
 import {agentSystemNotificationTitle, parseAgentSystemNotification, type AgentSystemNotification} from '../agent-notification'
-import {groupThinkingWithTools, toolExecutionSummary} from '../agent-thinking-tools'
+import {groupCompactAgentActivity, groupThinkingWithTools, toolExecutionSummary} from '../agent-thinking-tools'
 import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
 import {
   Button as SnapButton,
@@ -21,11 +21,13 @@ import {
   DialogTitle as SnapDialogTitle,
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
   IconButton,
   Popover as SnapPopover,
+  PopoverAnchor as SnapPopoverAnchor,
   PopoverContent as SnapPopoverContent,
   PopoverTrigger as SnapPopoverTrigger,
   Textarea as SnapTextarea,
@@ -37,6 +39,7 @@ const HISTORY_LOAD_THRESHOLD = 80
 export interface AgentChatViewProps {
   session: AgentSessionRecord
   chat: AgentChatState
+  displayStyle?: AgentChatDisplayStyle
   queuedMessages: QueuedAgentMessage[]
   onSend(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
   onQueue(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
@@ -89,6 +92,7 @@ export interface AgentChatViewProps {
 function AgentChatViewImpl({
   session,
   chat,
+  displayStyle = 'detailed',
   queuedMessages,
   onSend,
   onQueue,
@@ -150,7 +154,10 @@ function AgentChatViewImpl({
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
   const reducedMotion = usePrefersReducedMotion()
-  const entries = useMemo(() => groupThinkingWithTools(chat.items), [chat.items])
+  const entries = useMemo(
+    () => displayStyle === 'compact' ? groupCompactAgentActivity(chat.items) : groupThinkingWithTools(chat.items),
+    [chat.items, displayStyle],
+  )
   // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
   const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRetryLastMessage})
   chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRetryLastMessage}
@@ -160,17 +167,18 @@ function AgentChatViewImpl({
     onRetryLastMessage: () => chatHandlersRef.current.onRetryLastMessage(),
   }), [])
 
-  useEffect(() => {
-    if (!atBottomRef.current) {
+  // 内容变化时在布局阶段同步跟随底部，避免旧滚动位置在高度增长后被误判成“用户向上滚动”。
+  useLayoutEffect(() => {
+    if (!visible || !atBottomRef.current) {
       return
     }
-    // 同一帧内的多个增量只滚动一次；执行前再确认用户仍在底部。
-    const frame = requestAnimationFrame(() => {
-      if (atBottomRef.current) {
-        scrollToBottom()
-      }
-    })
-    return () => cancelAnimationFrame(frame)
+    const element = scrollRef.current
+    if (!element) {
+      return
+    }
+    element.scrollTop = element.scrollHeight
+    lastScrollTopRef.current = element.scrollTop
+    setShowJump(false)
   }, [chat.items, session.state, session.status])
 
   useLayoutEffect(() => {
@@ -225,6 +233,20 @@ function AgentChatViewImpl({
       element.scrollTop = element.scrollHeight
       lastScrollTopRef.current = element.scrollTop
     }
+  }
+
+  /** 用户主动发送或附加消息时总是回到底部，确保新消息和后续指示器在可视区域内。 */
+  const followLatestMessage = () => {
+    atBottomRef.current = true
+    setShowJump(false)
+    requestAnimationFrame(() => {
+      scrollToBottom()
+      requestAnimationFrame(() => {
+        if (atBottomRef.current) {
+          scrollToBottom()
+        }
+      })
+    })
   }
 
   const loadOlderHistory = () => {
@@ -329,17 +351,28 @@ function AgentChatViewImpl({
     completeNotesAction()
   }
 
+  // 精简样式：消息发出后、首个思考或工具事件到达前，在时间线末尾立即显示“思考中”指示器。
+  const activeAgentSession = session.state === 'working' || session.state === 'starting'
+  const lastTimelineEntry = entries[entries.length - 1]
+  const lastChatItem = chat.items[chat.items.length - 1]
+  const showPendingThinking = displayStyle === 'compact'
+    && activeAgentSession
+    && session.status !== 'question'
+    && lastTimelineEntry?.kind !== 'compact-activity'
+    && !(lastChatItem?.kind === 'assistant' && lastChatItem.streaming === true)
+
   return (
     <div
       className="taskai-agent-chat relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink"
       data-testid="agent-chat-view"
+      data-display-style={displayStyle}
       style={{'--wails-drop-target': 'drop'} as CSSProperties}
       onPaste={(event) => composerRef.current?.handlePaste(event)}
     >
       {/* 内容层位于右侧内容区公共背景和遮罩之上。 */}
       <div className="relative z-10 flex h-full min-h-0 min-w-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex items-center gap-2 border-b-2 border-snap-outline px-3 py-2">
+      <div className={cn('agent-compact-header flex items-center gap-2 px-3 py-2', displayStyle === 'compact' ? 'border-b border-snap-outline/60' : 'border-b-2 border-snap-outline')}>
         <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
         <div className="min-w-0 flex-1">
           <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
@@ -390,13 +423,33 @@ function AgentChatViewImpl({
           </DropdownMenuContent>
         </DropdownMenu>
         <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
-          <SnapPopoverTrigger asChild>
-            <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
-              <MessageSquarePlus className="h-4 w-4"/>
-              {notes.length > 0 && <span aria-hidden className="absolute -right-1 -top-1 min-w-4 rounded-full bg-snap-cobalt px-1 text-[10px] font-bold leading-4 text-snap-surface">{notes.length}</span>}
-            </IconButton>
-          </SnapPopoverTrigger>
-          <SnapPopoverContent align="end" className="w-96 p-3">
+          {displayStyle === 'detailed' ? (
+            <SnapPopoverTrigger asChild>
+              <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
+                <MessageSquarePlus className="h-4 w-4"/>
+                {notes.length > 0 && <span aria-hidden className="absolute -right-1 -top-1 min-w-4 rounded-full bg-snap-cobalt px-1 text-[10px] font-bold leading-4 text-snap-surface">{notes.length}</span>}
+              </IconButton>
+            </SnapPopoverTrigger>
+          ) : (
+            <SnapPopoverAnchor asChild>
+              <span className="inline-flex">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <IconButton aria-label="更多" title="更多" size="sm">
+                      <MoreHorizontal className="h-4 w-4"/>
+                    </IconButton>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem onSelect={() => setNotesPanelOpen(true)}>对话备注（{notes.length} 条）</DropdownMenuItem>
+                    {session.sessionRef && (
+                      <DropdownMenuItem onSelect={() => void ClipboardSetText(session.sessionRef ?? '')}>复制会话 ID</DropdownMenuItem>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </span>
+            </SnapPopoverAnchor>
+          )}
+          <SnapPopoverContent align="end" className="w-96 p-3" onFocusOutside={(event) => event.preventDefault()}>
             <div className="grid gap-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-display text-sm font-bold text-snap-ink">对话备注</span>
@@ -419,7 +472,7 @@ function AgentChatViewImpl({
             </div>
           </SnapPopoverContent>
         </SnapPopover>
-        {session.sessionRef && (
+        {displayStyle === 'detailed' && session.sessionRef && (
           <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void ClipboardSetText(session.sessionRef ?? '')}>
             <Copy className="h-4 w-4"/>
           </IconButton>
@@ -463,21 +516,27 @@ function AgentChatViewImpl({
           </div>
         )}
         <div className="grid min-w-0 gap-3">
-          {entries.map((entry) => {
+          {entries.map((entry, entryIndex) => {
+            if (entry.kind === 'compact-activity') {
+              const live = entryIndex === entries.length - 1 && activeAgentSession && session.status !== 'question'
+              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live}/>
+            }
             if (entry.kind === 'thinking-tools') {
-              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion}/>
+              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
             }
             if (entry.kind === 'tool-group') {
-              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion}/>
+              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
             }
             return <ChatItemView
               key={entry.key}
               item={entry.item}
+              displayStyle={displayStyle}
               onRespondApproval={chatItemHandlers.onRespondApproval}
               onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
               onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
             />
           })}
+          {showPendingThinking && <CompactAgentActivity key="pending-thinking" steps={[]} live/>}
         </div>
         {showJump && (
           <button
@@ -487,7 +546,7 @@ function AgentChatViewImpl({
               scrollToBottom()
               setShowJump(false)
             }}
-            className="sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap"
+            className="agent-compact-jump sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border-2 border-snap-outline bg-snap-surface px-3 py-1 text-xs font-bold text-snap-ink shadow-snap"
           >
             回到底部
           </button>
@@ -507,7 +566,7 @@ function AgentChatViewImpl({
         </IconButton>
       )}
 
-      {(session.state === 'working' || session.state === 'starting' || session.status === 'question') && (
+      {(session.status === 'question' || (displayStyle === 'detailed' && (session.state === 'working' || session.state === 'starting'))) && (
         <div
           className={cn('flex min-w-0 shrink-0 items-center gap-2 px-4 py-1.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
           data-testid="agent-working-status"
@@ -530,11 +589,17 @@ function AgentChatViewImpl({
         visible={visible}
         session={session}
         queuedMessages={queuedMessages}
-        onSend={onSend}
+        onSend={(parts, text, attachments) => {
+          followLatestMessage()
+          onSend(parts, text, attachments)
+        }}
         onQueue={onQueue}
         onEditQueued={onEditQueued}
         onRemoveQueued={onRemoveQueued}
-        onSteerQueued={onSteerQueued}
+        onSteerQueued={(messageID) => {
+          followLatestMessage()
+          onSteerQueued(messageID)
+        }}
         onStop={onStop}
         onNewSession={onNewSession}
         onCompact={onCompact}
@@ -551,6 +616,7 @@ function AgentChatViewImpl({
         onClearChat={onClearChat}
         focusRequest={focusRequest}
         sideQuestions={sideQuestions}
+        displayStyle={displayStyle}
         onOpenSideQuestion={onOpenSideQuestion}
         onAskSideQuestion={onAskSideQuestion}
         onFork={onFork}
@@ -596,11 +662,11 @@ function AgentChatViewImpl({
       </div>
       {sideQuestionOpen && (
         <aside
-          className="absolute inset-y-0 right-0 z-30 flex w-96 max-w-[90%] flex-col border-l-2 border-snap-outline bg-snap-surface shadow-2xl"
+          className={cn('absolute inset-y-0 right-0 z-30 flex w-96 max-w-[90%] flex-col bg-snap-surface shadow-2xl', displayStyle === 'compact' ? 'border-l border-snap-outline/60' : 'border-l-2 border-snap-outline')}
           aria-label="旁问面板"
           data-testid="agent-side-question-panel"
         >
-          <div className="flex items-center justify-between gap-2 border-b-2 border-snap-outline px-3 py-2">
+          <div className={cn('flex items-center justify-between gap-2 px-3 py-2', displayStyle === 'compact' ? 'border-b border-snap-outline/60' : 'border-b-2 border-snap-outline')}>
             <span className="font-display text-sm font-bold">旁问</span>
             <div className="flex items-center gap-2">
               <button
@@ -683,6 +749,7 @@ type AgentComposerProps = {
   apiRef: React.MutableRefObject<AgentComposerHandle | null>
   visible?: boolean
   session: AgentSessionRecord
+  displayStyle: AgentChatDisplayStyle
   queuedMessages: QueuedAgentMessage[]
   onSend(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
   onQueue(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
@@ -715,6 +782,7 @@ function AgentComposer({
   apiRef,
   visible = true,
   session,
+  displayStyle,
   queuedMessages,
   onSend,
   onQueue,
@@ -1150,7 +1218,7 @@ function AgentComposer({
 
   return (
     <>
-      <div className="relative border-t-2 border-snap-outline p-3" data-testid="agent-chat-composer">
+      <div className={cn('agent-compact-composer relative p-3', displayStyle === 'compact' ? 'border-t border-snap-outline/60' : 'border-t-2 border-snap-outline')} data-testid="agent-chat-composer">
         {notice && (
           <div className="mb-2 text-xs font-bold text-snap-muted" role="status" data-testid="agent-composer-notice">{notice}</div>
         )}
@@ -1185,7 +1253,7 @@ function AgentComposer({
         )}
 
         {paletteOpen && filteredPalette.length > 0 && (
-          <div ref={paletteRef} className="absolute bottom-full left-3 right-3 z-30 mb-2 max-h-48 overflow-y-auto rounded-snap border-2 border-snap-outline bg-snap-surface shadow-snap" data-testid="agent-command-palette">
+          <div ref={paletteRef} className={cn('absolute bottom-full left-3 right-3 z-30 mb-2 max-h-48 overflow-y-auto rounded-snap bg-snap-surface shadow-snap', displayStyle === 'compact' ? 'border border-snap-outline/70' : 'border-2 border-snap-outline')} data-testid="agent-command-palette">
             {filteredPalette.map((item, index) => (
               <button
                 key={`${item.kind}-${item.name}`}
@@ -1217,7 +1285,7 @@ function AgentComposer({
           <textarea
             ref={inputRef}
             aria-label="代理聊天输入框"
-            className="min-h-[40px] flex-1 resize-none rounded-snap border-2 border-snap-outline bg-snap-surface px-3 py-2 text-sm text-snap-ink outline-none focus:border-snap-cobalt"
+            className={displayStyle === 'compact' ? 'agent-compact-composer-input' : 'min-h-[40px] flex-1 resize-none rounded-snap border-2 border-snap-outline bg-snap-surface px-3 py-2 text-sm text-snap-ink outline-none focus:border-snap-cobalt'}
             rows={1}
             value={input}
             placeholder={session.state === 'starting' ? '会话正在启动…' : session.state === 'working' ? '代理执行中，回车加入队列' : '输入消息，/ 打开命令面板'}
@@ -1232,15 +1300,15 @@ function AgentComposer({
           />
           {session.state === 'working' ? (
             <>
-              <button type="button" aria-label="加入队列" title="加入队列，回合结束后自动发送" className="flex h-10 w-10 items-center justify-center rounded-snap border-2 border-snap-outline bg-snap-cobalt text-white disabled:opacity-40" disabled={!input.trim() && attachments.length === 0} onClick={sendMessage}>
+              <button type="button" aria-label="加入队列" title="加入队列，回合结束后自动发送" className={cn('flex h-10 w-10 items-center justify-center rounded-snap bg-snap-cobalt text-white disabled:opacity-40', displayStyle === 'compact' ? 'border border-snap-outline/60' : 'border-2 border-snap-outline')} disabled={!input.trim() && attachments.length === 0} onClick={sendMessage}>
                 <ListPlus className="h-4 w-4"/>
               </button>
-              <button type="button" aria-label="停止代理回合" title="停止代理回合" className="flex h-10 w-10 items-center justify-center rounded-snap border-2 border-snap-outline bg-snap-surface text-snap-ink" onClick={onStop}>
+              <button type="button" aria-label="停止代理回合" title="停止代理回合" className={cn('flex h-10 w-10 items-center justify-center rounded-snap bg-snap-surface text-snap-ink', displayStyle === 'compact' ? 'border border-snap-outline/60' : 'border-2 border-snap-outline')} onClick={onStop}>
                 <Square className="h-4 w-4"/>
               </button>
             </>
           ) : (
-            <button type="button" aria-label="发送代理消息" title="发送代理消息" className="flex h-10 w-10 items-center justify-center rounded-snap border-2 border-snap-outline bg-snap-cobalt text-white disabled:opacity-40" disabled={session.state !== 'idle'} onClick={sendMessage}>
+            <button type="button" aria-label="发送代理消息" title="发送代理消息" className={cn('flex h-10 w-10 items-center justify-center rounded-snap bg-snap-cobalt text-white disabled:opacity-40', displayStyle === 'compact' ? 'border border-snap-outline/60' : 'border-2 border-snap-outline')} disabled={session.state !== 'idle'} onClick={sendMessage}>
               <Send className="h-4 w-4"/>
             </button>
           )}
@@ -1342,11 +1410,13 @@ function QueuedMessageRow({message, onEdit, onRemove, onSteer}: {
 
 function ChatItemViewComponent({
   item,
+  displayStyle,
   onRespondApproval,
   onAnswerQuestion,
   onRetryLastMessage,
 }: {
   item: AgentChatItem
+  displayStyle: AgentChatDisplayStyle
   onRespondApproval(requestId: string, decision: string): void
   onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
   onRetryLastMessage(): void
@@ -1358,7 +1428,12 @@ function ChatItemViewComponent({
     }
     return (
       <div className="flex justify-end" data-testid={`agent-message-${item.id}`}>
-        <div className="min-w-0 max-w-[85%] rounded-snap border-2 border-snap-outline bg-snap-surface-2 px-3 py-2 text-sm text-snap-ink">
+        <div className={cn(
+          'min-w-0 max-w-[85%] px-3 py-2 text-sm text-snap-ink',
+          displayStyle === 'compact'
+            ? 'agent-compact-bubble agent-compact-bubble--user'
+            : 'rounded-snap border-2 border-snap-outline bg-snap-surface-2',
+        )}>
           <div className="whitespace-pre-wrap break-words">{item.text}</div>
           {item.attachments && item.attachments.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
@@ -1372,6 +1447,15 @@ function ChatItemViewComponent({
     )
   }
   if (item.kind === 'assistant') {
+    if (displayStyle === 'compact') {
+      return (
+        <div className="agent-compact-message-row--agent" data-testid={`agent-message-${item.id}`}>
+          <div className="agent-compact-bubble agent-compact-bubble--agent">
+            <StreamingMarkdown text={item.text ?? ''} streaming={item.streaming === true}/>
+          </div>
+        </div>
+      )
+    }
     return (
       <div className="min-w-0 w-full text-sm" data-testid={`agent-message-${item.id}`}>
         <StreamingMarkdown text={item.text ?? ''} streaming={item.streaming === true}/>
@@ -1379,11 +1463,11 @@ function ChatItemViewComponent({
     )
   }
   if (item.kind === 'tool') {
-    return item.diff ? <DiffCard item={item}/> : <ToolCard item={item}/>
+    return item.diff ? <DiffCard item={item} displayStyle={displayStyle}/> : <ToolCard item={item} displayStyle={displayStyle}/>
   }
   if (item.kind === 'error') {
     return (
-      <div className="flex min-w-0 items-start gap-2 rounded-snap border-2 border-snap-error/50 bg-snap-error/5 px-3 py-2 text-sm text-snap-error">
+      <div className="agent-compact-error-card flex min-w-0 items-start gap-2 rounded-snap border-2 border-snap-error/50 bg-snap-error/5 px-3 py-2 text-sm text-snap-error">
         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0"/>
         <div className="min-w-0 flex-1">
           <span className="whitespace-pre-wrap break-words">{item.text}</span>
@@ -1404,7 +1488,148 @@ function ChatItemViewComponent({
 // 未变化的消息条目保持原 item 引用，memo 可直接跳过渲染。
 const ChatItemView = memo(ChatItemViewComponent)
 
-function ToolExecutionCardComponent({thinking, tools, reducedMotion}: ToolExecutionCardProps) {
+/** openbot 风格的流光文字动画层。 */
+function ActivityShine({text}: {text: string}) {
+  return (
+    <span className="agent-activity-shine" aria-hidden="true">
+      <span className="agent-activity-shine-text">{text}</span>
+    </span>
+  )
+}
+
+function CompactAgentStepsPanel({steps}: {steps: AgentChatItem[]}) {
+  return (
+    <div className="agent-compact-steps-panel">
+      <div className="agent-compact-steps-viewport">
+        <ol aria-label="助手的步骤" className="agent-compact-steps-list">
+          {steps.map((step) => (
+            <li key={step.id} className="agent-compact-step" data-kind={step.kind}>
+              {step.kind === 'reasoning' ? (
+                <>
+                  <Sparkles className="agent-compact-step-icon" aria-hidden="true"/>
+                  <span className="agent-compact-step-text">{step.text}</span>
+                </>
+              ) : (
+                <>
+                  <Puzzle className="agent-compact-step-icon" aria-hidden="true"/>
+                  {step.diff ? <DiffCard item={step} displayStyle="compact"/> : <ToolCard item={step} displayStyle="compact"/>}
+                </>
+              )}
+            </li>
+          ))}
+        </ol>
+      </div>
+    </div>
+  )
+}
+
+/** 累计活动块中文件变更的增删行数，缺少显式行数时从 diff 推导。 */
+function compactStepChangeTotals(steps: AgentChatItem[]): {changed: boolean; additions: number; deletions: number} {
+  let additions = 0
+  let deletions = 0
+  let changed = false
+  for (const step of steps) {
+    if (step.kind !== 'tool') {
+      continue
+    }
+    const hasDiff = Boolean(step.diff?.trim())
+    const isFileChange = hasDiff || step.name === 'file-change'
+    if (!isFileChange) {
+      continue
+    }
+    const derived = hasDiff ? diffCounts(diffLines(step.diff ?? '')) : {additions: 0, deletions: 0}
+    additions += step.additions ?? derived.additions
+    deletions += step.deletions ?? derived.deletions
+    changed = true
+  }
+  return {changed, additions, deletions}
+}
+
+/** 精简样式的聚合代理活动指示器：执行中显示 openbot 风格活动行和流光文字，完成后显示可展开的步骤摘要。 */
+function CompactAgentActivity({steps, live}: {steps: AgentChatItem[]; live: boolean}) {
+  const [expanded, setExpanded] = useState(false)
+  const runningTool = [...steps].reverse().find((step) => step.kind === 'tool' && step.status === 'running')
+  const failedCount = steps.filter((step) => step.kind === 'tool' && step.status === 'error').length
+  const changeTotals = compactStepChangeTotals(steps)
+  const summary = runningTool
+    ? `正在执行：${toolExecutionSummary(runningTool)}`
+    : live
+      ? '思考中…'
+      : `共 ${steps.length} 步`
+  const actionLabel = expanded ? '收起步骤' : '展开步骤'
+  const changesText = changeTotals.changed ? `，+${changeTotals.additions} -${changeTotals.deletions}` : ''
+  const ariaLabel = `${actionLabel}：${summary}${changesText}${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}`
+  const changesBadge = changeTotals.changed && (
+    <span className="agent-compact-steps-changes" data-testid="agent-compact-step-changes">
+      <span className="agent-compact-steps-add">+{changeTotals.additions}</span>
+      <span className="agent-compact-steps-del">-{changeTotals.deletions}</span>
+    </span>
+  )
+  const testId = steps.length > 0 ? `agent-compact-activity-${steps[0].id}` : 'agent-compact-activity-thinking'
+  if (live && steps.length === 0) {
+    return (
+      <div className="agent-compact-activity" data-live="" data-testid={testId}>
+        <div className="agent-compact-activity-content" role="status" aria-label={summary}>
+          <span className="agent-compact-activity-avatar" aria-hidden="true"><Bot/></span>
+          <span className="agent-compact-activity-label">
+            {summary}
+            <ActivityShine text={summary}/>
+          </span>
+        </div>
+      </div>
+    )
+  }
+  if (live) {
+    return (
+      <div className="agent-compact-activity" data-live="" data-open={expanded ? '' : undefined} data-testid={testId}>
+        <div className="agent-compact-activity-content">
+          <span className="agent-compact-activity-avatar" aria-hidden="true"><Bot/></span>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={ariaLabel}
+            onClick={() => setExpanded((current) => !current)}
+            className="agent-compact-activity-toggle"
+          >
+            <span className="agent-compact-activity-label">
+              {summary}
+              <ActivityShine text={summary}/>
+            </span>
+            {changesBadge}
+            {failedCount > 0 && <span className="agent-compact-steps-failed">失败 {failedCount} 个</span>}
+            <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
+          </button>
+        </div>
+        {expanded && <CompactAgentStepsPanel steps={steps}/>}
+      </div>
+    )
+  }
+  const thinkingOnly = steps.every((step) => step.kind === 'reasoning')
+  return (
+    <div className="agent-compact-activity" data-open={expanded ? '' : undefined} data-testid={testId}>
+      <div className="agent-compact-steps">
+        <div className="agent-compact-steps-bar">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={ariaLabel}
+            onClick={() => setExpanded((current) => !current)}
+            className="agent-compact-steps-header"
+          >
+            {thinkingOnly && <Sparkles className="agent-compact-icon" aria-hidden="true"/>}
+            <span className="agent-compact-steps-summary">{summary}</span>
+            {changesBadge}
+            {failedCount > 0 && <span className="agent-compact-steps-failed">失败 {failedCount} 个</span>}
+            <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
+          </button>
+        </div>
+        {expanded && <CompactAgentStepsPanel steps={steps}/>}
+      </div>
+    </div>
+  )
+}
+
+function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyle}: ToolExecutionCardProps) {
   const [expanded, setExpanded] = useState(false)
   const activeIndex = tools.length > 0 ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
   const shownIndex = tools.length > 0 ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
@@ -1436,7 +1661,13 @@ function ToolExecutionCardComponent({thinking, tools, reducedMotion}: ToolExecut
     </>
   )
   return (
-    <div className="min-w-0 overflow-hidden rounded-snap border-2 border-snap-outline bg-snap-surface" data-testid={testId}>
+    <div
+      className={cn(
+        'min-w-0 overflow-hidden',
+        displayStyle === 'compact' ? 'rounded-xl' : 'rounded-snap border-2 border-snap-outline bg-snap-surface',
+      )}
+      data-testid={testId}
+    >
       {thinking ? (
         expandable ? (
           <button
@@ -1469,9 +1700,9 @@ function ToolExecutionCardComponent({thinking, tools, reducedMotion}: ToolExecut
         </div>
       )}
       {expanded && (
-        <div className="grid min-w-0 gap-2 border-t border-snap-outline/40 px-3 py-2">
+        <div className={cn('grid min-w-0 gap-2 px-3 py-2', displayStyle === 'compact' ? 'border-t border-snap-outline/30' : 'border-t border-snap-outline/40')}>
           {truncated && <div className="whitespace-pre-wrap break-words text-xs text-snap-muted">{thinking?.text}</div>}
-          {tools.map((tool) => tool.diff ? <DiffCard key={tool.id} item={tool}/> : <ToolCard key={tool.id} item={tool}/>)}
+          {tools.map((tool) => tool.diff ? <DiffCard key={tool.id} item={tool} displayStyle={displayStyle}/> : <ToolCard key={tool.id} item={tool} displayStyle={displayStyle}/>)}
         </div>
       )}
     </div>
@@ -1482,12 +1713,14 @@ type ToolExecutionCardProps = {
   thinking?: AgentChatItem
   tools: AgentChatItem[]
   reducedMotion: boolean
+  displayStyle: AgentChatDisplayStyle
 }
 
 // 分组每次都会生成新的 tools 数组，按元素引用比较，避免无关的工具组重渲染。
 export function toolExecutionCardPropsEqual(previous: ToolExecutionCardProps, next: ToolExecutionCardProps): boolean {
   return previous.thinking === next.thinking
     && previous.reducedMotion === next.reducedMotion
+    && previous.displayStyle === next.displayStyle
     && sameToolItems(previous.tools, next.tools)
 }
 
@@ -1540,7 +1773,14 @@ function SystemNotificationCard({notification}: {notification: AgentSystemNotifi
   )
 }
 
-function ToolCard({item}: {item: AgentChatItem}) {
+/** 工具和文件变更条目外观：详细样式用粗边框卡片，精简样式用轻量条目。 */
+function toolEntryClassName(displayStyle: AgentChatDisplayStyle): string {
+  return displayStyle === 'compact'
+    ? 'agent-compact-card min-w-0 max-w-full overflow-hidden'
+    : 'min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline'
+}
+
+function ToolCard({item, displayStyle}: {item: AgentChatItem; displayStyle: AgentChatDisplayStyle}) {
   const [open, setOpen] = useState(item.status === 'error')
   useEffect(() => {
     if (item.status === 'error') {
@@ -1552,7 +1792,7 @@ function ToolCard({item}: {item: AgentChatItem}) {
   const label = item.name === 'skill' ? '技能' : item.name === 'file-change' ? '文件修改' : item.name === 'plan' ? '计划' : '工具'
   const title = oneLine(item.title ?? '', 120)
   return (
-    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline" data-testid={`agent-tool-${item.id}`}>
+    <div className={toolEntryClassName(displayStyle)} data-testid={`agent-tool-${item.id}`}>
       <button type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm" onClick={() => setOpen((current) => !current)}>
         {open ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
         <span className="shrink-0 font-bold">{title ? `${label}：` : label}</span>
@@ -1574,7 +1814,7 @@ function ToolCard({item}: {item: AgentChatItem}) {
   )
 }
 
-function DiffCard({item}: {item: AgentChatItem}) {
+function DiffCard({item, displayStyle}: {item: AgentChatItem; displayStyle: AgentChatDisplayStyle}) {
   const [expanded, setExpanded] = useState(false)
   const lines = diffLines(item.diff ?? '')
   const derived = diffCounts(lines)
@@ -1585,7 +1825,7 @@ function DiffCard({item}: {item: AgentChatItem}) {
   const title = fileCount > 1 ? `${fileCount} 个文件` : fileName(fullPath)
   const status = item.status === 'error' ? '失败' : item.status === 'running' ? '执行中' : '完成'
   return (
-    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline" data-testid={`agent-diff-${item.id}`}>
+    <div className={toolEntryClassName(displayStyle)} data-testid={`agent-diff-${item.id}`}>
       <button
         type="button"
         aria-expanded={expanded}
@@ -1688,6 +1928,7 @@ function ApprovalCard({item, onRespond}: {item: AgentChatItem; onRespond(request
           <button
             key={action.value}
             type="button"
+            data-variant={action.variant}
             disabled={Boolean(decision)}
             onClick={() => {
               setDecision(action.value)
@@ -1766,7 +2007,7 @@ function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId
       <button
         type="button"
         disabled={submitted}
-        className="mt-2 rounded-snap border-2 border-snap-cobalt bg-snap-cobalt px-2 py-1 text-xs font-bold text-white disabled:opacity-40"
+        className="agent-compact-primary-button mt-2 rounded-snap border-2 border-snap-cobalt bg-snap-cobalt px-2 py-1 text-xs font-bold text-white disabled:opacity-40"
         onClick={() => {
           const answers = questions.map((question) => ({questionId: question.id, answers: values[question.id] ? [values[question.id]] : []}))
           onAnswer(item.id, answers)
