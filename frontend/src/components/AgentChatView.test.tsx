@@ -32,10 +32,17 @@ vi.mock('react-markdown', async (importOriginal) => {
   }
 })
 
+let originalRangeGetClientRects: (() => DOMRectList) | undefined
+let rangeGetClientRectsPatched = false
+
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.restoreAllMocks()
+  if (rangeGetClientRectsPatched) {
+    Object.defineProperty(Range.prototype, 'getClientRects', {configurable: true, writable: true, value: originalRangeGetClientRects})
+    rangeGetClientRectsPatched = false
+  }
   runtime.ClipboardGetText.mockReset()
   runtime.ClipboardGetText.mockResolvedValue('')
 })
@@ -275,6 +282,43 @@ function ThinkingSwitchHarness() {
   )
 }
 
+/** 在元素内建立真实 Range 选区并返回选区 mock，供精简模式悬浮操作条测试使用。 */
+function selectElementText(element: Element) {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+  let textNode: Text | undefined
+  while (walker.nextNode()) {
+    const current = walker.currentNode as Text
+    if (current.textContent?.trim()) {
+      textNode = current
+      break
+    }
+  }
+  if (!textNode) {
+    throw new Error('expected selectable text node')
+  }
+  const range = document.createRange()
+  range.setStart(textNode, 0)
+  range.setEnd(textNode, textNode.textContent?.length ?? 0)
+  const removeAllRanges = vi.fn()
+  vi.spyOn(window, 'getSelection').mockReturnValue({
+    rangeCount: 1,
+    isCollapsed: false,
+    getRangeAt: () => range,
+    toString: () => textNode?.textContent ?? '',
+    removeAllRanges,
+  } as unknown as Selection)
+  if (!rangeGetClientRectsPatched) {
+    originalRangeGetClientRects = Range.prototype.getClientRects
+    rangeGetClientRectsPatched = true
+  }
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    writable: true,
+    value: () => [{top: 100, right: 300, bottom: 120, left: 100, width: 200, height: 20}] as unknown as DOMRectList,
+  })
+  return {range, removeAllRanges}
+}
+
 /** 模拟一段选中的文字，返回可用于断言或清理的选区对象。 */
 function mockTextSelection(rect: {left: number; top: number; right: number; bottom: number; width: number; height: number}) {
   const removeAllRanges = vi.fn()
@@ -297,9 +341,23 @@ describe('AgentChatView', () => {
     expect(screen.getByTestId('agent-chat-view')).toHaveAttribute('data-display-style', 'detailed')
   })
 
-  it('uses compact header, message bubbles, and keeps notes and copy session ID in the more menu', async () => {
-    const user = userEvent.setup()
-    runtime.ClipboardSetText.mockClear()
+  it('renders compact user messages as Markdown including quoted blocks', () => {
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([{
+        id: 'u1', kind: 'user',
+        text: '> 引用的第一行\n> 引用的第二行\n\n我的回复\n\n- 列表项',
+      }]),
+    })
+    const bubble = document.querySelector('[data-selection-message-id="u1"]')!
+    expect(bubble.querySelector('blockquote')).toHaveTextContent('引用的第一行 引用的第二行')
+    expect(bubble.querySelector('blockquote')?.textContent).toContain('引用的第一行')
+    expect(bubble.querySelector('blockquote')?.textContent).toContain('引用的第二行')
+    expect(bubble.querySelector('ul li')).toHaveTextContent('列表项')
+    expect(bubble.textContent).not.toContain('> 引用的第一行')
+  })
+
+  it('uses compact header and message bubbles without notes, copy session ID, or more menu', () => {
     renderView({
       displayStyle: 'compact',
       session: session({sessionRef: 'session-ref-compact'}),
@@ -315,21 +373,195 @@ describe('AgentChatView', () => {
     expect(screen.getByRole('button', {name: '关闭会话'})).toBeInTheDocument()
     expect(screen.queryByRole('button', {name: /对话备注/})).not.toBeInTheDocument()
     expect(screen.queryByRole('button', {name: '复制会话 ID'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: '更多'})).not.toBeInTheDocument()
 
-    const bubble = screen.getByText('你好').parentElement!
+    const bubble = screen.getByText('你好').closest('[data-selection-message-id]')!
     expect(bubble.className).toContain('agent-compact-bubble--user')
     expect(bubble.className).not.toContain('border-2')
+    expect(bubble).toHaveAttribute('data-selection-message-id', 'u1')
     const agentMessage = screen.getByTestId('agent-message-a1')
     expect(agentMessage.className).toContain('agent-compact-message-row--agent')
-    expect(within(agentMessage).getByText('回复').closest('.agent-compact-bubble--agent')).not.toBeNull()
+    const agentBubble = within(agentMessage).getByText('回复').closest('.agent-compact-bubble--agent')
+    expect(agentBubble).not.toBeNull()
+    expect(agentBubble).toHaveAttribute('data-selection-message-id', 'a1')
+  })
 
-    await user.click(screen.getByRole('button', {name: '更多'}))
-    await user.click(await screen.findByRole('menuitem', {name: '复制会话 ID'}))
-    expect(runtime.ClipboardSetText).toHaveBeenCalledWith('session-ref-compact')
+  it('does not show the note button when selecting text in compact style', async () => {
+    mockTextSelection({left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10})
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([{id: 'u1', kind: 'user', text: '选中文字'}]),
+    })
+    fireEvent.mouseUp(screen.getByTestId('agent-chat-timeline'), {clientX: 300, clientY: 200})
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)))
+    expect(screen.queryByRole('button', {name: '添加备注'})).not.toBeInTheDocument()
+  })
 
-    await user.click(screen.getByRole('button', {name: '更多'}))
-    await user.click(await screen.findByRole('menuitem', {name: '对话备注（1 条）'}))
-    expect(await screen.findByText(/备注内容/)).toBeInTheDocument()
+  it('shows a quote card when clicking quote, replaces it, closes it, and clears it on session change', async () => {
+    const user = userEvent.setup()
+    const view = renderView({
+      displayStyle: 'compact',
+      session: session({id: 'session-1'}),
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '第一段引用'},
+        {id: 'u2', kind: 'user', text: '第二段引用'},
+      ]),
+    })
+    const firstBubble = screen.getByText('第一段引用').closest('[data-selection-message-id]')!
+    selectElementText(firstBubble)
+    fireEvent.pointerUp(firstBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '引用'}))
+    expect(screen.queryByRole('toolbar')).not.toBeInTheDocument()
+    const quoteCard = screen.getByTestId('agent-composer-quote')
+    expect(quoteCard).toHaveTextContent('第一段引用')
+    expect(screen.getByLabelText('代理聊天输入框')).toHaveFocus()
+
+    const secondBubble = screen.getByText('第二段引用').closest('[data-selection-message-id]')!
+    selectElementText(secondBubble)
+    fireEvent.pointerUp(secondBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '引用'}))
+    expect(screen.getByTestId('agent-composer-quote')).toHaveTextContent('第二段引用')
+    expect(screen.queryByText('第一段引用', {selector: '.agent-compact-quote-text'})).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', {name: '取消引用'}))
+    expect(screen.queryByTestId('agent-composer-quote')).not.toBeInTheDocument()
+
+    selectElementText(secondBubble)
+    fireEvent.pointerUp(secondBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '引用'}))
+    expect(screen.getByTestId('agent-composer-quote')).toHaveTextContent('第二段引用')
+    view.rerender(cloneElement(view.element, {session: session({id: 'session-2'})}))
+    await waitFor(() => expect(screen.queryByTestId('agent-composer-quote')).not.toBeInTheDocument())
+  })
+
+  it('sends quoted messages with the quote block, including quote-only sends and queued sends', async () => {
+    const user = userEvent.setup()
+    const idle = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'idle'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '被引用的内容'}]),
+    })
+    const bubble = screen.getByText('被引用的内容').closest('[data-selection-message-id]')!
+    selectElementText(bubble)
+    fireEvent.pointerUp(bubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '引用'}))
+    await user.type(screen.getByLabelText('代理聊天输入框'), '我的回复')
+    await user.click(screen.getByRole('button', {name: '发送代理消息'}))
+    expect(idle.onSend).toHaveBeenCalledWith(
+      [{type: 'text', text: '> 被引用的内容\n\n我的回复'}],
+      '> 被引用的内容\n\n我的回复',
+      [],
+    )
+    expect(screen.queryByTestId('agent-composer-quote')).not.toBeInTheDocument()
+    cleanup()
+
+    const quoteOnly = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'idle'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '只引用'}]),
+    })
+    const quoteOnlyBubble = screen.getByText('只引用').closest('[data-selection-message-id]')!
+    selectElementText(quoteOnlyBubble)
+    fireEvent.pointerUp(quoteOnlyBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '引用'}))
+    const sendButton = screen.getByRole('button', {name: '发送代理消息'})
+    expect(sendButton).toBeEnabled()
+    await user.click(sendButton)
+    expect(quoteOnly.onSend).toHaveBeenCalledWith([{type: 'text', text: '> 只引用'}], '> 只引用', [])
+    cleanup()
+
+    const queue = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '排队引用'}]),
+    })
+    const queueBubble = screen.getByText('排队引用').closest('[data-selection-message-id]')!
+    selectElementText(queueBubble)
+    fireEvent.pointerUp(queueBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '引用'}))
+    await user.type(screen.getByLabelText('代理聊天输入框'), '排队文字')
+    await user.click(screen.getByRole('button', {name: '加入队列'}))
+    expect(queue.onQueue).toHaveBeenCalledWith(
+      [{type: 'text', text: '> 排队引用\n\n排队文字'}],
+      '> 排队引用\n\n排队文字',
+      [],
+    )
+    expect(queue.onSend).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('agent-composer-quote')).not.toBeInTheDocument()
+  })
+
+  it('sends preset and custom selection instructions directly or queues them while working', async () => {
+    const user = userEvent.setup()
+    const idle = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'idle'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '选中的内容'}]),
+    })
+    const idleBubble = screen.getByText('选中的内容').closest('[data-selection-message-id]')!
+    selectElementText(idleBubble)
+    fireEvent.pointerUp(idleBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '讲解'}))
+    expect(idle.onSend).toHaveBeenCalledWith(
+      [{type: 'text', text: 'Explain this selected text.\n\n> 选中的内容'}],
+      'Explain this selected text.\n\n> 选中的内容',
+      [],
+    )
+    expect(screen.queryByRole('toolbar')).not.toBeInTheDocument()
+    cleanup()
+
+    const working = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '选中改进'}]),
+    })
+    const workingBubble = screen.getByText('选中改进').closest('[data-selection-message-id]')!
+    selectElementText(workingBubble)
+    fireEvent.pointerUp(workingBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.click(screen.getByRole('button', {name: '改进'}))
+    expect(working.onQueue).toHaveBeenCalledWith(
+      [{type: 'text', text: 'Improve this selected text.\n\n> 选中改进'}],
+      'Improve this selected text.\n\n> 选中改进',
+      [],
+    )
+    expect(working.onSend).not.toHaveBeenCalled()
+    cleanup()
+
+    const custom = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'idle'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '自定义内容'}]),
+    })
+    const customBubble = screen.getByText('自定义内容').closest('[data-selection-message-id]')!
+    selectElementText(customBubble)
+    fireEvent.pointerUp(customBubble, {button: 0})
+    await screen.findByRole('toolbar', {name: '所选文本的操作'})
+    await user.type(screen.getByRole('textbox', {name: '描述修改'}), '改成更简短')
+    await user.click(screen.getByRole('button', {name: '发送修改指令'}))
+    expect(custom.onSend).toHaveBeenCalledWith(
+      [{type: 'text', text: '改成更简短\n\n> 自定义内容'}],
+      '改成更简短\n\n> 自定义内容',
+      [],
+    )
+  })
+
+  it('does not show the selection toolbar for read-only compact sessions', async () => {
+    renderView({
+      displayStyle: 'compact',
+      session: session({readOnly: true}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '只读内容'}]),
+    })
+    const bubble = screen.getByText('只读内容').closest('[data-selection-message-id]')!
+    selectElementText(bubble)
+    fireEvent.pointerUp(bubble, {button: 0})
+    expect(screen.queryByRole('toolbar', {name: '所选文本的操作'})).not.toBeInTheDocument()
   })
 
   it('keeps detailed header actions direct and shows bordered user bubbles', () => {
@@ -511,6 +743,84 @@ describe('AgentChatView', () => {
       chat: chatState([{id: 'r2', kind: 'reasoning', text: '继续思考'}]),
     })
     expect(screen.getByRole('button', {name: '展开步骤：思考中…'})).toBeInTheDocument()
+  })
+
+  it('shows total duration after the compact step summary once the activity block completes', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-17T00:00:00Z'))
+    const view = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '开始'}]),
+    })
+    expect(screen.getByTestId('agent-compact-activity-thinking')).toBeInTheDocument()
+    vi.advanceTimersByTime(12_000)
+    view.rerender(cloneElement(view.element, {
+      session: session({state: 'idle'}),
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '开始'},
+        {id: 'r1', kind: 'reasoning', text: '思考'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success', input: {description: '查看目录'}},
+      ]),
+    }))
+    expect(screen.getByTestId('agent-compact-step-duration')).toHaveTextContent('12 秒')
+    expect(screen.getByRole('button', {name: '展开步骤：共 2 步，12 秒'})).toBeInTheDocument()
+
+    cleanup()
+    vi.setSystemTime(new Date('2026-12-17T00:01:00Z'))
+    const minutesView = renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '开始'}]),
+    })
+    vi.advanceTimersByTime(65_000)
+    minutesView.rerender(cloneElement(minutesView.element, {
+      session: session({state: 'idle'}),
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '开始'},
+        {id: 'r1', kind: 'reasoning', text: '思考'},
+      ]),
+    }))
+    expect(screen.getByTestId('agent-compact-step-duration')).toHaveTextContent('1 分 05 秒')
+    expect(screen.getByRole('button', {name: '展开步骤：共 1 步，1 分 05 秒'})).toBeInTheDocument()
+  })
+
+  it('keeps the live compact activity status stable between tools like openbot', () => {
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先检查目录'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'success', input: {description: '查看目录'}},
+      ]),
+    })
+    expect(screen.getByRole('button', {name: '展开步骤：正在分析刚才的工具结果…'})).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: /思考中/})).not.toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先检查目录'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'success', input: {description: '查看目录'}},
+        {id: 'r2', kind: 'reasoning', text: '再确认一下'},
+        {id: 't2', kind: 'tool', name: 'Bash', title: 'cat file', status: 'running', input: {description: '读取文件'}},
+      ]),
+    })
+    expect(screen.getByRole('button', {name: '展开步骤：正在执行：读取文件'})).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: /思考中/})).not.toBeInTheDocument()
+
+    cleanup()
+    renderView({
+      displayStyle: 'compact',
+      session: session({state: 'working'}),
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先检查目录'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'error', input: {description: '查看目录'}},
+      ]),
+    })
+    expect(screen.getByRole('button', {name: '展开步骤：一个工具步骤失败；正在查看结果并决定下一步尝试什么…，失败 1 个'})).toBeInTheDocument()
   })
 
   it('keeps thick-bordered tool cards in detailed style', () => {

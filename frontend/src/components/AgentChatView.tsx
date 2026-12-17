@@ -1,11 +1,13 @@
 import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
 import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, MoreHorizontal, Paperclip, Puzzle, Send, Sparkles, Square, TextCursorInput, X} from 'lucide-react'
+import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Puzzle, Send, Sparkles, Square, TextCursorInput, X} from 'lucide-react'
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
+import {AgentSelectionActions} from './AgentSelectionActions'
+import {composeQuotedMessage} from '../agent-selection-actions'
 import {usePrefersReducedMotion} from '../motion'
 import {agentSystemNotificationTitle, parseAgentSystemNotification, type AgentSystemNotification} from '../agent-notification'
 import {groupCompactAgentActivity, groupThinkingWithTools, toolExecutionSummary} from '../agent-thinking-tools'
@@ -21,13 +23,11 @@ import {
   DialogTitle as SnapDialogTitle,
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
   IconButton,
   Popover as SnapPopover,
-  PopoverAnchor as SnapPopoverAnchor,
   PopoverContent as SnapPopoverContent,
   PopoverTrigger as SnapPopoverTrigger,
   Textarea as SnapTextarea,
@@ -153,6 +153,11 @@ function AgentChatViewImpl({
   const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
+  const [quotedSelection, setQuotedSelection] = useState<string>()
+  const [activityDurations, setActivityDurations] = useState<Record<string, number>>({})
+  const activityStartsRef = useRef<Map<string, number>>(new Map())
+  const pendingTurnStartRef = useRef<number>()
+  const trackedSessionRef = useRef(session.id)
   const reducedMotion = usePrefersReducedMotion()
   const entries = useMemo(
     () => displayStyle === 'compact' ? groupCompactAgentActivity(chat.items) : groupThinkingWithTools(chat.items),
@@ -361,6 +366,78 @@ function AgentChatViewImpl({
     && lastTimelineEntry?.kind !== 'compact-activity'
     && !(lastChatItem?.kind === 'assistant' && lastChatItem.streaming === true)
 
+  // 精简模式记录每个代理活动块的耗时：从发出消息/出现“思考中”开始，到活动块结束为止。
+  useEffect(() => {
+    if (trackedSessionRef.current !== session.id) {
+      trackedSessionRef.current = session.id
+      activityStartsRef.current.clear()
+      pendingTurnStartRef.current = undefined
+      setActivityDurations({})
+      return
+    }
+    if (showPendingThinking && pendingTurnStartRef.current === undefined) {
+      pendingTurnStartRef.current = Date.now()
+    }
+    const starts = activityStartsRef.current
+    const presentKeys = new Set<string>()
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]
+      if (entry.kind !== 'compact-activity') {
+        continue
+      }
+      presentKeys.add(entry.key)
+      const live = index === entries.length - 1 && activeAgentSession && session.status !== 'question'
+      if (live) {
+        if (!starts.has(entry.key)) {
+          starts.set(entry.key, pendingTurnStartRef.current ?? Date.now())
+          pendingTurnStartRef.current = undefined
+        }
+        continue
+      }
+      const start = starts.get(entry.key)
+      if (start !== undefined) {
+        starts.delete(entry.key)
+        const elapsed = Math.max(0, Date.now() - start)
+        setActivityDurations((current) => ({...current, [entry.key]: elapsed}))
+        continue
+      }
+      const pendingStart = pendingTurnStartRef.current
+      if (pendingStart !== undefined) {
+        pendingTurnStartRef.current = undefined
+        const elapsed = Math.max(0, Date.now() - pendingStart)
+        setActivityDurations((current) => current[entry.key] !== undefined ? current : ({...current, [entry.key]: elapsed}))
+      }
+    }
+    for (const key of Array.from(starts.keys())) {
+      if (!presentKeys.has(key)) {
+        starts.delete(key)
+      }
+    }
+    if (!activeAgentSession) {
+      pendingTurnStartRef.current = undefined
+    }
+  }, [entries, activeAgentSession, session.status, session.id, showPendingThinking])
+
+  const sendCompactSelectionInstruction = (body: string) => {
+    const parts = [{type: 'text' as const, text: body}]
+    if (session.state === 'working') {
+      onQueue(parts, body, [])
+    } else {
+      followLatestMessage()
+      onSend(parts, body, [])
+    }
+  }
+
+  useEffect(() => {
+    setQuotedSelection(undefined)
+  }, [session.id])
+
+  useEffect(() => {
+    if (session.readOnly || session.state === 'exited' || session.state === 'starting') {
+      setQuotedSelection(undefined)
+    }
+  }, [session.readOnly, session.state])
+
   return (
     <div
       className="taskai-agent-chat relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink"
@@ -422,56 +499,38 @@ function AgentChatViewImpl({
             </DropdownMenuRadioGroup>
           </DropdownMenuContent>
         </DropdownMenu>
-        <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
-          {displayStyle === 'detailed' ? (
+        {displayStyle === 'detailed' && (
+          <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
             <SnapPopoverTrigger asChild>
               <IconButton aria-label={`对话备注（${notes.length} 条）`} title={`对话备注（${notes.length} 条）`} size="sm" className="relative">
                 <MessageSquarePlus className="h-4 w-4"/>
                 {notes.length > 0 && <span aria-hidden className="absolute -right-1 -top-1 min-w-4 rounded-full bg-snap-cobalt px-1 text-[10px] font-bold leading-4 text-snap-surface">{notes.length}</span>}
               </IconButton>
             </SnapPopoverTrigger>
-          ) : (
-            <SnapPopoverAnchor asChild>
-              <span className="inline-flex">
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <IconButton aria-label="更多" title="更多" size="sm">
-                      <MoreHorizontal className="h-4 w-4"/>
-                    </IconButton>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem onSelect={() => setNotesPanelOpen(true)}>对话备注（{notes.length} 条）</DropdownMenuItem>
-                    {session.sessionRef && (
-                      <DropdownMenuItem onSelect={() => void ClipboardSetText(session.sessionRef ?? '')}>复制会话 ID</DropdownMenuItem>
-                    )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </span>
-            </SnapPopoverAnchor>
-          )}
-          <SnapPopoverContent align="end" className="w-96 p-3" onFocusOutside={(event) => event.preventDefault()}>
-            <div className="grid gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-display text-sm font-bold text-snap-ink">对话备注</span>
-                <span className="text-xs text-snap-muted">{notes.length} 条</span>
+            <SnapPopoverContent align="end" className="w-96 p-3" onFocusOutside={(event) => event.preventDefault()}>
+              <div className="grid gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-sm font-bold text-snap-ink">对话备注</span>
+                  <span className="text-xs text-snap-muted">{notes.length} 条</span>
+                </div>
+                {notes.length === 0 ? <p className="py-3 text-sm text-snap-muted">还没有备注。选中聊天内容后点出现的备注按钮。</p> : <div className="grid max-h-64 gap-2 overflow-y-auto pr-1">
+                  {notes.map((note, index) => <div key={`${note.original}-${note.note}-${index}`} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm">
+                    <p className="whitespace-pre-wrap break-words text-snap-ink">原文：{note.original}</p>
+                    <p className="whitespace-pre-wrap break-words text-snap-muted">备注：{note.note}</p>
+                  </div>)}
+                </div>}
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs font-bold text-snap-ink">
+                    <SnapCheckbox id={`agent-note-clear-${session.id}`} checked={clearNotesAfterAction} onCheckedChange={(checked) => onClearNotesAfterActionChange(checked === true)}/>
+                    <span>操作后清空</span>
+                  </label>
+                  <SnapButton variant="secondary" size="sm" disabled={notes.length === 0} onClick={() => void copyNotes()}><ClipboardCopy className="h-4 w-4"/>复制</SnapButton>
+                  <SnapButton variant="primary" size="sm" disabled={notes.length === 0 || session.state === 'starting' || session.state === 'exited'} onClick={insertNotesToInput}><TextCursorInput className="h-4 w-4"/>填入输入框</SnapButton>
+                </div>
               </div>
-              {notes.length === 0 ? <p className="py-3 text-sm text-snap-muted">还没有备注。选中聊天内容后点出现的备注按钮。</p> : <div className="grid max-h-64 gap-2 overflow-y-auto pr-1">
-                {notes.map((note, index) => <div key={`${note.original}-${note.note}-${index}`} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm">
-                  <p className="whitespace-pre-wrap break-words text-snap-ink">原文：{note.original}</p>
-                  <p className="whitespace-pre-wrap break-words text-snap-muted">备注：{note.note}</p>
-                </div>)}
-              </div>}
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <label className="mr-auto flex cursor-pointer items-center gap-2 text-xs font-bold text-snap-ink">
-                  <SnapCheckbox id={`agent-note-clear-${session.id}`} checked={clearNotesAfterAction} onCheckedChange={(checked) => onClearNotesAfterActionChange(checked === true)}/>
-                  <span>操作后清空</span>
-                </label>
-                <SnapButton variant="secondary" size="sm" disabled={notes.length === 0} onClick={() => void copyNotes()}><ClipboardCopy className="h-4 w-4"/>复制</SnapButton>
-                <SnapButton variant="primary" size="sm" disabled={notes.length === 0 || session.state === 'starting' || session.state === 'exited'} onClick={insertNotesToInput}><TextCursorInput className="h-4 w-4"/>填入输入框</SnapButton>
-              </div>
-            </div>
-          </SnapPopoverContent>
-        </SnapPopover>
+            </SnapPopoverContent>
+          </SnapPopover>
+        )}
         {displayStyle === 'detailed' && session.sessionRef && (
           <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void ClipboardSetText(session.sessionRef ?? '')}>
             <Copy className="h-4 w-4"/>
@@ -496,12 +555,23 @@ function AgentChatViewImpl({
         ref={scrollRef}
         onScroll={handleScroll}
         onWheel={handleWheel}
-        onMouseDown={() => setSelectionNote(undefined)}
+        onMouseDown={() => {
+          if (displayStyle === 'detailed') {
+            setSelectionNote(undefined)
+          }
+        }}
         onMouseUp={(event) => {
+          if (displayStyle !== 'detailed') {
+            return
+          }
           const anchor = {x: event.clientX, y: event.clientY}
           requestAnimationFrame(() => captureSelection(anchor))
         }}
-        onKeyUp={() => requestAnimationFrame(() => captureSelection())}
+        onKeyUp={() => {
+          if (displayStyle === 'detailed') {
+            requestAnimationFrame(() => captureSelection())
+          }
+        }}
         className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
         data-testid="agent-chat-timeline"
       >
@@ -519,7 +589,7 @@ function AgentChatViewImpl({
           {entries.map((entry, entryIndex) => {
             if (entry.kind === 'compact-activity') {
               const live = entryIndex === entries.length - 1 && activeAgentSession && session.status !== 'question'
-              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live}/>
+              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live} durationMs={activityDurations[entry.key]}/>
             }
             if (entry.kind === 'thinking-tools') {
               return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
@@ -553,7 +623,7 @@ function AgentChatViewImpl({
         )}
       </div>
 
-      {selectionNote && (
+      {displayStyle === 'detailed' && selectionNote && (
         <IconButton
           aria-label="添加备注"
           title="添加备注"
@@ -564,6 +634,18 @@ function AgentChatViewImpl({
         >
           <MessageSquarePlus className="h-4 w-4"/>
         </IconButton>
+      )}
+
+      {displayStyle === 'compact' && (
+        <AgentSelectionActions
+          contextKey={session.id}
+          disabled={!visible || session.readOnly || session.state === 'exited' || session.state === 'starting'}
+          onSendInstruction={sendCompactSelectionInstruction}
+          onQuote={(text) => {
+            setQuotedSelection(text)
+            composerRef.current?.focus()
+          }}
+        />
       )}
 
       {(session.status === 'question' || (displayStyle === 'detailed' && (session.state === 'working' || session.state === 'starting'))) && (
@@ -588,6 +670,8 @@ function AgentChatViewImpl({
         apiRef={composerRef}
         visible={visible}
         session={session}
+        quotedSelection={quotedSelection}
+        onClearQuote={() => setQuotedSelection(undefined)}
         queuedMessages={queuedMessages}
         onSend={(parts, text, attachments) => {
           followLatestMessage()
@@ -743,6 +827,7 @@ export function KeepAliveAgentChatView({visible = true, ...props}: AgentChatView
 type AgentComposerHandle = {
   handlePaste(event: React.ClipboardEvent<HTMLElement>): void
   insertText(text: string): void
+  focus(): void
 }
 
 type AgentComposerProps = {
@@ -750,6 +835,8 @@ type AgentComposerProps = {
   visible?: boolean
   session: AgentSessionRecord
   displayStyle: AgentChatDisplayStyle
+  quotedSelection?: string
+  onClearQuote(): void
   queuedMessages: QueuedAgentMessage[]
   onSend(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
   onQueue(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
@@ -783,6 +870,8 @@ function AgentComposer({
   visible = true,
   session,
   displayStyle,
+  quotedSelection,
+  onClearQuote,
   queuedMessages,
   onSend,
   onQueue,
@@ -970,10 +1059,11 @@ function AgentComposer({
       return
     }
     const text = input.trim()
-    if (!text && attachments.length === 0) {
+    const hasQuote = displayStyle === 'compact' && Boolean(quotedSelection)
+    if (!text && !hasQuote && attachments.length === 0) {
       return
     }
-    const commandMatch = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text)
+    const commandMatch = hasQuote ? null : /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text)
     if (commandMatch && isAppLevelCommand(session.agent, commandMatch[1])) {
       const name = commandMatch[1]
       // 旁问和 fork 允许在执行中直接调用，其它应用级命令只在空闲时执行。
@@ -1044,14 +1134,18 @@ function AgentComposer({
         return
       }
     }
-    const parts = composeParts(text, commandMatch)
+    const messageText = hasQuote ? composeQuotedMessage(quotedSelection ?? '', text) : text
+    const parts = composeParts(messageText, commandMatch)
     if (session.state === 'working') {
-      onQueue(parts, text, attachments)
+      onQueue(parts, messageText, attachments)
     } else {
-      onSend(parts, text || '（附件）', attachments)
+      onSend(parts, messageText || '（附件）', attachments)
     }
     setInput('')
     setAttachments([])
+    if (hasQuote) {
+      onClearQuote()
+    }
   }
 
   const selectAttachments = () => {
@@ -1211,9 +1305,13 @@ function AgentComposer({
     })()
   }
 
-  // 把输入区的粘贴和插入能力暴露给聊天窗口根节点和备注面板。
+  // 把输入区的粘贴、插入和聚焦能力暴露给聊天窗口根节点、备注面板和引用卡片。
   useEffect(() => {
-    apiRef.current = {handlePaste, insertText: insertTextAtCursor}
+    apiRef.current = {
+      handlePaste,
+      insertText: insertTextAtCursor,
+      focus: () => inputRef.current?.focus(),
+    }
   })
 
   return (
@@ -1221,6 +1319,17 @@ function AgentComposer({
       <div className={cn('agent-compact-composer relative p-3', displayStyle === 'compact' ? 'border-t border-snap-outline/60' : 'border-t-2 border-snap-outline')} data-testid="agent-chat-composer">
         {notice && (
           <div className="mb-2 text-xs font-bold text-snap-muted" role="status" data-testid="agent-composer-notice">{notice}</div>
+        )}
+        {displayStyle === 'compact' && quotedSelection && (
+          <div className="agent-compact-quote-card" data-testid="agent-composer-quote">
+            <div className="agent-compact-quote-body">
+              <span className="agent-compact-quote-label">引用</span>
+              <span className="agent-compact-quote-text">{quotedSelection}</span>
+            </div>
+            <button type="button" className="agent-compact-quote-close" aria-label="取消引用" title="取消引用" onClick={onClearQuote}>
+              <X className="h-3.5 w-3.5"/>
+            </button>
+          </div>
         )}
         {attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
@@ -1300,7 +1409,7 @@ function AgentComposer({
           />
           {session.state === 'working' ? (
             <>
-              <button type="button" aria-label="加入队列" title="加入队列，回合结束后自动发送" className={cn('flex h-10 w-10 items-center justify-center rounded-snap bg-snap-cobalt text-white disabled:opacity-40', displayStyle === 'compact' ? 'border border-snap-outline/60' : 'border-2 border-snap-outline')} disabled={!input.trim() && attachments.length === 0} onClick={sendMessage}>
+              <button type="button" aria-label="加入队列" title="加入队列，回合结束后自动发送" className={cn('flex h-10 w-10 items-center justify-center rounded-snap bg-snap-cobalt text-white disabled:opacity-40', displayStyle === 'compact' ? 'border border-snap-outline/60' : 'border-2 border-snap-outline')} disabled={!input.trim() && !(displayStyle === 'compact' && quotedSelection) && attachments.length === 0} onClick={sendMessage}>
                 <ListPlus className="h-4 w-4"/>
               </button>
               <button type="button" aria-label="停止代理回合" title="停止代理回合" className={cn('flex h-10 w-10 items-center justify-center rounded-snap bg-snap-surface text-snap-ink', displayStyle === 'compact' ? 'border border-snap-outline/60' : 'border-2 border-snap-outline')} onClick={onStop}>
@@ -1428,13 +1537,22 @@ function ChatItemViewComponent({
     }
     return (
       <div className="flex justify-end" data-testid={`agent-message-${item.id}`}>
-        <div className={cn(
-          'min-w-0 max-w-[85%] px-3 py-2 text-sm text-snap-ink',
-          displayStyle === 'compact'
-            ? 'agent-compact-bubble agent-compact-bubble--user'
-            : 'rounded-snap border-2 border-snap-outline bg-snap-surface-2',
-        )}>
-          <div className="whitespace-pre-wrap break-words">{item.text}</div>
+        <div
+          className={cn(
+            'min-w-0 max-w-[85%] px-3 py-2 text-sm text-snap-ink',
+            displayStyle === 'compact'
+              ? 'agent-compact-bubble agent-compact-bubble--user'
+              : 'rounded-snap border-2 border-snap-outline bg-snap-surface-2',
+          )}
+          data-selection-message-id={displayStyle === 'compact' ? item.id : undefined}
+        >
+          {displayStyle === 'compact' ? (
+            <div className="agent-compact-user-markdown">
+              <Markdown text={item.text ?? ''}/>
+            </div>
+          ) : (
+            <div className="whitespace-pre-wrap break-words">{item.text}</div>
+          )}
           {item.attachments && item.attachments.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
               {item.attachments.map((attachment) => (
@@ -1450,7 +1568,7 @@ function ChatItemViewComponent({
     if (displayStyle === 'compact') {
       return (
         <div className="agent-compact-message-row--agent" data-testid={`agent-message-${item.id}`}>
-          <div className="agent-compact-bubble agent-compact-bubble--agent">
+          <div className="agent-compact-bubble agent-compact-bubble--agent" data-selection-message-id={item.id}>
             <StreamingMarkdown text={item.text ?? ''} streaming={item.streaming === true}/>
           </div>
         </div>
@@ -1545,20 +1663,39 @@ function compactStepChangeTotals(steps: AgentChatItem[]): {changed: boolean; add
   return {changed, additions, deletions}
 }
 
+/** 精简样式总计耗时格式化，与 openbot 的秒/分秒显示一致。 */
+function formatCompactDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000))
+  if (totalSeconds < 60) {
+    return `${totalSeconds} 秒`
+  }
+  return `${Math.floor(totalSeconds / 60)} 分 ${String(totalSeconds % 60).padStart(2, '0')} 秒`
+}
+
 /** 精简样式的聚合代理活动指示器：执行中显示 openbot 风格活动行和流光文字，完成后显示可展开的步骤摘要。 */
-function CompactAgentActivity({steps, live}: {steps: AgentChatItem[]; live: boolean}) {
+function CompactAgentActivity({steps, live, durationMs}: {steps: AgentChatItem[]; live: boolean; durationMs?: number}) {
   const [expanded, setExpanded] = useState(false)
   const runningTool = [...steps].reverse().find((step) => step.kind === 'tool' && step.status === 'running')
   const failedCount = steps.filter((step) => step.kind === 'tool' && step.status === 'error').length
   const changeTotals = compactStepChangeTotals(steps)
-  const summary = runningTool
-    ? `正在执行：${toolExecutionSummary(runningTool)}`
-    : live
-      ? '思考中…'
-      : `共 ${steps.length} 步`
+  const latestTool = [...steps].reverse().find((step) => step.kind === 'tool')
+  const durationLabel = !live && durationMs !== undefined ? formatCompactDuration(durationMs) : undefined
+  let summary: string
+  if (runningTool) {
+    summary = `正在执行：${toolExecutionSummary(runningTool)}`
+  } else if (!live) {
+    summary = `共 ${steps.length} 步`
+  } else if (latestTool?.status === 'error') {
+    summary = '一个工具步骤失败；正在查看结果并决定下一步尝试什么…'
+  } else if (latestTool) {
+    // 参考 openbot：工具完成后保持“分析工具结果”状态，不反复切回“思考中…”。
+    summary = '正在分析刚才的工具结果…'
+  } else {
+    summary = '思考中…'
+  }
   const actionLabel = expanded ? '收起步骤' : '展开步骤'
   const changesText = changeTotals.changed ? `，+${changeTotals.additions} -${changeTotals.deletions}` : ''
-  const ariaLabel = `${actionLabel}：${summary}${changesText}${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}`
+  const ariaLabel = `${actionLabel}：${summary}${changesText}${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}${durationLabel ? `，${durationLabel}` : ''}`
   const changesBadge = changeTotals.changed && (
     <span className="agent-compact-steps-changes" data-testid="agent-compact-step-changes">
       <span className="agent-compact-steps-add">+{changeTotals.additions}</span>
@@ -1620,6 +1757,7 @@ function CompactAgentActivity({steps, live}: {steps: AgentChatItem[]; live: bool
             <span className="agent-compact-steps-summary">{summary}</span>
             {changesBadge}
             {failedCount > 0 && <span className="agent-compact-steps-failed">失败 {failedCount} 个</span>}
+            {durationLabel && <span className="agent-compact-steps-duration" data-testid="agent-compact-step-duration">{durationLabel}</span>}
             <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
           </button>
         </div>
