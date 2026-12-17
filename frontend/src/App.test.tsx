@@ -96,6 +96,7 @@ const bindings = vi.hoisted(() => ({
   WriteTerminal: vi.fn(),
   ResizeTerminal: vi.fn(),
   CloseTerminal: vi.fn(),
+  CloseAgentChat: vi.fn(),
   HasRunningTasks: vi.fn(),
   PrepareQuit: vi.fn(),
   LaunchDownloadedUpdate: vi.fn(),
@@ -168,8 +169,57 @@ vi.mock('./components/TerminalView', async () => {
   }
 })
 
+const keepAlivePropsLog = vi.hoisted(() => ({entries: [] as Array<Record<string, unknown>>}))
+vi.mock('./components/AgentChatView', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./components/AgentChatView')>()
+  return {
+    ...actual,
+    KeepAliveAgentChatView: (props: Record<string, unknown>) => {
+      keepAlivePropsLog.entries.push(props)
+      return actual.KeepAliveAgentChatView(props as unknown as Parameters<typeof actual.KeepAliveAgentChatView>[0])
+    },
+  }
+})
+
 import App from './App'
 import type {TaskRecord} from './types'
+
+function hiddenByDisplay(element: Element): boolean {
+  let current: Element | null = element
+  while (current) {
+    if (current instanceof HTMLElement && current.style.display === 'none') {
+      return true
+    }
+    current = current.parentElement
+  }
+  return false
+}
+
+function visibleChatTimelines(): HTMLElement[] {
+  return screen.getAllByTestId('agent-chat-timeline').filter((timeline) => !hiddenByDisplay(timeline))
+}
+
+function visibleChatTimeline(): HTMLElement {
+  const timelines = visibleChatTimelines()
+  if (timelines.length !== 1) {
+    throw new Error(`期望 1 个可见聊天时间线，实际 ${timelines.length} 个`)
+  }
+  return timelines[0]
+}
+
+function visibleChatInput(): HTMLElement {
+  const inputs = screen.getAllByLabelText('代理聊天输入框').filter((element) => !hiddenByDisplay(element))
+  if (inputs.length !== 1) {
+    throw new Error(`期望 1 个可见聊天输入框，实际 ${inputs.length} 个`)
+  }
+  return inputs[0] as HTMLElement
+}
+
+async function findVisibleSideQuestionPanel(): Promise<HTMLElement> {
+  const find = () => screen.queryAllByTestId('agent-side-question-panel').filter((element) => !hiddenByDisplay(element))
+  await waitFor(() => expect(find()).toHaveLength(1))
+  return find()[0]
+}
 
 const appStyles = readFileSync('src/App.css', 'utf8')
 
@@ -444,7 +494,7 @@ describe('App confirmation flows', () => {
     await user.keyboard('{Enter}')
     expect(bindings.AskAgentSideQuestion).toHaveBeenCalledWith('task-1', 'side-session', '之前问了什么？', [])
     const panel = await screen.findByTestId('agent-side-question-panel')
-    expect(await within(panel).findByText('答：TCP 三次握手')).toBeInTheDocument()
+    expect(await within(panel).findByText('TCP 三次握手')).toBeInTheDocument()
     const timeline = screen.getByTestId('agent-chat-timeline')
     expect(within(timeline).queryByText('之前问了什么？')).not.toBeInTheDocument()
 
@@ -455,7 +505,7 @@ describe('App confirmation flows', () => {
       'task-1', 'side-session', '它发生在哪一层？',
       [expect.objectContaining({question: '之前问了什么？', response: 'TCP 三次握手'})],
     )
-    expect(await within(panel).findByText('答：传输层')).toBeInTheDocument()
+    expect(await within(panel).findByText('传输层')).toBeInTheDocument()
     const stored = Array.from({length: window.localStorage.length}, (_, index) => window.localStorage.getItem(window.localStorage.key(index) ?? '') ?? '')
     expect(stored.join('\n')).not.toContain('TCP 三次握手')
 
@@ -490,7 +540,7 @@ describe('App confirmation flows', () => {
     await user.type(input, '/btw 配置项在哪个文件？')
     await user.keyboard('{Enter}')
     const panel = await screen.findByTestId('agent-side-question-panel')
-    expect(await within(panel).findByText('答：初步答案')).toBeInTheDocument()
+    expect(await within(panel).findByText('初步答案')).toBeInTheDocument()
     await user.click(within(panel).getByLabelText('在后台确认'))
     await waitFor(() => expect(bindings.ForkAgentChat).toHaveBeenCalledWith('task-1', 'side-session'))
     await waitFor(() => expect(bindings.SendAgentMessage).toHaveBeenCalledWith(
@@ -539,8 +589,8 @@ describe('App confirmation flows', () => {
     const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
     expect(within(taskTree).getByText('分析项目结构')).toBeInTheDocument()
     await user.click(within(taskTree).getByRole('button', {name: /新会话/}))
-    await waitFor(() => expect(within(screen.getByTestId('agent-chat-timeline')).getByText('检查登录测试')).toBeInTheDocument())
-    expect(within(screen.getByTestId('agent-chat-timeline')).getByText('原始消息')).toBeInTheDocument()
+    await waitFor(() => expect(within(visibleChatTimeline()).getByText('检查登录测试')).toBeInTheDocument())
+    expect(within(visibleChatTimeline()).getByText('原始消息')).toBeInTheDocument()
 
     if (!agentEventListener) {
       throw new Error('未注册代理事件监听器')
@@ -1723,14 +1773,15 @@ describe('App confirmation flows', () => {
       await user.click(await screen.findByRole('tab', {name: /执行中/}))
       const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
       await user.click(within(taskTree).getByRole('button', {name: /会话二/}))
-      await waitFor(() => expect(within(screen.getByTestId('agent-chat-timeline')).getByText('会话二历史')).toBeInTheDocument())
+      await waitFor(() => expect(within(visibleChatTimeline()).getByText('会话二历史')).toBeInTheDocument())
       expect(screen.getByTestId('content-pane-background')).toBe(layer)
       expect(layer.querySelector('video')).toBe(video)
       expect(play).not.toHaveBeenCalled()
       expect(pause).not.toHaveBeenCalled()
 
       await user.click(within(taskTree).getByText('清理临时文件'))
-      await waitFor(() => expect(screen.queryByTestId('agent-chat-view')).not.toBeInTheDocument())
+      await waitFor(() => expect(visibleChatTimelines()).toHaveLength(0))
+      expect(screen.getAllByTestId('agent-chat-view').length).toBeGreaterThan(0)
       expect(screen.getByTestId('content-pane-background')).toBe(layer)
       expect(layer.querySelector('video')).toBe(video)
     } finally {
@@ -5073,4 +5124,257 @@ describe('App confirmation flows', () => {
 		await user.click(screen.getByRole('tab', {name: '菜单管理'}))
 		expect(screen.getByText('右键菜单与“任务操作”下拉菜单共用此顺序。系统项可改名与调序，固定操作不可修改。')).toBeInTheDocument()
 	})
+
+  it('切换聊天会话、终端和任务详情时保留已访问的聊天窗口与输入草稿', async () => {
+    const user = userEvent.setup()
+    mockBackgroundAgentSessions('')
+    bindings.CreateTerminal.mockResolvedValue({id: 'terminal-1', taskId: 'task-1', state: 'active', title: 'zsh', command: 'zsh'})
+    render(<App/>)
+
+    expect(await screen.findByText('会话一历史')).toBeInTheDocument()
+    const timelineOne = visibleChatTimeline()
+    const inputOne = screen.getByLabelText('代理聊天输入框')
+    await user.type(inputOne, '草稿一')
+    expect(screen.getAllByTestId('agent-chat-timeline')).toHaveLength(1)
+
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    await user.click(within(taskTree).getByRole('button', {name: /会话二/}))
+    await waitFor(() => expect(within(visibleChatTimeline()).getByText('会话二历史')).toBeInTheDocument())
+    const timelineTwo = visibleChatTimeline()
+    expect(timelineTwo).not.toBe(timelineOne)
+    expect(screen.getAllByTestId('agent-chat-timeline')).toHaveLength(2)
+    expect(hiddenByDisplay(timelineOne)).toBe(true)
+    const domOrder = timelineOne.compareDocumentPosition(timelineTwo)
+
+    await user.click(within(taskTree).getByRole('button', {name: /会话一/}))
+    await waitFor(() => expect(visibleChatTimeline()).toBe(timelineOne))
+    expect(hiddenByDisplay(timelineTwo)).toBe(true)
+    // 切换不能重排已有聊天窗口的 DOM 节点，否则浏览器会重置滚动位置。
+    expect(timelineOne.compareDocumentPosition(timelineTwo)).toBe(domOrder)
+    expect(visibleChatInput()).toBe(inputOne)
+    expect(inputOne).toHaveValue('草稿一')
+
+    await user.click(screen.getByRole('button', {name: '任务操作'}))
+    await user.click(screen.getByRole('menuitem', {name: '新增终端'}))
+    expect(await screen.findByText('终端视图')).toBeInTheDocument()
+    expect(visibleChatTimelines()).toHaveLength(0)
+    expect(screen.getAllByTestId('agent-chat-timeline')).toHaveLength(2)
+
+    await user.click(within(taskTree).getByRole('button', {name: /会话一/}))
+    await waitFor(() => expect(visibleChatTimeline()).toBe(timelineOne))
+    expect(visibleChatInput()).toBe(inputOne)
+    expect(inputOne).toHaveValue('草稿一')
+
+    await user.click(within(taskTree).getByText('清理临时文件'))
+    await waitFor(() => expect(visibleChatTimelines()).toHaveLength(0))
+    expect(screen.getAllByTestId('agent-chat-timeline')).toHaveLength(2)
+  })
+
+  it('最多保活最近访问的 5 个聊天会话并淘汰最久未访问的窗口', async () => {
+    const user = userEvent.setup()
+    const sessions = Array.from({length: 6}, (_, index) => ({
+      taskId: 'task-1', agent: 'claude' as const, sessionRef: `ref-${index}`, title: `会话-${index}`,
+    }))
+    saveAgentOpenState({sessions, selected: sessions[5]})
+    bindings.ReadAgentSessionHistory.mockImplementation(async (_taskID: string, _agent: string, sessionRef: string) => ({
+      items: [{id: `u-${sessionRef}`, kind: 'user', text: `历史-${sessionRef}`}], nextCursor: '', hasMore: false,
+    }))
+    bindings.ResumeAgentChat.mockImplementation(async (_taskID: string, _agent: string, sessionRef: string) => ({
+      id: `session-${sessionRef}`, taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef, title: `会话-${sessionRef.replace('ref-', '')}`,
+    }))
+    bindings.CloseAgentChat.mockResolvedValue(undefined)
+    render(<App/>)
+
+    expect(await screen.findByText('历史-ref-5')).toBeInTheDocument()
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    for (const index of [0, 1, 2, 3, 4]) {
+      await user.click(within(taskTree).getByRole('button', {name: new RegExp(`会话-${index}`)}))
+      await waitFor(() => expect(within(visibleChatTimeline()).getByText(`历史-ref-${index}`)).toBeInTheDocument())
+    }
+    await waitFor(() => expect(screen.getAllByTestId('agent-chat-timeline')).toHaveLength(5))
+    const mountedTexts = screen.getAllByTestId('agent-chat-timeline').map((timeline) => timeline.textContent ?? '')
+    expect(mountedTexts.some((text) => text.includes('历史-ref-5'))).toBe(false)
+    expect(mountedTexts.some((text) => text.includes('历史-ref-4'))).toBe(true)
+
+    const row = within(taskTree).getByText('会话-4').closest('li')!
+    await user.click(within(row).getByLabelText('关闭代理会话'))
+    await waitFor(() => expect(screen.getAllByTestId('agent-chat-timeline')).toHaveLength(4))
+    expect(screen.getAllByTestId('agent-chat-timeline').some((timeline) => timeline.textContent?.includes('历史-ref-4'))).toBe(false)
+  })
+
+  it('后台会话事件到来时当前聊天窗口保持稳定的默认数据引用', async () => {
+    let agentEventListener: ((event: Record<string, unknown>) => void) | undefined
+    runtime.EventsOn.mockImplementation((eventName, listener) => {
+      if (eventName === 'task-agent:event') {
+        agentEventListener = listener as (event: Record<string, unknown>) => void
+      }
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-stable'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-stable'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '稳定会话消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'stable-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-stable',
+    })
+
+    render(<App/>)
+    expect(await screen.findByText('稳定会话消息')).toBeInTheDocument()
+    const stableEntries = () => keepAlivePropsLog.entries.filter((props) => (props.session as {id?: string} | undefined)?.id === 'stable-session')
+    const before = stableEntries().at(-1)
+    if (!before) {
+      throw new Error('未记录保活窗口 props')
+    }
+    const beforeCount = keepAlivePropsLog.entries.length
+    if (!agentEventListener) {
+      throw new Error('未注册代理事件监听器')
+    }
+    act(() => agentEventListener?.({
+      taskId: 'task-1', sessionId: 'other-session', agent: 'claude', type: 'message.delta', data: {itemId: 'item-1', text: '后台内容'},
+    }))
+    await waitFor(() => expect(keepAlivePropsLog.entries.length).toBeGreaterThan(beforeCount))
+    const after = stableEntries().at(-1)
+    if (!after) {
+      throw new Error('未记录后台事件后的保活窗口 props')
+    }
+    expect(after.queuedMessages).toBe(before.queuedMessages)
+    expect(after.sideQuestions).toBe(before.sideQuestions)
+    expect(after.notes).toBe(before.notes)
+    expect(after.externalSessions).toBe(before.externalSessions)
+    expect(after.chat).toBe(before.chat)
+  })
+
+  it('旁问删除和清空只影响当前会话并更新后续旁问历史', async () => {
+    const user = userEvent.setup()
+    mockBackgroundAgentSessions('')
+    bindings.AskAgentSideQuestion.mockImplementation(async (_taskID: string, _sessionID: string, question: string) => `答案-${question}`)
+    render(<App/>)
+
+    expect(await screen.findByText('会话一历史')).toBeInTheDocument()
+    await user.type(visibleChatInput(), '/btw 会话一问题')
+    await user.keyboard('{Enter}')
+    let panel = await findVisibleSideQuestionPanel()
+    expect(await within(panel).findByText('答案-会话一问题')).toBeInTheDocument()
+
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    await user.click(within(taskTree).getByRole('button', {name: /会话二/}))
+    await waitFor(() => expect(within(visibleChatTimeline()).getByText('会话二历史')).toBeInTheDocument())
+    await user.type(visibleChatInput(), '/btw 会话二问题')
+    await user.keyboard('{Enter}')
+    panel = await findVisibleSideQuestionPanel()
+    expect(await within(panel).findByText('答案-会话二问题')).toBeInTheDocument()
+
+    await user.click(within(taskTree).getByRole('button', {name: /会话一/}))
+    await waitFor(() => expect(within(visibleChatTimeline()).getByText('会话一历史')).toBeInTheDocument())
+    panel = await findVisibleSideQuestionPanel()
+    expect(within(panel).queryByText('问：会话二问题')).not.toBeInTheDocument()
+    const firstEntry = within(panel).getByText('问：会话一问题').closest('[data-testid^="agent-side-question-"]')!
+    await user.click(within(firstEntry as HTMLElement).getByLabelText('删除旁问'))
+    expect(within(panel).queryByText('问：会话一问题')).not.toBeInTheDocument()
+
+    await user.type(visibleChatInput(), '/btw 会话一第二问')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(bindings.AskAgentSideQuestion).toHaveBeenCalledWith(
+      'task-1', 'session-one', '会话一第二问', [],
+    ))
+    expect(await within(panel).findByText('答案-会话一第二问')).toBeInTheDocument()
+
+    const clearButton = within(panel).getByLabelText('清空旁问列表')
+    await user.click(clearButton)
+    let confirmDialog = screen.getByRole('dialog', {name: '清空旁问记录？'})
+    await user.click(within(confirmDialog).getByRole('button', {name: '取消'}))
+    await waitFor(() => expect(screen.queryByRole('dialog', {name: '清空旁问记录？'})).not.toBeInTheDocument())
+    expect(within(panel).getByText('问：会话一第二问')).toBeInTheDocument()
+    await user.click(clearButton)
+    confirmDialog = screen.getByRole('dialog', {name: '清空旁问记录？'})
+    await user.click(within(confirmDialog).getByRole('button', {name: '清空旁问记录'}))
+    await waitFor(() => expect(within(panel).queryByText('问：会话一第二问')).not.toBeInTheDocument())
+    expect(panel).toHaveTextContent('使用 /btw 问题 向当前会话旁问')
+
+    await user.type(visibleChatInput(), '/btw 会话一第三问')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(bindings.AskAgentSideQuestion).toHaveBeenCalledWith(
+      'task-1', 'session-one', '会话一第三问', [],
+    ))
+    expect(await within(panel).findByText('答案-会话一第三问')).toBeInTheDocument()
+
+    await user.click(within(taskTree).getByRole('button', {name: /会话二/}))
+    await waitFor(() => expect(within(visibleChatTimeline()).getByText('会话二历史')).toBeInTheDocument())
+    panel = await findVisibleSideQuestionPanel()
+    expect(within(panel).getByText('问：会话二问题')).toBeInTheDocument()
+  })
+
+  it('删除等待中的旁问后迟到答案被丢弃且可以立即再次提问', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-pending'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-pending'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '待删除旁问消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'pending-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-pending',
+    })
+    let resolvePending: ((value: string) => void) | undefined
+    bindings.AskAgentSideQuestion
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolvePending = resolve }))
+      .mockResolvedValueOnce('新答案')
+    render(<App/>)
+
+    expect(await screen.findByText('待删除旁问消息')).toBeInTheDocument()
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/btw 等待问题')
+    await user.keyboard('{Enter}')
+    const panel = await screen.findByTestId('agent-side-question-panel')
+    expect(within(panel).getByText('正在等待答案…')).toBeInTheDocument()
+    const entry = within(panel).getByText('问：等待问题').closest('[data-testid^="agent-side-question-"]')!
+    await user.click(within(entry as HTMLElement).getByLabelText('删除旁问'))
+    expect(within(panel).queryByText('问：等待问题')).not.toBeInTheDocument()
+
+    await user.type(input, '/btw 新问题')
+    await user.keyboard('{Enter}')
+    expect(await within(panel).findByText('新答案')).toBeInTheDocument()
+    expect(bindings.AskAgentSideQuestion).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      resolvePending?.('迟到答案')
+    })
+    expect(within(panel).queryByText('迟到答案')).not.toBeInTheDocument()
+  })
+
+  it('关闭执行中的代理会话使用主题确认对话框', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-working'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-working'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '执行中会话'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'working-session', taskId: 'task-1', agent: 'claude', state: 'working', mode: 'bypass', sessionRef: 'ref-working',
+    })
+    bindings.CloseAgentChat.mockResolvedValue(undefined)
+    render(<App/>)
+
+    expect(await screen.findByText('执行中会话')).toBeInTheDocument()
+    await user.click(await screen.findByRole('tab', {name: /执行中/}))
+    const taskTree = screen.getByRole('navigation', {name: '任务和终端'})
+    await user.click(within(taskTree).getByLabelText('关闭代理会话'))
+    let dialog = screen.getByRole('dialog', {name: '关闭代理会话？'})
+    await user.click(within(dialog).getByRole('button', {name: '取消'}))
+    await waitFor(() => expect(screen.queryByRole('dialog', {name: '关闭代理会话？'})).not.toBeInTheDocument())
+    expect(bindings.CloseAgentChat).not.toHaveBeenCalled()
+
+    await user.click(within(taskTree).getByLabelText('关闭代理会话'))
+    dialog = screen.getByRole('dialog', {name: '关闭代理会话？'})
+    await user.click(within(dialog).getByRole('button', {name: '关闭会话'}))
+    await waitFor(() => expect(bindings.CloseAgentChat).toHaveBeenCalledWith('task-1', 'working-session'))
+  })
 })

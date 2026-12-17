@@ -51,7 +51,7 @@ import {TaskTree, type TaskStartFeedback} from './components/TaskTree'
 import {GitLabImportDialog} from './components/GitLabImportDialog'
 import {TerminalShortcutSettings} from './components/TerminalShortcutSettings'
 import {TerminalView} from './components/TerminalView'
-import {SelectedAgentChatView} from './components/AgentChatView'
+import {KeepAliveAgentChatView} from './components/AgentChatView'
 import {ContentPaneBackground} from './components/ContentPaneBackground'
 import {
 	appendUserMessage,
@@ -91,6 +91,7 @@ import {
 	setTerminalNoteClearAfterAction,
 	terminalNoteClearAfterActionForSession,
 	terminalNotesForSession,
+	type TerminalNote,
 	type TerminalNoteClearPreferencesBySession,
 	type TerminalNotesBySession,
 } from './terminal-notes'
@@ -160,6 +161,30 @@ type Notification = {
 }
 
 const customLifecyclePresetID = '__custom__'
+const AGENT_CHAT_KEEP_ALIVE_LIMIT = 5
+const EMPTY_AGENT_CHAT_STATE: AgentChatState = {items: [], pendingApprovals: []}
+const EMPTY_QUEUED_MESSAGES: QueuedAgentMessage[] = []
+const EMPTY_SIDE_QUESTIONS: AgentSideQuestionEntry[] = []
+const EMPTY_EXTERNAL_AGENT_SESSIONS: AgentHistorySummary[] = []
+const EMPTY_TERMINAL_NOTES: TerminalNote[] = []
+
+function sameStringArray(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+/** 更新指定旁问条目；条目已被删除或清空时保持原状态，丢弃迟到结果。 */
+function updateSideQuestionEntry(
+  records: Record<string, AgentSideQuestionEntry[]>,
+  sessionID: string,
+  entryID: string,
+  patch: Partial<AgentSideQuestionEntry>,
+): Record<string, AgentSideQuestionEntry[]> {
+  const entries = records[sessionID] ?? []
+  if (!entries.some((item) => item.id === entryID)) {
+    return records
+  }
+  return {...records, [sessionID]: entries.map((item) => item.id === entryID ? {...item, ...patch} : item)}
+}
 
 const selectClass = 'w-full border-2 border-snap-outline rounded-snap bg-snap-surface px-3 py-2 text-sm text-snap-ink shadow-snap-sm outline-none transition-[box-shadow,border-color] focus-visible:border-snap-cobalt focus-visible:ring-[3px] focus-visible:ring-snap-cobalt disabled:cursor-not-allowed disabled:opacity-60'
 const defaultTerminalFontCandidate: TerminalFontCandidate = {family: '', spacing: 'mono'}
@@ -208,6 +233,8 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [agentSessions, setAgentSessions] = useState<AgentSessionRecord[]>([])
   const [agentHistories, setAgentHistories] = useState<AgentHistoryRecord[]>([])
   const [selectedAgentSessionID, setSelectedAgentSessionID] = useState<string>()
+  const [keptAgentSessionIDs, setKeptAgentSessionIDs] = useState<string[]>([])
+  const agentSessionAccessOrderRef = useRef<string[]>([])
   const [agentInputFocusRequest, setAgentInputFocusRequest] = useState(0)
   const [agentChatStates, setAgentChatStates] = useState<Record<string, AgentChatState>>({})
   const [agentSideQuestions, setAgentSideQuestions] = useState<Record<string, AgentSideQuestionEntry[]>>({})
@@ -254,6 +281,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 	const [quickInputDraft, setQuickInputDraft] = useState<QuickInput>()
 	const [quickInputDeletion, setQuickInputDeletion] = useState<QuickInput>()
   const [finishTask, setFinishTask] = useState<TaskRecord>()
+  const [pendingCloseAgentSession, setPendingCloseAgentSession] = useState<AgentSessionRecord>()
 	const [taskDeletionSelectionMode, setTaskDeletionSelectionMode] = useState(false)
 	const [selectedTaskIDs, setSelectedTaskIDs] = useState<string[]>([])
 	const [taskDeletionOpen, setTaskDeletionOpen] = useState(false)
@@ -561,6 +589,31 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
   }, [agentSessions, selectedAgentSessionID])
 
+  // 记录最近访问顺序用于淘汰；保活窗口列表只按挂载顺序增删，不重排已有节点，避免浏览器因 DOM 移动重置滚动位置。
+  useEffect(() => {
+    const existing = new Set(agentSessions.map((session) => session.id))
+    const previousAccess = agentSessionAccessOrderRef.current.filter((id) => existing.has(id))
+    const nextAccess = selectedAgentSessionID && existing.has(selectedAgentSessionID)
+      ? [...previousAccess.filter((id) => id !== selectedAgentSessionID), selectedAgentSessionID]
+      : previousAccess
+    agentSessionAccessOrderRef.current = nextAccess
+    setKeptAgentSessionIDs((current) => {
+      let next = current.filter((id) => existing.has(id))
+      if (selectedAgentSessionID && existing.has(selectedAgentSessionID) && !next.includes(selectedAgentSessionID)) {
+        next = [...next, selectedAgentSessionID]
+      }
+      while (next.length > AGENT_CHAT_KEEP_ALIVE_LIMIT) {
+        const evictable = next.filter((id) => id !== selectedAgentSessionID)
+        const evictID = nextAccess.find((id) => evictable.includes(id)) ?? evictable[0]
+        if (!evictID) {
+          break
+        }
+        next = next.filter((id) => id !== evictID)
+      }
+      return sameStringArray(current, next) ? current : next
+    })
+  }, [agentSessions, selectedAgentSessionID])
+
 	useEffect(() => {
 		if (initializedExtraInfoGroups.current || extraInfoTemplates.length === 0) {
 			return
@@ -621,15 +674,24 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const selectedTask = tasks.find((task) => task.id === selectedTaskID)
   const selectedTerminal = terminals.find((terminal) => terminal.id === selectedTerminalID)
   const selectedAgentSession = agentSessions.find((session) => session.id === selectedAgentSessionID)
+  // 当前选中会话之外的保活会话保持隐藏挂载；首次选中时才挂载。列表顺序保持稳定，避免 DOM 节点移动重置滚动位置。
+  const keptAgentSessions = useMemo(() => {
+    const known = new Map(agentSessions.map((session) => [session.id, session]))
+    const ids = keptAgentSessionIDs.filter((id) => known.has(id))
+    if (selectedAgentSessionID && known.has(selectedAgentSessionID) && !ids.includes(selectedAgentSessionID)) {
+      ids.push(selectedAgentSessionID)
+    }
+    return ids.map((id) => known.get(id)!).filter(Boolean)
+  }, [agentSessions, keptAgentSessionIDs, selectedAgentSessionID])
   const selectedAgentNoteKey = selectedAgentSession ? terminalEventKey(selectedAgentSession.taskId, selectedAgentSession.id) : undefined
   // 稳定传给 AgentChatView 的数据引用，配合 memo 避免后台会话事件触发聊天窗口重渲染。
   const selectedAgentNotes = useMemo(
-    () => selectedAgentNoteKey ? terminalNotesForSession(terminalNotes, selectedAgentNoteKey) : [],
+    () => selectedAgentNoteKey ? terminalNotesForSession(terminalNotes, selectedAgentNoteKey) : EMPTY_TERMINAL_NOTES,
     [selectedAgentNoteKey, terminalNotes],
   )
   const selectedAgentExternalSessions = useMemo(() => {
-    if (!selectedAgentSession) {
-      return []
+    if (!selectedAgentSession || externalAgentSessions.length === 0) {
+      return EMPTY_EXTERNAL_AGENT_SESSIONS
     }
     return externalAgentSessions
       .filter((session) => !agentSessions.some((open) => open.taskId === selectedAgentSession.taskId && open.agent === session.agent && open.sessionRef === session.sessionRef))
@@ -1245,15 +1307,30 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       .filter((item) => !item.pending && !item.error && item.answer)
       .map((item) => ({question: item.question, response: item.answer ?? ''}))
     void api.askAgentSideQuestion(session.taskId, session.id, trimmed, history).then((answer) => {
-      updateAgentSideQuestions((current) => ({
-        ...current,
-        [session.id]: (current[session.id] ?? []).map((item) => item.id === entry.id ? {...item, answer, pending: false} : item),
-      }))
+      updateAgentSideQuestions((current) => updateSideQuestionEntry(current, session.id, entry.id, {answer, pending: false}))
     }).catch((error) => {
-      updateAgentSideQuestions((current) => ({
-        ...current,
-        [session.id]: (current[session.id] ?? []).map((item) => item.id === entry.id ? {...item, error: errorMessage(error), pending: false} : item),
-      }))
+      updateAgentSideQuestions((current) => updateSideQuestionEntry(current, session.id, entry.id, {error: errorMessage(error), pending: false}))
+    })
+  }
+
+  /** 删除指定会话的一条旁问记录；后续旁问历史不再包含被删除的问答。 */
+  const deleteAgentSideQuestion = (sessionID: string, entryID: string) => {
+    updateAgentSideQuestions((current) => {
+      const entries = current[sessionID] ?? []
+      if (!entries.some((entry) => entry.id === entryID)) {
+        return current
+      }
+      return {...current, [sessionID]: entries.filter((entry) => entry.id !== entryID)}
+    })
+  }
+
+  /** 清空指定会话的全部旁问记录。 */
+  const clearAgentSideQuestions = (sessionID: string) => {
+    updateAgentSideQuestions((current) => {
+      if ((current[sessionID] ?? []).length === 0) {
+        return current
+      }
+      return {...current, [sessionID]: []}
     })
   }
 
@@ -1753,10 +1830,15 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   }
 
   const closeAgentChat = async (session: AgentSessionRecord) => {
-    if (session.state === 'working' && !window.confirm('代理正在执行，确定关闭会话？')) {
+    if (session.state === 'working') {
+      setPendingCloseAgentSession(session)
       return
     }
-    // Remove the row immediately so a slow agent shutdown does not block the UI.
+    await performCloseAgentChat(session)
+  }
+
+  /** 实际关闭代理会话：先移除会话行，再通知后端关闭，避免等待后端时界面卡住。 */
+  const performCloseAgentChat = async (session: AgentSessionRecord) => {
     removeAgentSession(session)
     try {
       await api.closeAgentChat(session.taskId, session.id)
@@ -2313,74 +2395,83 @@ const closeTerminal = async (terminal: TerminalRecord) => {
               paused={Boolean(selectedTerminal)}
             />
             <div className="relative z-10 h-full min-h-0 min-w-0">
-            {selectedAgentSession ? (
-              <SelectedAgentChatView
-                key={selectedAgentSession.id}
-                session={selectedAgentSession}
-                chat={agentChatStates[selectedAgentSession.id] ?? createAgentChatState()}
-                queuedMessages={agentMessageQueues[selectedAgentSession.id] ?? []}
-                onSend={(parts, text, attachments) => void sendAgentMessage(selectedAgentSession, parts, text, attachments)}
-                onQueue={(parts, text, attachments) => enqueueAgentMessage(selectedAgentSession.id, parts, text, attachments)}
-                onEditQueued={(messageID, text) => editAgentQueuedMessage(selectedAgentSession.id, messageID, text)}
-                onRemoveQueued={(messageID) => removeAgentQueuedMessage(selectedAgentSession.id, messageID)}
-                onSteerQueued={(messageID) => {
-                  const message = (agentMessageQueues[selectedAgentSession.id] ?? []).find((item) => item.id === messageID)
-                  if (message) {
-                    void steerAgentMessage(selectedAgentSession, message)
-                  }
-                }}
-                onStop={() => void stopAgentTurn(selectedAgentSession)}
-                onNewSession={() => void restartAgentChat(selectedAgentSession)}
-                onClose={() => void closeAgentChat(selectedAgentSession)}
-                onSetMode={(mode) => void setAgentMode(selectedAgentSession, mode)}
-                onSetModel={(model) => void setAgentModel(selectedAgentSession, model)}
-                externalSessions={selectedAgentExternalSessions}
-                externalSessionsLoading={externalAgentSessionsLoading}
-                externalSessionsError={externalAgentSessionsError}
-                onLoadExternalSessions={() => void listExternalAgentSessions(selectedAgentSession.taskId)}
-                onRestoreExternalSession={(session) => void restoreExternalAgentSession(session, selectedAgentSession.taskId)}
-                historyHasMore={agentHistoryPages[selectedAgentSession.id]?.hasMore}
-                historyLoading={agentHistoryPages[selectedAgentSession.id]?.loading}
-                onLoadOlderHistory={() => void loadOlderAgentHistory(selectedAgentSession)}
-                onRetryRestore={selectedAgentSession.readOnly ? () => void retryReadOnlyAgentSession(selectedAgentSession) : undefined}
-                focusRequest={agentInputFocusRequest}
-                onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
-                onClearChat={() => clearAgentChat(selectedAgentSession)}
-                onRetryLastMessage={() => void retryLastAgentMessage(selectedAgentSession)}
-                onRespondApproval={(requestID, decision) => void respondAgentApproval(selectedAgentSession, requestID, decision)}
-                onAnswerQuestion={(requestID, answers) => void answerAgentQuestion(selectedAgentSession, requestID, answers)}
-                onSelectAttachments={() => selectAgentAttachments(selectedAgentSession)}
-                onAddAttachmentPaths={(paths) => addAgentAttachmentPaths(selectedAgentSession, paths)}
-                onAddAttachmentData={(name, mediaType, data) => addAgentAttachmentData(selectedAgentSession, name, mediaType, data)}
-                onRemoveAttachment={(attachmentID) => void removeAgentAttachment(selectedAgentSession, attachmentID)}
-                onCompact={() => void compactAgentChat(selectedAgentSession)}
-                notes={selectedAgentNotes}
-                noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
-                clearNotesAfterAction={selectedAgentNoteKey ? terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, selectedAgentNoteKey) : true}
-                onAddNote={(note) => {
-                  if (selectedAgentNoteKey) {
-                    setTerminalNotes((current) => appendTerminalNote(current, selectedAgentNoteKey, note))
-                  }
-                }}
-                onClearNotes={() => {
-                  if (selectedAgentNoteKey) {
-                    setTerminalNotes((current) => clearTerminalNotes(current, selectedAgentNoteKey))
-                  }
-                }}
-                onClearNotesAfterActionChange={(clearAfterAction) => {
-                  if (selectedAgentNoteKey) {
-                    setTerminalNoteClearPreferences((current) => setTerminalNoteClearAfterAction(current, selectedAgentNoteKey, clearAfterAction))
-                  }
-                }}
-                sideQuestions={agentSideQuestions[selectedAgentSession.id] ?? []}
-                sideQuestionOpen={sideQuestionPanelOpen}
-                onOpenSideQuestion={() => setSideQuestionPanelOpen(true)}
-                onCloseSideQuestion={() => setSideQuestionPanelOpen(false)}
-                onAskSideQuestion={(question) => askAgentSideQuestion(selectedAgentSession, question)}
-                onConfirmSideQuestion={(entry) => void confirmAgentSideQuestion(selectedAgentSession, entry)}
-                onFork={(prompt) => void forkAgentSession(selectedAgentSession, prompt)}
-              />
-            ) : selectedTerminal ? (
+            {keptAgentSessions.map((session) => {
+              const active = session.id === selectedAgentSessionID
+              const noteKey = active ? terminalEventKey(session.taskId, session.id) : undefined
+              return (
+                <div key={session.id} className="h-full min-h-0 min-w-0" style={active ? undefined : {display: 'none'}}>
+                  <KeepAliveAgentChatView
+                    visible={active}
+                    session={session}
+                    chat={agentChatStates[session.id] ?? EMPTY_AGENT_CHAT_STATE}
+                    queuedMessages={agentMessageQueues[session.id] ?? EMPTY_QUEUED_MESSAGES}
+                    onSend={(parts, text, attachments) => void sendAgentMessage(session, parts, text, attachments)}
+                    onQueue={(parts, text, attachments) => enqueueAgentMessage(session.id, parts, text, attachments)}
+                    onEditQueued={(messageID, text) => editAgentQueuedMessage(session.id, messageID, text)}
+                    onRemoveQueued={(messageID) => removeAgentQueuedMessage(session.id, messageID)}
+                    onSteerQueued={(messageID) => {
+                      const message = (agentMessageQueues[session.id] ?? []).find((item) => item.id === messageID)
+                      if (message) {
+                        void steerAgentMessage(session, message)
+                      }
+                    }}
+                    onStop={() => void stopAgentTurn(session)}
+                    onNewSession={() => void restartAgentChat(session)}
+                    onClose={() => void closeAgentChat(session)}
+                    onSetMode={(mode) => void setAgentMode(session, mode)}
+                    onSetModel={(model) => void setAgentModel(session, model)}
+                    externalSessions={active ? selectedAgentExternalSessions : EMPTY_EXTERNAL_AGENT_SESSIONS}
+                    externalSessionsLoading={externalAgentSessionsLoading}
+                    externalSessionsError={externalAgentSessionsError}
+                    onLoadExternalSessions={() => void listExternalAgentSessions(session.taskId)}
+                    onRestoreExternalSession={(externalSession) => void restoreExternalAgentSession(externalSession, session.taskId)}
+                    historyHasMore={agentHistoryPages[session.id]?.hasMore}
+                    historyLoading={agentHistoryPages[session.id]?.loading}
+                    onLoadOlderHistory={() => void loadOlderAgentHistory(session)}
+                    onRetryRestore={session.readOnly ? () => void retryReadOnlyAgentSession(session) : undefined}
+                    focusRequest={agentInputFocusRequest}
+                    onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
+                    onClearChat={() => clearAgentChat(session)}
+                    onRetryLastMessage={() => void retryLastAgentMessage(session)}
+                    onRespondApproval={(requestID, decision) => void respondAgentApproval(session, requestID, decision)}
+                    onAnswerQuestion={(requestID, answers) => void answerAgentQuestion(session, requestID, answers)}
+                    onSelectAttachments={() => selectAgentAttachments(session)}
+                    onAddAttachmentPaths={(paths) => addAgentAttachmentPaths(session, paths)}
+                    onAddAttachmentData={(name, mediaType, data) => addAgentAttachmentData(session, name, mediaType, data)}
+                    onRemoveAttachment={(attachmentID) => void removeAgentAttachment(session, attachmentID)}
+                    onCompact={() => void compactAgentChat(session)}
+                    notes={active ? selectedAgentNotes : EMPTY_TERMINAL_NOTES}
+                    noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
+                    clearNotesAfterAction={active && noteKey ? terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, noteKey) : true}
+                    onAddNote={(note) => {
+                      if (noteKey) {
+                        setTerminalNotes((current) => appendTerminalNote(current, noteKey, note))
+                      }
+                    }}
+                    onClearNotes={() => {
+                      if (noteKey) {
+                        setTerminalNotes((current) => clearTerminalNotes(current, noteKey))
+                      }
+                    }}
+                    onClearNotesAfterActionChange={(clearAfterAction) => {
+                      if (noteKey) {
+                        setTerminalNoteClearPreferences((current) => setTerminalNoteClearAfterAction(current, noteKey, clearAfterAction))
+                      }
+                    }}
+                    sideQuestions={agentSideQuestions[session.id] ?? EMPTY_SIDE_QUESTIONS}
+                    sideQuestionOpen={sideQuestionPanelOpen}
+                    onOpenSideQuestion={() => setSideQuestionPanelOpen(true)}
+                    onCloseSideQuestion={() => setSideQuestionPanelOpen(false)}
+                    onAskSideQuestion={(question) => askAgentSideQuestion(session, question)}
+                    onConfirmSideQuestion={(entry) => void confirmAgentSideQuestion(session, entry)}
+                    onDeleteSideQuestion={(entryID) => deleteAgentSideQuestion(session.id, entryID)}
+                    onClearSideQuestions={() => clearAgentSideQuestions(session.id)}
+                    onFork={(prompt) => void forkAgentSession(session, prompt)}
+                  />
+                </div>
+              )
+            })}
+            {!selectedAgentSession && selectedTerminal && (
               <TerminalView
                 key={selectedTerminal.id}
                 terminal={selectedTerminal}
@@ -2388,19 +2479,20 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 quickInputs={quickInputs}
                 fontSize={normalizeTerminalFontSize(settings?.terminalFontSize)}
                 terminalTheme={settings?.terminalTheme}
-				terminalShortcuts={settings?.terminalShortcuts}
-					notes={terminalNotesForSession(terminalNotes, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id))}
-					noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
-					clearNotesAfterAction={terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id))}
-					onAddNote={(note) => setTerminalNotes((current) => appendTerminalNote(current, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id), note))}
-					onClearNotes={() => setTerminalNotes((current) => clearTerminalNotes(current, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id)))}
-					onClearNotesAfterActionChange={(clearAfterAction) => setTerminalNoteClearPreferences((current) => setTerminalNoteClearAfterAction(current, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id), clearAfterAction))}
+					terminalShortcuts={settings?.terminalShortcuts}
+						notes={terminalNotesForSession(terminalNotes, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id))}
+						noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
+						clearNotesAfterAction={terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id))}
+						onAddNote={(note) => setTerminalNotes((current) => appendTerminalNote(current, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id), note))}
+						onClearNotes={() => setTerminalNotes((current) => clearTerminalNotes(current, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id)))}
+						onClearNotesAfterActionChange={(clearAfterAction) => setTerminalNoteClearPreferences((current) => setTerminalNoteClearAfterAction(current, terminalEventKey(selectedTerminal.taskId, selectedTerminal.id), clearAfterAction))}
                 onResize={(columns, rows) => void api.resizeTerminal(selectedTerminal.taskId, selectedTerminal.id, columns, rows).catch((error) => showError(error, setMessage))}
                 onError={(error) => showError(error, setMessage)}
                 onClose={() => void closeTerminal(selectedTerminal)}
                 onAliasChange={(alias) => renameTerminal(selectedTerminal, alias)}
               />
-            ) : (
+            )}
+            {!selectedAgentSession && !selectedTerminal && (
 			  <TaskDetail
 				task={selectedTask}
 				template={selectedTaskTemplate}
@@ -3319,6 +3411,23 @@ const closeTerminal = async (terminal: TerminalRecord) => {
           <SnapDialogFooter>
             <SnapButton variant="ghost" onClick={() => setFinishTask(undefined)}>取消</SnapButton>
             <SnapButton variant="danger" onClick={() => void confirmFinishTask()}>结束任务</SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
+
+      <SnapDialog open={Boolean(pendingCloseAgentSession)} onOpenChange={(open) => { if (!open) setPendingCloseAgentSession(undefined) }}>
+        <SnapDialogContent className="max-w-sm" showClose={false}>
+          <SnapDialogHeader><SnapDialogTitle>关闭代理会话？</SnapDialogTitle></SnapDialogHeader>
+          <SnapDialogDescription>代理正在执行，关闭会话将中断当前回合。</SnapDialogDescription>
+          <SnapDialogFooter>
+            <SnapButton variant="ghost" onClick={() => setPendingCloseAgentSession(undefined)}>取消</SnapButton>
+            <SnapButton variant="danger" onClick={() => {
+              const session = pendingCloseAgentSession
+              setPendingCloseAgentSession(undefined)
+              if (session) {
+                void performCloseAgentChat(session)
+              }
+            }}>关闭会话</SnapButton>
           </SnapDialogFooter>
         </SnapDialogContent>
       </SnapDialog>

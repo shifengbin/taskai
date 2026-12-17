@@ -3,7 +3,7 @@ import {act, cleanup, fireEvent, render, screen, waitFor, within} from '@testing
 import userEvent from '@testing-library/user-event'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
-import {AgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
+import {AgentChatView, KeepAliveAgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
 
 const runtime = vi.hoisted(() => ({
@@ -91,7 +91,10 @@ function renderView(overrides: {
   onCloseSideQuestion?: ReturnType<typeof vi.fn>
   onAskSideQuestion?: ReturnType<typeof vi.fn>
   onConfirmSideQuestion?: ReturnType<typeof vi.fn>
+  onDeleteSideQuestion?: ReturnType<typeof vi.fn>
+  onClearSideQuestions?: ReturnType<typeof vi.fn>
   onFork?: ReturnType<typeof vi.fn>
+  visible?: boolean
   view?: ComponentType<AgentChatViewProps>
 } = {}) {
   const onSend = overrides.onSend ?? vi.fn()
@@ -117,6 +120,8 @@ function renderView(overrides: {
   const onCloseSideQuestion = overrides.onCloseSideQuestion ?? vi.fn()
   const onAskSideQuestion = overrides.onAskSideQuestion ?? vi.fn()
   const onConfirmSideQuestion = overrides.onConfirmSideQuestion ?? vi.fn()
+  const onDeleteSideQuestion = overrides.onDeleteSideQuestion ?? vi.fn()
+  const onClearSideQuestions = overrides.onClearSideQuestions ?? vi.fn()
   const onFork = overrides.onFork ?? vi.fn()
   const View = overrides.view ?? AgentChatView
   const element = (
@@ -161,11 +166,14 @@ function renderView(overrides: {
       onCloseSideQuestion={onCloseSideQuestion}
       onAskSideQuestion={onAskSideQuestion}
       onConfirmSideQuestion={onConfirmSideQuestion}
+      onDeleteSideQuestion={onDeleteSideQuestion}
+      onClearSideQuestions={onClearSideQuestions}
       onFork={onFork}
+      visible={overrides.visible ?? true}
     />
   )
   const result = render(element)
-  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onFork}
+  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork}
 }
 
 /** 无思考工具组切换测试用的可控聊天视图。 */
@@ -1551,16 +1559,42 @@ describe('代理会话命令和旁问面板', () => {
     })
     const panel = screen.getByTestId('agent-side-question-panel')
     expect(within(panel).getByText('问：之前问了什么？')).toBeInTheDocument()
-    expect(within(panel).getByText('答：TCP 三次握手')).toBeInTheDocument()
-    expect(within(panel).getByText('旁问超时')).toBeInTheDocument()
+    expect(within(panel).getByText('问：会失败的问题')).toBeInTheDocument()
+    // 默认只展开正在等待答案的旁问，其余收起。
     expect(within(panel).getByText('正在等待答案…')).toBeInTheDocument()
+    expect(within(panel).queryByText('TCP 三次握手')).not.toBeInTheDocument()
+    expect(within(panel).queryByText('旁问超时')).not.toBeInTheDocument()
+
+    await user.click(within(panel).getByRole('button', {name: '展开旁问 之前问了什么？'}))
+    expect(within(panel).getByText('TCP 三次握手')).toBeInTheDocument()
+    await user.click(within(panel).getByRole('button', {name: '展开旁问 会失败的问题'}))
+    expect(within(panel).getByText('旁问超时')).toBeInTheDocument()
     expect(within(panel).getAllByLabelText('在后台确认')).toHaveLength(2)
     await user.click(within(panel).getByLabelText('复制旁问答案'))
     expect(runtime.ClipboardSetText).toHaveBeenCalledWith('TCP 三次握手')
     await user.click(within(panel).getAllByLabelText('在后台确认')[0])
     expect(view.onConfirmSideQuestion).toHaveBeenCalledWith(expect.objectContaining({id: 's1', question: '之前问了什么？', answer: 'TCP 三次握手'}))
+    await user.click(within(panel).getByRole('button', {name: '收起旁问 之前问了什么？'}))
+    expect(within(panel).queryByText('TCP 三次握手')).not.toBeInTheDocument()
     await user.click(within(panel).getByLabelText('关闭旁问面板'))
     expect(view.onCloseSideQuestion).toHaveBeenCalled()
+  })
+
+  it('旁问答案按 Markdown 渲染', async () => {
+    const user = userEvent.setup()
+    renderView({
+      sideQuestionOpen: true,
+      sideQuestions: [{
+        id: 'md', question: '渲染测试',
+        answer: '**加粗内容**\n\n- 列表项\n\n```ts\nconst answer = 1\n```\n\n<b>原始HTML</b>',
+      }],
+    })
+    const panel = screen.getByTestId('agent-side-question-panel')
+    await user.click(within(panel).getByRole('button', {name: '展开旁问 渲染测试'}))
+    expect(within(panel).getByText('加粗内容').tagName).toBe('STRONG')
+    expect(within(panel).getByText('列表项').tagName).toBe('LI')
+    expect(within(panel).getByText('const answer = 1')).toBeInTheDocument()
+    expect(panel.querySelector('b')).toBeNull()
   })
 
   it('旁问面板空状态提示用法并随会话切换只显示当前会话记录', () => {
@@ -1575,5 +1609,132 @@ describe('代理会话命令和旁问面板', () => {
     }))
     expect(screen.getByText('问：会话 B 的问题')).toBeInTheDocument()
     expect(screen.queryByText('问：会话 A 的问题')).not.toBeInTheDocument()
+  })
+
+  it('旁问面板支持单条删除和清空确认', async () => {
+    const user = userEvent.setup()
+    const view = renderView({
+      sideQuestionOpen: true,
+      sideQuestions: [
+        {id: 'done', question: '已完成问题', answer: '答案'},
+        {id: 'waiting', question: '等待中问题', pending: true},
+      ],
+    })
+    const panel = screen.getByTestId('agent-side-question-panel')
+    // 等待中的旁问默认展开，已完成的默认收起。
+    expect(within(panel).getAllByLabelText('删除旁问')).toHaveLength(1)
+    await user.click(within(panel).getByLabelText('删除旁问'))
+    expect(view.onDeleteSideQuestion).toHaveBeenCalledWith('waiting')
+    await user.click(within(panel).getByRole('button', {name: '展开旁问 已完成问题'}))
+    const deleteButtons = within(panel).getAllByLabelText('删除旁问')
+    expect(deleteButtons).toHaveLength(2)
+    await user.click(deleteButtons[0])
+    expect(view.onDeleteSideQuestion).toHaveBeenCalledWith('done')
+
+    const clearButton = within(panel).getByLabelText('清空旁问列表')
+    await user.click(clearButton)
+    let confirmDialog = screen.getByRole('dialog', {name: '清空旁问记录？'})
+    await user.click(within(confirmDialog).getByRole('button', {name: '取消'}))
+    await waitFor(() => expect(screen.queryByRole('dialog', {name: '清空旁问记录？'})).not.toBeInTheDocument())
+    expect(view.onClearSideQuestions).not.toHaveBeenCalled()
+    await user.click(clearButton)
+    confirmDialog = screen.getByRole('dialog', {name: '清空旁问记录？'})
+    await user.click(within(confirmDialog).getByRole('button', {name: '清空旁问记录'}))
+    expect(view.onClearSideQuestions).toHaveBeenCalledTimes(1)
+  })
+
+  it('旁问列表为空时清空操作不可用', () => {
+    renderView({sideQuestionOpen: true, sideQuestions: []})
+    expect(screen.getByLabelText('清空旁问列表')).toBeDisabled()
+  })
+})
+
+describe('聊天窗口保活', () => {
+  it('隐藏的聊天窗口冻结渲染并在重新选中时补齐最新消息', () => {
+    const initialChat = chatState([{id: 'm1', kind: 'assistant', text: '旧回复'}])
+    const updatedChat = chatState([
+      {id: 'm1', kind: 'assistant', text: '旧回复'},
+      {id: 'm2', kind: 'assistant', text: '后台新增回复'},
+    ])
+    const view = renderView({view: KeepAliveAgentChatView, chat: initialChat})
+    expect(screen.getByText('旧回复')).toBeInTheDocument()
+    const before = markdownRenderCounter.count
+
+    view.rerender(cloneElement(view.element, {visible: false, chat: updatedChat}))
+    expect(markdownRenderCounter.count).toBe(before)
+    expect(screen.queryByText('后台新增回复')).not.toBeInTheDocument()
+
+    view.rerender(cloneElement(view.element, {visible: true, chat: updatedChat}))
+    expect(screen.getByText('后台新增回复')).toBeInTheDocument()
+    expect(markdownRenderCounter.count).toBeGreaterThan(before)
+  })
+
+  it('重新显示时恢复隐藏前的滚动位置', () => {
+    const view = renderView({
+      view: KeepAliveAgentChatView,
+      chat: chatState([{id: 'u1', kind: 'user', text: '消息'}]),
+    })
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    Object.defineProperty(timeline, 'scrollHeight', {configurable: true, get: () => 1000})
+    Object.defineProperty(timeline, 'clientHeight', {configurable: true, get: () => 100})
+    timeline.scrollTop = 300
+    fireEvent.scroll(timeline)
+
+    view.rerender(cloneElement(view.element, {visible: false}))
+    timeline.scrollTop = 0
+    fireEvent.scroll(timeline)
+    view.rerender(cloneElement(view.element, {visible: true}))
+    expect(timeline.scrollTop).toBe(300)
+  })
+
+  it('隐藏前位于底部时重新显示后跟随最新消息', () => {
+    const firstChat = chatState([{id: 'u1', kind: 'user', text: '消息一'}])
+    const nextChat = chatState([
+      {id: 'u1', kind: 'user', text: '消息一'},
+      {id: 'u2', kind: 'user', text: '隐藏期间新消息'},
+    ])
+    const view = renderView({view: KeepAliveAgentChatView, chat: firstChat})
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    let height = 1000
+    Object.defineProperty(timeline, 'scrollHeight', {configurable: true, get: () => height})
+    Object.defineProperty(timeline, 'clientHeight', {configurable: true, get: () => 100})
+    timeline.scrollTop = 900
+    fireEvent.scroll(timeline)
+
+    view.rerender(cloneElement(view.element, {visible: false, chat: nextChat}))
+    timeline.scrollTop = 0
+    height = 1200
+    view.rerender(cloneElement(view.element, {visible: true, chat: nextChat}))
+    expect(screen.getByText('隐藏期间新消息')).toBeInTheDocument()
+    expect(timeline.scrollTop).toBe(1200)
+  })
+
+  it('切走后保留展开的卡片、输入草稿和附件', async () => {
+    const user = userEvent.setup()
+    const onSelectAttachments = vi.fn().mockResolvedValue([
+      {id: 'att1', name: 'a.txt', path: '/tmp/a.txt', kind: 'file', size: 1, copied: false},
+    ])
+    const view = renderView({
+      view: KeepAliveAgentChatView,
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '思考内容'},
+        {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success', input: {command: 'ls'}},
+      ]),
+      onSelectAttachments,
+    })
+    const expandButton = screen.getByRole('button', {name: /\[思考\]/})
+    fireEvent.click(expandButton)
+    expect(expandButton).toHaveAttribute('aria-expanded', 'true')
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '未发送草稿')
+    await user.click(screen.getByLabelText('添加附件'))
+    expect(await screen.findByLabelText('移除附件 a.txt')).toBeInTheDocument()
+
+    view.rerender(cloneElement(view.element, {visible: false}))
+    expect(screen.getByRole('button', {name: /\[思考\]/})).toHaveAttribute('aria-expanded', 'true')
+    view.rerender(cloneElement(view.element, {visible: true}))
+    expect(screen.getByRole('button', {name: /\[思考\]/})).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByLabelText('代理聊天输入框')).toHaveValue('未发送草稿')
+    expect(screen.getByLabelText('移除附件 a.txt')).toBeInTheDocument()
   })
 })

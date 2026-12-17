@@ -67,6 +67,20 @@ describe('agent open state storage', () => {
     expect(loadAgentOpenState().selected).toBeUndefined()
   })
 
+  it('saves and loads more than 20 open sessions without truncation', () => {
+    const sessions = Array.from({length: 25}, (_, index) => ({
+      taskId: `task-${index}`,
+      agent: 'claude' as const,
+      sessionRef: `ref-${index}`,
+    }))
+    saveAgentOpenState({sessions, selected: {taskId: 'task-24', agent: 'claude', sessionRef: 'ref-24'}})
+
+    const loaded = loadAgentOpenState()
+    expect(loaded.sessions).toHaveLength(25)
+    expect(loaded.sessions).toEqual(sessions)
+    expect(loaded.selected).toEqual({taskId: 'task-24', agent: 'claude', sessionRef: 'ref-24'})
+  })
+
   it('returns an empty state for malformed storage data', () => {
     window.localStorage.setItem('taskai.agent-open-state', '{bad json')
     expect(loadAgentOpenState()).toEqual({sessions: []})

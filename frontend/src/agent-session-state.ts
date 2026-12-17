@@ -1,7 +1,6 @@
 import type {AgentKind} from './types'
 
 const storageKey = 'taskai.agent-open-state'
-const maxOpenSessions = 20
 
 export interface OpenAgentSession {
   taskId: string
@@ -47,9 +46,6 @@ export function loadAgentOpenState(): AgentOpenState {
       }
       seen.add(key)
       sessions.push(session)
-      if (sessions.length >= maxOpenSessions) {
-        break
-      }
     }
     const selected = isSessionSelection(value.selected) && seen.has(sessionKey(value.selected)) ? value.selected : undefined
     return {sessions, selected}
@@ -76,7 +72,7 @@ export function saveAgentOpenState(state: AgentOpenState): void {
       }
       seen.add(key)
       return true
-    }).slice(0, maxOpenSessions)
+    })
     const selected = isSessionSelection(state.selected) && seen.has(sessionKey(state.selected)) ? state.selected : undefined
     store.setItem(storageKey, JSON.stringify({sessions, selected}))
   } catch {

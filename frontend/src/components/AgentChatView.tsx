@@ -15,6 +15,7 @@ import {
   Checkbox as SnapCheckbox,
   Dialog as SnapDialog,
   DialogContent as SnapDialogContent,
+  DialogDescription as SnapDialogDescription,
   DialogFooter as SnapDialogFooter,
   DialogHeader as SnapDialogHeader,
   DialogTitle as SnapDialogTitle,
@@ -73,12 +74,15 @@ export interface AgentChatViewProps {
   onAddNote?(note: TerminalNote): void
   onClearNotes?(): void
   onClearNotesAfterActionChange?(clearAfterAction: boolean): void
+  visible?: boolean
   sideQuestions?: AgentSideQuestionEntry[]
   sideQuestionOpen?: boolean
   onOpenSideQuestion?(): void
   onCloseSideQuestion?(): void
   onAskSideQuestion?(question: string): void
   onConfirmSideQuestion?(entry: AgentSideQuestionEntry): void
+  onDeleteSideQuestion?(entryID: string): void
+  onClearSideQuestions?(): void
   onFork?(prompt: string): void
 }
 
@@ -122,12 +126,15 @@ function AgentChatViewImpl({
   onAddNote = () => {},
   onClearNotes = () => {},
   onClearNotesAfterActionChange = () => {},
+  visible = true,
   sideQuestions = [],
   sideQuestionOpen = false,
   onOpenSideQuestion = () => {},
   onCloseSideQuestion = () => {},
   onAskSideQuestion = () => {},
   onConfirmSideQuestion = () => {},
+  onDeleteSideQuestion = () => {},
+  onClearSideQuestions = () => {},
   onFork = () => {},
 }: AgentChatViewProps) {
   const [showJump, setShowJump] = useState(false)
@@ -138,6 +145,7 @@ function AgentChatViewImpl({
   const lastScrollTopRef = useRef(0)
   const historyRequestRef = useRef(false)
   const [notesPanelOpen, setNotesPanelOpen] = useState(false)
+  const [clearSideQuestionsDialogOpen, setClearSideQuestionsDialogOpen] = useState(false)
   const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
@@ -187,6 +195,24 @@ function AgentChatViewImpl({
     historyRequestRef.current = false
   }, [session.id])
 
+  // 从隐藏恢复显示时恢复滚动位置；之前在底部则继续跟随最新消息。
+  useLayoutEffect(() => {
+    if (!visible) {
+      return
+    }
+    const element = scrollRef.current
+    if (!element) {
+      return
+    }
+    if (atBottomRef.current) {
+      scrollToBottom()
+    } else {
+      const target = lastScrollTopRef.current
+      lastScrollTopRef.current = target
+      element.scrollTop = target
+    }
+  }, [visible])
+
   const sessionTitle = session.alias?.trim() || session.title?.trim() || '新会话'
   const selectedModel = session.models?.find((model) => model.value === session.model || model.resolvedModel === session.model)
   const modelLabel = selectedModel?.displayName || session.model || '默认模型'
@@ -197,6 +223,7 @@ function AgentChatViewImpl({
     const element = scrollRef.current
     if (element) {
       element.scrollTop = element.scrollHeight
+      lastScrollTopRef.current = element.scrollTop
     }
   }
 
@@ -219,7 +246,7 @@ function AgentChatViewImpl({
 
   const handleScroll = () => {
     const element = scrollRef.current
-    if (!element) {
+    if (!element || !visible) {
       return
     }
     const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 48
@@ -500,6 +527,7 @@ function AgentChatViewImpl({
 
       <AgentComposer
         apiRef={composerRef}
+        visible={visible}
         session={session}
         queuedMessages={queuedMessages}
         onSend={onSend}
@@ -544,6 +572,27 @@ function AgentChatViewImpl({
           </SnapDialogFooter>
         </SnapDialogContent>
       </SnapDialog>
+
+      <SnapDialog open={clearSideQuestionsDialogOpen} onOpenChange={setClearSideQuestionsDialogOpen}>
+        <SnapDialogContent className="max-w-md">
+          <SnapDialogHeader>
+            <SnapDialogTitle>清空旁问记录？</SnapDialogTitle>
+            <SnapDialogDescription>确认后将清空当前会话的全部旁问记录（包括等待中的），此操作无法撤销。</SnapDialogDescription>
+          </SnapDialogHeader>
+          <SnapDialogFooter>
+            <SnapButton variant="secondary" onClick={() => setClearSideQuestionsDialogOpen(false)}>取消</SnapButton>
+            <SnapButton
+              variant="danger"
+              onClick={() => {
+                setClearSideQuestionsDialogOpen(false)
+                onClearSideQuestions()
+              }}
+            >
+              清空旁问记录
+            </SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
       </div>
       {sideQuestionOpen && (
         <aside
@@ -553,48 +602,32 @@ function AgentChatViewImpl({
         >
           <div className="flex items-center justify-between gap-2 border-b-2 border-snap-outline px-3 py-2">
             <span className="font-display text-sm font-bold">旁问</span>
-            <IconButton aria-label="关闭旁问面板" title="关闭旁问面板" size="sm" onClick={onCloseSideQuestion}>
-              <X className="h-4 w-4"/>
-            </IconButton>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-label="清空旁问列表"
+                title="清空当前会话的旁问记录"
+                disabled={sideQuestions.length === 0}
+                className="text-xs font-bold text-snap-error disabled:opacity-40"
+                onClick={() => setClearSideQuestionsDialogOpen(true)}
+              >
+                清空
+              </button>
+              <IconButton aria-label="关闭旁问面板" title="关闭旁问面板" size="sm" onClick={onCloseSideQuestion}>
+                <X className="h-4 w-4"/>
+              </IconButton>
+            </div>
           </div>
           <div className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto p-3">
             {sideQuestions.length === 0 ? (
               <p className="text-sm text-snap-muted">使用 /btw 问题 向当前会话旁问，不会写入主对话记录。</p>
             ) : sideQuestions.map((entry) => (
-              <div key={entry.id} className="grid gap-1 rounded-snap border border-snap-outline bg-snap-surface p-2 text-sm" data-testid={`agent-side-question-${entry.id}`}>
-                <div className="whitespace-pre-wrap break-words font-bold text-snap-ink">问：{entry.question}</div>
-                {entry.pending ? (
-                  <div className="text-xs text-snap-muted">正在等待答案…</div>
-                ) : entry.error ? (
-                  <div className="text-xs text-snap-error">{entry.error}</div>
-                ) : (
-                  <div className="whitespace-pre-wrap break-words text-snap-ink">答：{entry.answer}</div>
-                )}
-                {!entry.pending && (
-                  <div className="flex justify-end gap-3">
-                    {entry.answer && (
-                      <button
-                        type="button"
-                        aria-label="复制旁问答案"
-                        title="复制旁问答案"
-                        className="flex items-center gap-1 text-xs font-bold text-snap-cobalt"
-                        onClick={() => void ClipboardSetText(entry.answer ?? '')}
-                      >
-                        <ClipboardCopy className="h-3.5 w-3.5"/>复制
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      aria-label="在后台确认"
-                      title="复制当前对话到新后台会话，使用工具确认这个旁问"
-                      className="text-xs font-bold text-snap-violet"
-                      onClick={() => onConfirmSideQuestion?.(entry)}
-                    >
-                      在后台确认
-                    </button>
-                  </div>
-                )}
-              </div>
+              <SideQuestionItem
+                key={entry.id}
+                entry={entry}
+                onConfirm={onConfirmSideQuestion}
+                onDelete={onDeleteSideQuestion}
+              />
             ))}
           </div>
         </aside>
@@ -632,6 +665,15 @@ export function SelectedAgentChatView(props: AgentChatViewProps) {
   return <AgentChatView {...props} {...handlers} />
 }
 
+/** 隐藏时冻结聊天窗口的 props，避免后台会话事件触发隐藏窗口重渲染；显示时用最新 props 补齐。 */
+export function KeepAliveAgentChatView({visible = true, ...props}: AgentChatViewProps) {
+  const frozenPropsRef = useRef(props)
+  if (visible) {
+    frozenPropsRef.current = props
+  }
+  return <SelectedAgentChatView {...(visible ? props : frozenPropsRef.current)} visible={visible}/>
+}
+
 type AgentComposerHandle = {
   handlePaste(event: React.ClipboardEvent<HTMLElement>): void
   insertText(text: string): void
@@ -639,6 +681,7 @@ type AgentComposerHandle = {
 
 type AgentComposerProps = {
   apiRef: React.MutableRefObject<AgentComposerHandle | null>
+  visible?: boolean
   session: AgentSessionRecord
   queuedMessages: QueuedAgentMessage[]
   onSend(parts: AgentInputPart[], text: string, attachments: AgentAttachment[]): void
@@ -670,6 +713,7 @@ type AgentComposerProps = {
 // 输入区独立组件：输入、附件和命令面板的状态只影响自身，不重渲染消息时间线。
 function AgentComposer({
   apiRef,
+  visible = true,
   session,
   queuedMessages,
   onSend,
@@ -713,7 +757,7 @@ function AgentComposer({
   }, [onAddAttachmentPaths])
 
   useEffect(() => {
-    if (typeof OnFileDrop !== 'function') {
+    if (!visible || typeof OnFileDrop !== 'function') {
       return
     }
     OnFileDrop((_x, _y, paths) => {
@@ -725,7 +769,7 @@ function AgentComposer({
         .catch(() => {})
     }, true)
     return () => OnFileDropOff()
-  }, [])
+  }, [visible])
 
   useEffect(() => {
     setPaletteIndex(0)
@@ -1756,6 +1800,77 @@ const Markdown = memo(function Markdown({text}: {text: string}) {
     </div>
   )
 })
+
+/** 旁问条目：等待答案的条目默认展开，其他条目默认收起，点击标题手动展开或收起。 */
+function SideQuestionItem({entry, onConfirm, onDelete}: {
+  entry: AgentSideQuestionEntry
+  onConfirm(entry: AgentSideQuestionEntry): void
+  onDelete(entryID: string): void
+}) {
+  const [expanded, setExpanded] = useState(entry.pending)
+  return (
+    <div className="rounded-snap border border-snap-outline bg-snap-surface text-sm" data-testid={`agent-side-question-${entry.id}`}>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={`${expanded ? '收起' : '展开'}旁问 ${entry.question}`}
+        className="flex w-full min-w-0 items-start gap-2 p-2 text-left"
+        onClick={() => setExpanded((current) => !current)}
+      >
+        {expanded ? <ChevronDown className="mt-0.5 h-4 w-4 shrink-0"/> : <ChevronRight className="mt-0.5 h-4 w-4 shrink-0"/>}
+        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words font-bold text-snap-ink">问：{entry.question}</span>
+        {entry.pending && <span className="shrink-0 text-xs text-snap-muted">正在回答…</span>}
+      </button>
+      {expanded && (
+        <div className="grid gap-2 border-t border-snap-outline/40 p-2">
+          {entry.pending ? (
+            <div className="text-xs text-snap-muted">正在等待答案…</div>
+          ) : entry.error ? (
+            <div className="text-xs text-snap-error">{entry.error}</div>
+          ) : (
+            <div className="grid min-w-0 gap-1">
+              <span className="text-xs font-bold text-snap-muted">答：</span>
+              <Markdown text={entry.answer ?? ''}/>
+            </div>
+          )}
+          <div className="flex justify-end gap-3">
+            {!entry.pending && entry.answer && (
+              <button
+                type="button"
+                aria-label="复制旁问答案"
+                title="复制旁问答案"
+                className="flex items-center gap-1 text-xs font-bold text-snap-cobalt"
+                onClick={() => void ClipboardSetText(entry.answer ?? '')}
+              >
+                <ClipboardCopy className="h-3.5 w-3.5"/>复制
+              </button>
+            )}
+            {!entry.pending && (
+              <button
+                type="button"
+                aria-label="在后台确认"
+                title="复制当前对话到新后台会话，使用工具确认这个旁问"
+                className="text-xs font-bold text-snap-violet"
+                onClick={() => onConfirm(entry)}
+              >
+                在后台确认
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="删除旁问"
+              title="删除这条旁问"
+              className="text-xs font-bold text-snap-muted hover:text-snap-error"
+              onClick={() => onDelete(entry.id)}
+            >
+              删除
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
 
 /** 流式 Markdown 的最小刷新间隔；按文本长度分档，兼顾流畅度和解析成本。 */
 function streamingMarkdownInterval(length: number): number {
