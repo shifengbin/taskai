@@ -19,10 +19,10 @@ import {
 } from 'lucide-react'
 
 import {defaultTaskColor, defaultTaskMenuItems, realtimeStatusLabel, terminalRealtimeStatus, type AgentKind, type RealtimeStatus, type TaskMenuItem, type TaskRecord, type TaskStatus, type TerminalRecord} from '../types'
-import {agentStatusDotStatus, type AgentSessionRecord, type AgentSessionStatus} from '../agent-chat'
+import type {AgentSessionRecord, AgentSessionStatus} from '../agent-chat'
 import {canDeleteTaskRecord} from '../state'
+import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
 import {TerminalName} from './TerminalName'
-import {TerminalStatusDot} from './TerminalStatusDot'
 import {Checkbox, IconButton, Tabs, TabsList, TabsTrigger, cn} from './ui'
 
 interface TaskMenuState {
@@ -479,7 +479,11 @@ export function TaskTree({
                 </button>
               )}
               {(!isShelvedTask || shelvedExpanded) && (
-                <div data-task-container={task.id}>
+                <div
+                  className="taskai-task-group"
+                  data-task-container={task.id}
+                  style={{['--task-color' as string]: taskColor}}
+                >
               {dropPosition === 'before' && <TaskDropIndicator taskTitle={task.title} position={dropPosition}/>}
               <div
                 className={cn(
@@ -491,6 +495,7 @@ export function TaskTree({
 						data-task-selected={isTaskRowSelected || undefined}
 						data-task-start-feedback={startFeedbackMode}
 						data-task-actions-active={taskMenu?.taskID === task.id || undefined}
+                data-status={task.status === 'running' && !isExpanded ? collapsedStatus.status : undefined}
                 onContextMenu={(event) => requestContextMenu(event, task)}
                 onMouseEnter={(event) => {
                   const bounds = event.currentTarget.getBoundingClientRect()
@@ -525,7 +530,6 @@ export function TaskTree({
                   onPointerUp={completeTaskPointerDrag}
                   onPointerCancel={cancelTaskPointerDrag}
                   style={{
-                    ['--task-color' as string]: taskColor,
                     opacity: draggedTaskID === task.id ? 0.5 : 1,
                     outline: draggedTaskID === task.id ? '2px solid var(--snap-cobalt)' : '2px solid transparent',
                     outlineOffset: -2,
@@ -572,7 +576,16 @@ export function TaskTree({
                   <span className="truncate">{executionLabel}</span>
                 </span>
 						)}
-                {task.status === 'running' && !isExpanded && <TerminalStatusDot status={collapsedStatus.status} label={`任务状态：${collapsedStatus.label}`}/>}
+                {task.status === 'running' && !isExpanded && (
+                  <span
+                    role="status"
+                    aria-label={`任务状态：${collapsedStatus.label}`}
+                    data-status={collapsedStatus.status}
+                    className="sr-only"
+                  >
+                    {collapsedStatus.label}
+                  </span>
+                )}
 						{!selectingTasksForDeletion && (
 						  <div className="taskai-contextual-actions flex shrink-0 items-center gap-1.5" data-testid={`task-row-trailing-actions-${task.id}`}>
 						    {task.status === 'pending' && (
@@ -635,13 +648,16 @@ export function TaskTree({
 						)}
               </div>
               {isExpanded && (childTerminals.length > 0 || childAgentSessions.length > 0 || task.status === 'running') && (
-                <ul className="snap-no-scrollbar m-0 mb-3 flex list-none flex-col p-0 pl-3 pr-2">
-                  {childTerminals.map((terminal) => (
+                <ul className="taskai-task-children snap-no-scrollbar m-0 flex list-none flex-col p-0">
+                  {childTerminals.map((terminal) => {
+                    const terminalStatus = terminalRealtimeStatus(terminal)
+                    return (
                     <li key={terminal.id}>
                       <div
                         role="button"
                         tabIndex={0}
                         aria-pressed={terminal.id === selectedTerminalId}
+                        data-status={terminalStatus}
                         onClick={() => onSelectTerminal(terminal)}
                         onKeyDown={(event) => {
                           if (event.key === 'Enter' || event.key === ' ') {
@@ -650,10 +666,12 @@ export function TaskTree({
                           }
                         }}
 						className={cn(
-						  'taskai-terminal-row taskai-contextual-container flex min-h-[38px] cursor-default items-center gap-2 px-2 py-1 text-sm text-snap-ink',
+						  'taskai-terminal-row taskai-contextual-container flex min-h-[46px] cursor-default items-center gap-2.5 px-2.5 text-sm text-snap-ink',
                         )}
                       >
-                        <Terminal className={cn('h-4 w-4 shrink-0', terminal.state === 'active' ? 'text-snap-cobalt' : 'text-snap-muted')}/>
+                        <span className="taskai-terminal-icon flex h-11 w-11 shrink-0 items-center justify-center" aria-hidden="true">
+                          <Terminal className={cn('h-5 w-5', terminal.state === 'active' ? 'text-snap-cobalt' : 'text-snap-muted')}/>
+                        </span>
                         <div style={{flex: 1, minWidth: 0}}>
                           <TerminalName
                             terminal={terminal}
@@ -663,7 +681,14 @@ export function TaskTree({
                             tooltipPlacement={{side: 'right', align: 'start', sideOffset: 8, avoidCollisions: false}}
                           />
                         </div>
-                        <TerminalStatusDot status={terminalRealtimeStatus(terminal)}/>
+                        <span
+                          role="status"
+                          aria-label={`终端状态：${realtimeStatusLabel[terminalStatus]}`}
+                          data-status={terminalStatus}
+                          className="sr-only"
+                        >
+                          {realtimeStatusLabel[terminalStatus]}
+                        </span>
 						{onCloseTerminal && (
 						  <div className="taskai-contextual-actions flex shrink-0 items-center" data-testid={`task-terminal-actions-${terminal.id}`}>
 						    <IconButton
@@ -681,15 +706,20 @@ export function TaskTree({
 						)}
                       </div>
                     </li>
-                  ))}
+                    )
+                  })}
                   {childAgentSessions.map((session) => {
                     const sessionTitle = session.alias?.trim() || session.title?.trim() || '新会话'
+                    const sessionAvatarMood = agentSessionAvatarMood(session)
+                    const sessionDisplayStatus = agentSessionDisplayStatus(session.status)
+                    const sessionStatusLabel = agentSessionStatusLabel(session.status)
                     return (
                     <li key={session.id}>
                       <div
                         role="button"
                         tabIndex={0}
                         aria-pressed={session.id === selectedAgentSessionId}
+                        data-status={sessionDisplayStatus}
                         onClick={() => onSelectAgentSession?.(session)}
                         onKeyDown={(event) => {
                           if (event.key === 'Enter' || event.key === ' ') {
@@ -698,10 +728,15 @@ export function TaskTree({
                           }
                         }}
                         className={cn(
-                          'taskai-terminal-row taskai-contextual-container flex min-h-[38px] cursor-default items-center gap-2 px-2 py-1 text-sm text-snap-ink',
+                          'taskai-agent-session-row taskai-contextual-container flex min-h-[60px] cursor-default items-center gap-2.5 px-2.5 py-2 text-sm text-snap-ink',
                         )}
                       >
-                        <Bot className={cn('h-4 w-4 shrink-0', session.status === 'working' ? 'text-snap-cobalt' : 'text-snap-muted')}/>
+                        <AgentCompactAvatar
+                          seed={`${session.agent}:${session.id}`}
+                          mood={sessionAvatarMood}
+                          size={44}
+                          className="taskai-agent-session-avatar shrink-0"
+                        />
                         <div style={{flex: 1, minWidth: 0}}>
                           <div className="flex min-w-0 items-center gap-1">
                           {editingAgentSessionID === session.id ? (
@@ -728,7 +763,7 @@ export function TaskTree({
                             />
                           ) : (
                             <span
-                              className="min-w-0 flex-1 truncate text-sm font-bold text-snap-ink"
+                              className="min-w-0 flex-1 truncate text-sm font-bold leading-5 text-snap-ink"
                               title="双击修改会话名称"
                               onDoubleClick={(event) => {
                                 event.stopPropagation()
@@ -740,11 +775,18 @@ export function TaskTree({
                               {sessionTitle}
                             </span>
                           )}
-                          <span className={cn('shrink-0 rounded px-1 text-[10px] font-bold', session.agent === 'codex' ? 'bg-snap-violet/10 text-snap-violet' : 'bg-snap-cobalt/10 text-snap-cobalt')}>{agentSessionLabel(session.agent)}</span>
+                          <span className={cn('shrink-0 rounded px-1 text-xs font-bold leading-4', session.agent === 'codex' ? 'bg-snap-violet/10 text-snap-violet' : 'bg-snap-cobalt/10 text-snap-cobalt')}>{agentSessionLabel(session.agent)}</span>
                           </div>
-                          <span className="block truncate text-xs text-snap-muted">{agentSessionStatusLabel(session.status)}</span>
+                          <span className="taskai-agent-session-status block truncate text-xs leading-4 text-snap-muted">{sessionStatusLabel}</span>
                         </div>
-                        <TerminalStatusDot status={agentStatusDotStatus(session.status)} label={`代理会话状态：${agentSessionStatusLabel(session.status)}`}/>
+                        <span
+                          role="status"
+                          aria-label={`代理会话状态：${sessionStatusLabel}`}
+                          data-status={sessionDisplayStatus}
+                          className="sr-only"
+                        >
+                          {sessionStatusLabel}
+                        </span>
                         {onCloseAgentSession && (
                           <div className="taskai-contextual-actions flex shrink-0 items-center" data-testid={`task-agent-actions-${session.id}`}>
                             <IconButton
@@ -920,6 +962,22 @@ function agentSessionLabel(agent: AgentKind): string {
 	return agent === 'codex' ? 'Codex' : 'Claude'
 }
 
+/** 任务列表中代理会话头像根据会话状态切换表情，与聊天窗口保持同一个 seed。 */
+function agentSessionAvatarMood(session: AgentSessionRecord): AgentCompactAvatarMood {
+	switch (session.status) {
+		case 'working':
+			return 'working'
+		case 'question':
+			return 'waiting'
+		case 'error':
+			return 'failed'
+		case 'unread':
+			return 'happy'
+		default:
+			return session.state === 'starting' ? 'thinking' : 'idle'
+	}
+}
+
 function agentSessionStatusLabel(status: AgentSessionStatus): string {
 	switch (status) {
 		case 'working':
@@ -935,13 +993,31 @@ function agentSessionStatusLabel(status: AgentSessionStatus): string {
 	}
 }
 
+type ItemDisplayStatus = RealtimeStatus | 'waiting'
+
+/** 代理会话子项状态映射：等待回答映射为卡片的 waiting 状态。 */
+function agentSessionDisplayStatus(status: AgentSessionStatus): ItemDisplayStatus {
+	switch (status) {
+		case 'working':
+			return 'working'
+		case 'unread':
+			return 'unread'
+		case 'question':
+			return 'waiting'
+		case 'error':
+			return 'error'
+		default:
+			return 'idle'
+	}
+}
+
 function taskDisplayStatus(
 	realtime: RealtimeStatus | undefined,
 	terminals: TerminalRecord[],
 	sessions: AgentSessionRecord[],
-): {status: RealtimeStatus; label: string} {
-	let best: {status: RealtimeStatus; label: string; priority: number} = {status: 'idle', label: '空闲', priority: 0}
-	const consider = (status: RealtimeStatus, label: string, priority: number) => {
+): {status: ItemDisplayStatus; label: string} {
+	let best: {status: ItemDisplayStatus; label: string; priority: number} = {status: 'idle', label: '空闲', priority: 0}
+	const consider = (status: ItemDisplayStatus, label: string, priority: number) => {
 		if (priority > best.priority) {
 			best = {status, label, priority}
 		}
@@ -955,11 +1031,23 @@ function taskDisplayStatus(
 	}
 	for (const session of sessions) {
 		if (session.status === 'question') {
-			consider('unread', '等待回答', 3)
+			consider('waiting', '等待回答', 3)
 			continue
 		}
-		const status = agentStatusDotStatus(session.status)
-		consider(status, realtimeStatusLabel[status], realtimeStatusPriority(status))
+		const status = agentSessionDisplayStatus(session.status)
+		switch (status) {
+			case 'working':
+				consider(status, realtimeStatusLabel.working, realtimeStatusPriority(status))
+				break
+			case 'unread':
+				consider(status, realtimeStatusLabel.unread, realtimeStatusPriority(status))
+				break
+			case 'error':
+				consider(status, realtimeStatusLabel.error, realtimeStatusPriority(status))
+				break
+			default:
+				consider('idle', realtimeStatusLabel.idle, 0)
+		}
 	}
 	return {status: best.status, label: best.label}
 }

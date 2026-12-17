@@ -7,6 +7,7 @@ import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDr
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {AgentSelectionActions} from './AgentSelectionActions'
+import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
 import {composeQuotedMessage} from '../agent-selection-actions'
 import {usePrefersReducedMotion} from '../motion'
 import {agentSystemNotificationTitle, parseAgentSystemNotification, type AgentSystemNotification} from '../agent-notification'
@@ -227,6 +228,16 @@ function AgentChatViewImpl({
   }, [visible])
 
   const sessionTitle = session.alias?.trim() || session.title?.trim() || '新会话'
+  const agentAvatarSeed = `${session.agent}:${session.id}`
+  const agentAvatarMood: AgentCompactAvatarMood = session.status === 'question'
+    ? 'waiting'
+    : session.state === 'working'
+      ? 'working'
+      : session.state === 'starting'
+        ? 'thinking'
+        : session.state === 'exited' || session.error
+          ? 'failed'
+          : 'idle'
   const selectedModel = session.models?.find((model) => model.value === session.model || model.resolvedModel === session.model)
   const modelLabel = selectedModel?.displayName || session.model || '默认模型'
   const modelSelectionDisabled = session.readOnly || session.state !== 'idle' || (session.models?.length ?? 0) === 0
@@ -450,7 +461,11 @@ function AgentChatViewImpl({
       <div className="relative z-10 flex h-full min-h-0 min-w-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className={cn('agent-compact-header flex items-center gap-2 px-3 py-2', displayStyle === 'compact' ? 'border-b border-snap-outline/60' : 'border-b-2 border-snap-outline')}>
-        <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
+        {displayStyle === 'compact' ? (
+          <AgentCompactAvatar seed={agentAvatarSeed} mood={agentAvatarMood} size={28} className="agent-compact-header-avatar"/>
+        ) : (
+          <Bot className="h-5 w-5 text-snap-cobalt" strokeWidth={2.25}/>
+        )}
         <div className="min-w-0 flex-1">
           <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
           <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}</span>
@@ -589,7 +604,7 @@ function AgentChatViewImpl({
           {entries.map((entry, entryIndex) => {
             if (entry.kind === 'compact-activity') {
               const live = entryIndex === entries.length - 1 && activeAgentSession && session.status !== 'question'
-              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live} durationMs={activityDurations[entry.key]}/>
+              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live} durationMs={activityDurations[entry.key]} avatarSeed={agentAvatarSeed}/>
             }
             if (entry.kind === 'thinking-tools') {
               return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
@@ -606,7 +621,7 @@ function AgentChatViewImpl({
               onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
             />
           })}
-          {showPendingThinking && <CompactAgentActivity key="pending-thinking" steps={[]} live/>}
+          {showPendingThinking && <CompactAgentActivity key="pending-thinking" steps={[]} live avatarSeed={agentAvatarSeed}/>}
         </div>
         {showJump && (
           <button
@@ -1673,7 +1688,7 @@ function formatCompactDuration(ms: number): string {
 }
 
 /** 精简样式的聚合代理活动指示器：执行中显示 openbot 风格活动行和流光文字，完成后显示可展开的步骤摘要。 */
-function CompactAgentActivity({steps, live, durationMs}: {steps: AgentChatItem[]; live: boolean; durationMs?: number}) {
+function CompactAgentActivity({steps, live, durationMs, avatarSeed}: {steps: AgentChatItem[]; live: boolean; durationMs?: number; avatarSeed: string}) {
   const [expanded, setExpanded] = useState(false)
   const runningTool = [...steps].reverse().find((step) => step.kind === 'tool' && step.status === 'running')
   const failedCount = steps.filter((step) => step.kind === 'tool' && step.status === 'error').length
@@ -1707,7 +1722,7 @@ function CompactAgentActivity({steps, live, durationMs}: {steps: AgentChatItem[]
     return (
       <div className="agent-compact-activity" data-live="" data-testid={testId}>
         <div className="agent-compact-activity-content" role="status" aria-label={summary}>
-          <span className="agent-compact-activity-avatar" aria-hidden="true"><Bot/></span>
+          <AgentCompactAvatar seed={avatarSeed} mood="thinking" size={36} className="agent-compact-activity-avatar"/>
           <span className="agent-compact-activity-label">
             {summary}
             <ActivityShine text={summary}/>
@@ -1720,7 +1735,7 @@ function CompactAgentActivity({steps, live, durationMs}: {steps: AgentChatItem[]
     return (
       <div className="agent-compact-activity" data-live="" data-open={expanded ? '' : undefined} data-testid={testId}>
         <div className="agent-compact-activity-content">
-          <span className="agent-compact-activity-avatar" aria-hidden="true"><Bot/></span>
+          <AgentCompactAvatar seed={avatarSeed} mood={runningTool || latestTool ? 'working' : 'thinking'} size={36} className="agent-compact-activity-avatar"/>
           <button
             type="button"
             aria-expanded={expanded}

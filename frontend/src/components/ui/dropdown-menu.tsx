@@ -19,7 +19,7 @@ const DropdownMenuContent = forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        'z-50 min-w-[10rem] overflow-hidden p-1',
+        'z-50 min-w-[10rem] max-h-[var(--radix-dropdown-menu-content-available-height,70vh)] overflow-x-hidden overflow-y-auto overscroll-contain p-1',
         'border border-snap-outline rounded-snap bg-snap-overlay text-snap-ink shadow-snap-lg backdrop-blur-md',
         'data-[state=open]:animate-in data-[state=closed]:animate-out',
         'data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0',

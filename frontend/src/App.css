@@ -54,8 +54,25 @@ html, body, #root {
   background-color: transparent;
 }
 
+/* 任务组：任务行与子项共同归属，左侧任务色连接线标明从属关系。 */
+.taskai-task-group {
+  position: relative;
+  margin-bottom: 10px;
+}
+
+.taskai-task-children {
+  position: relative;
+  margin: 0 8px 6px 20px;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid color-mix(in srgb, var(--task-color) 45%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 /* 任务卡：Nebula 的细边框、任务色内嵌标记和透明表面。 */
 .taskai-task-row {
+  position: relative;
   margin: 4px 8px 6px;
   isolation: isolate;
   overflow: hidden;
@@ -66,14 +83,10 @@ html, body, #root {
   transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease, background-color 160ms ease;
 }
 
-.taskai-task-row[data-task-selected="true"] {
-  border-color: var(--snap-cobalt);
-  box-shadow: inset 3px 0 0 var(--task-color), 0 0 20px -14px var(--snap-cobalt);
-  background-color: color-mix(in srgb, var(--snap-cobalt) 10%, var(--snap-surface));
-}
-
-.taskai-terminal-row {
-  margin: 4px 10px;
+.taskai-terminal-row,
+.taskai-agent-session-row {
+  position: relative;
+  margin: 0;
   border: 1px solid var(--snap-outline);
   border-radius: 8px;
   box-shadow: none;
@@ -81,9 +94,136 @@ html, body, #root {
   transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease, background-color 160ms ease;
 }
 
-.taskai-terminal-row[aria-pressed="true"] {
+.taskai-terminal-row {
+  min-height: 46px;
+}
+
+.taskai-agent-session-row {
+  min-height: 60px;
+}
+
+.taskai-terminal-icon {
+  display: inline-flex;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  align-items: center;
+  justify-content: center;
+}
+
+.taskai-agent-session-avatar {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+}
+
+/* 卡片状态：用背景色、边框色和光晕替代状态圆点。 */
+.taskai-terminal-row[data-status],
+.taskai-agent-session-row[data-status] {
+  --item-status-color: var(--snap-outline);
+  --item-status-glow: transparent;
+  border-color: var(--item-status-color);
+}
+
+.taskai-task-row[data-status] {
+  --item-status-color: transparent;
+  --item-status-glow: transparent;
+  border-color: var(--item-status-color);
+}
+
+.taskai-terminal-row[data-status="working"],
+.taskai-agent-session-row[data-status="working"],
+.taskai-task-row[data-status="working"] {
+  --item-status-color: var(--snap-cobalt);
+  --item-status-glow: color-mix(in srgb, var(--snap-cobalt) 55%, transparent);
+  background-color: color-mix(in srgb, var(--snap-cobalt) 12%, var(--snap-surface-2));
+}
+
+.taskai-terminal-row[data-status="unread"],
+.taskai-agent-session-row[data-status="unread"],
+.taskai-task-row[data-status="unread"] {
+  --item-status-color: var(--snap-violet);
+  --item-status-glow: color-mix(in srgb, var(--snap-violet) 55%, transparent);
+  background-color: color-mix(in srgb, var(--snap-violet) 12%, var(--snap-surface-2));
+}
+
+.taskai-terminal-row[data-status="waiting"],
+.taskai-agent-session-row[data-status="waiting"],
+.taskai-task-row[data-status="waiting"] {
+  --item-status-color: var(--snap-amber);
+  --item-status-glow: color-mix(in srgb, var(--snap-amber) 50%, transparent);
+  background-color: color-mix(in srgb, var(--snap-amber) 10%, var(--snap-surface-2));
+}
+
+.taskai-terminal-row[data-status="error"],
+.taskai-agent-session-row[data-status="error"],
+.taskai-task-row[data-status="error"] {
+  --item-status-color: var(--snap-error);
+  --item-status-glow: color-mix(in srgb, var(--snap-error) 45%, transparent);
+  background-color: color-mix(in srgb, var(--snap-error) 12%, var(--snap-surface-2));
+}
+
+.taskai-terminal-row[data-status="working"]::before,
+.taskai-agent-session-row[data-status="working"]::before,
+.taskai-task-row[data-status="working"]::before,
+.taskai-terminal-row[data-status="waiting"]::before,
+.taskai-agent-session-row[data-status="waiting"]::before,
+.taskai-task-row[data-status="waiting"]::before {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--item-status-color), inset 0 0 16px -4px var(--item-status-glow);
+  content: '';
+  pointer-events: none;
+  opacity: 0.6;
+  animation: taskai-status-breathe 2.4s ease-in-out infinite;
+}
+
+.taskai-terminal-row[data-status="unread"]::before,
+.taskai-agent-session-row[data-status="unread"]::before,
+.taskai-task-row[data-status="unread"]::before {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 16px -2px var(--item-status-glow), inset 0 0 12px -4px var(--item-status-glow);
+  content: '';
+  pointer-events: none;
+}
+
+.taskai-terminal-row[data-status="error"]::before,
+.taskai-agent-session-row[data-status="error"]::before,
+.taskai-task-row[data-status="error"]::before {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--item-status-color);
+  content: '';
+  pointer-events: none;
+}
+
+@keyframes taskai-status-breathe {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.taskai-task-row[data-task-selected="true"] {
+  border-color: var(--snap-cobalt);
+  box-shadow: inset 3px 0 0 var(--task-color), 0 0 20px -14px var(--snap-cobalt);
+}
+
+.taskai-task-row[data-task-selected="true"]:not([data-status]),
+.taskai-task-row[data-task-selected="true"][data-status="idle"] {
+  background-color: color-mix(in srgb, var(--snap-cobalt) 10%, var(--snap-surface));
+}
+
+.taskai-terminal-row[aria-pressed="true"],
+.taskai-agent-session-row[aria-pressed="true"] {
   border-color: var(--snap-cobalt);
   box-shadow: 0 0 18px -14px var(--snap-cobalt);
+}
+
+.taskai-terminal-row[aria-pressed="true"][data-status="idle"],
+.taskai-agent-session-row[aria-pressed="true"][data-status="idle"] {
   background-color: color-mix(in srgb, var(--snap-cobalt) 10%, var(--snap-surface-2));
 }
 
@@ -102,13 +242,15 @@ html, body, #root {
     box-shadow: inset 3px 0 0 var(--task-color), 0 0 22px -13px var(--snap-cobalt);
   }
 
-  .taskai-terminal-row:hover {
+  .taskai-terminal-row:hover,
+  .taskai-agent-session-row:hover {
     transform: translate(-1px, -1px);
     border-color: var(--snap-outline);
     box-shadow: 0 0 18px -14px var(--snap-cobalt);
   }
 
-  .taskai-terminal-row[aria-pressed="true"]:hover {
+  .taskai-terminal-row[aria-pressed="true"]:hover,
+  .taskai-agent-session-row[aria-pressed="true"]:hover {
     box-shadow: 0 0 22px -13px var(--snap-cobalt);
   }
 
@@ -160,8 +302,16 @@ html, body, #root {
 .taskai-app svg { stroke-width: 1.8; }
 
 @media (prefers-reduced-motion: reduce) {
+  .taskai-terminal-row[data-status]::before,
+  .taskai-agent-session-row[data-status]::before,
+  .taskai-task-row[data-status]::before {
+    animation: none;
+    opacity: 1;
+  }
+
   .taskai-task-row:hover,
-  .taskai-terminal-row:hover {
+  .taskai-terminal-row:hover,
+  .taskai-agent-session-row:hover {
     transform: none;
   }
 

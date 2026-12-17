@@ -6,12 +6,13 @@
 
 .taskai-agent-chat[data-display-style="compact"] {
   --compact-bg-canvas: #f5f5f6;
-  --compact-composer-bg: rgba(255, 255, 255, 0.78);
-  --compact-agent-bubble-bg: rgba(255, 255, 255, 0.78);
-  --compact-bg-surface: #ffffff;
-  --compact-bg-surface-raised: #fcfcfc;
-  --compact-bg-control: #ffffff;
-  --compact-bg-control-hover: #f0f0f2;
+  --compact-composer-bg: rgba(255, 255, 255, 0.62);
+  --compact-agent-bubble-bg: rgba(255, 255, 255, 0.62);
+  --compact-bg-surface: rgba(255, 255, 255, 0.72);
+  --compact-bg-surface-raised: rgba(252, 252, 252, 0.66);
+  --compact-bg-control: rgba(255, 255, 255, 0.68);
+  --compact-bg-control-hover: rgba(240, 240, 242, 0.72);
+  --compact-inset-bg: rgba(20, 20, 20, 0.05);
   --compact-border: rgba(20, 20, 20, 0.07);
   --compact-border-strong: rgba(20, 20, 20, 0.1);
   --compact-hover: rgba(20, 20, 20, 0.05);
@@ -40,12 +41,13 @@
 
 .dark .taskai-agent-chat[data-display-style="compact"] {
   --compact-bg-canvas: #1a1a1a;
-  --compact-composer-bg: rgba(33, 33, 33, 0.78);
-  --compact-agent-bubble-bg: rgba(33, 33, 33, 0.78);
-  --compact-bg-surface: #212121;
-  --compact-bg-surface-raised: #242424;
-  --compact-bg-control: #212121;
-  --compact-bg-control-hover: #2a2a2a;
+  --compact-composer-bg: rgba(33, 33, 33, 0.62);
+  --compact-agent-bubble-bg: rgba(33, 33, 33, 0.62);
+  --compact-bg-surface: rgba(33, 33, 33, 0.68);
+  --compact-bg-surface-raised: rgba(36, 36, 36, 0.64);
+  --compact-bg-control: rgba(33, 33, 33, 0.64);
+  --compact-bg-control-hover: rgba(42, 42, 42, 0.68);
+  --compact-inset-bg: rgba(255, 255, 255, 0.07);
   --compact-border: rgba(255, 255, 255, 0.05);
   --compact-border-strong: rgba(255, 255, 255, 0.09);
   --compact-hover: rgba(255, 255, 255, 0.06);
@@ -78,15 +80,10 @@
   padding: 10px 16px;
 }
 
-.taskai-agent-chat[data-display-style="compact"] .agent-compact-header > svg {
-  box-sizing: border-box;
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-header .agent-compact-header-avatar {
   width: 28px;
   height: 28px;
   flex: 0 0 auto;
-  padding: 6px;
-  border-radius: 9px;
-  background: var(--compact-accent-soft);
-  color: var(--compact-accent-text);
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-header .font-display {
@@ -168,7 +165,10 @@
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble--user {
   max-width: min(92%, 800px);
+  border-color: color-mix(in srgb, var(--compact-accent) 16%, transparent);
   background: var(--compact-accent-soft);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble--user .agent-markdown p,
@@ -184,9 +184,10 @@
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble--agent {
+  border-color: var(--compact-border);
   background: var(--compact-agent-bubble-bg);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble .agent-markdown {
@@ -215,7 +216,7 @@
 .taskai-agent-chat[data-display-style="compact"] .agent-markdown code {
   border: 1px solid var(--compact-border);
   border-radius: 5px;
-  background: var(--compact-bg-canvas);
+  background: var(--compact-inset-bg);
   color: var(--compact-text-primary);
 }
 
@@ -228,7 +229,7 @@
 .taskai-agent-chat[data-display-style="compact"] .agent-code-block pre {
   border: 1px solid var(--compact-border);
   border-radius: 12px;
-  background: var(--compact-bg-canvas);
+  background: var(--compact-inset-bg);
   padding: 10px 12px;
   font-size: 0.78rem;
 }
@@ -263,19 +264,11 @@
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-avatar {
   display: inline-flex;
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  border-radius: 10px;
-  background: var(--compact-accent-soft);
-  color: var(--compact-accent-text);
-}
-
-.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-avatar svg {
-  width: 18px;
-  height: 18px;
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-toggle {
@@ -601,7 +594,7 @@
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-card pre {
   border: 1px solid var(--compact-border);
   border-radius: 8px;
-  background: var(--compact-bg-canvas);
+  background: var(--compact-inset-bg);
   padding: 8px;
 }
 
@@ -684,7 +677,7 @@
 .taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-approval-"] pre {
   border: 1px solid var(--compact-border);
   border-radius: 10px;
-  background: var(--compact-bg-canvas);
+  background: var(--compact-inset-bg);
   padding: 8px 10px;
   font-size: 12px;
 }
@@ -792,8 +785,8 @@
   border: 1px solid var(--compact-border-strong);
   border-radius: var(--compact-radius-card);
   background: var(--compact-composer-bg);
-  -webkit-backdrop-filter: blur(12px);
-  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
   padding: 10px;
   box-shadow: none;
 }
@@ -995,6 +988,24 @@
   background: transparent;
 }
 
+/* 聊天卡片、弹层和浮层使用轻微透明表面，让动态背景透出来同时保持可读。 */
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-error-card,
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-jump,
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-quote-card,
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-attachment-"] {
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+.taskai-agent-chat [data-testid="agent-system-notification"],
+.taskai-agent-chat [data-testid^="agent-approval-"],
+.taskai-agent-chat [data-testid^="agent-question-"],
+.taskai-agent-chat [data-testid="agent-side-question-panel"],
+.taskai-agent-chat [data-testid="agent-command-palette"] {
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .taskai-agent-chat[data-display-style="compact"] .agent-activity-shine {
     display: none;
@@ -1011,7 +1022,7 @@
 
 .agent-selection-actions-layer,
 .agent-selection-highlight-layer {
-  --selection-bg-surface: #fcfcfc;
+  --selection-bg-surface: rgba(252, 252, 252, 0.7);
   --selection-border: rgba(20, 20, 20, 0.1);
   --selection-text-primary: #141414;
   --selection-text-secondary: #3a3a3c;
@@ -1025,7 +1036,7 @@
 
 .dark .agent-selection-actions-layer,
 .dark .agent-selection-highlight-layer {
-  --selection-bg-surface: #242424;
+  --selection-bg-surface: rgba(36, 36, 36, 0.66);
   --selection-border: rgba(255, 255, 255, 0.1);
   --selection-text-primary: #ffffff;
   --selection-text-secondary: #dcdcdc;

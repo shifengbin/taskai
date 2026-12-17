@@ -1,13 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
-  <!-- 快门波普 (Snap) brand mark: solid coral block + thick ink outline + white camera aperture (快门/shutter). -->
-  <rect x="44" y="44" width="936" height="936" rx="150" fill="#FF5A4E" stroke="#10212B" stroke-width="88"/>
-  <g stroke="#FFFFFF" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round" transform="translate(512 512) scale(31) translate(-12 -12)">
-    <circle cx="12" cy="12" r="10"/>
-    <line x1="14.31" y1="8" x2="20.05" y2="17.94"/>
-    <line x1="9.69" y1="8" x2="21.17" y2="14.29"/>
-    <line x1="7.38" y1="12" x2="13.12" y2="2.06"/>
-    <line x1="9.69" y1="16" x2="3.95" y2="6.06"/>
-    <line x1="14.31" y1="16" x2="2.83" y2="9.7"/>
-    <line x1="16.62" y1="12" x2="10.88" y2="21.94"/>
+  <!-- 任务工作台标记：与精简模式代理头像一致的柔和圆角机器人脸 -->
+  <defs>
+    <linearGradient id="taskai-mark-bg" x1="150" y1="90" x2="880" y2="940" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2DE2E6"/>
+      <stop offset="1" stop-color="#0B8FD8"/>
+    </linearGradient>
+    <clipPath id="taskai-mark-shape">
+      <rect x="52" y="52" width="920" height="920" rx="270"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#taskai-mark-shape)">
+    <rect x="52" y="52" width="920" height="920" rx="270" fill="url(#taskai-mark-bg)"/>
+    <ellipse cx="338" cy="266" rx="242" ry="138" transform="rotate(-18 338 266)" fill="#FFFFFF" opacity="0.18"/>
+    <ellipse cx="512" cy="1010" rx="520" ry="258" fill="#0B2B4A" opacity="0.08"/>
+    <ellipse cx="378" cy="470" rx="62" ry="82" fill="#0E1730"/>
+    <ellipse cx="646" cy="470" rx="62" ry="82" fill="#0E1730"/>
+    <circle cx="400" cy="436" r="18" fill="#FFFFFF" opacity="0.85"/>
+    <circle cx="668" cy="436" r="18" fill="#FFFFFF" opacity="0.85"/>
+    <path d="M416 650Q512 730 608 650" stroke="#0E1730" stroke-width="42" stroke-linecap="round" fill="none"/>
+    <ellipse cx="270" cy="612" rx="64" ry="34" fill="#FF6B8A" opacity="0.24"/>
+    <ellipse cx="754" cy="612" rx="64" ry="34" fill="#FF6B8A" opacity="0.24"/>
   </g>
 </svg>

@@ -1,11 +1,14 @@
 import {cloneElement, useState, type ComponentType} from 'react'
 import {act, cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import {readFileSync} from 'node:fs'
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
 import {AgentChatView, KeepAliveAgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatDisplayStyle} from '../types'
+
+const compactStyles = readFileSync('src/compact-chat.css', 'utf8')
 
 const runtime = vi.hoisted(() => ({
   ClipboardGetText: vi.fn().mockResolvedValue(''),
@@ -374,6 +377,12 @@ describe('AgentChatView', () => {
     expect(screen.queryByRole('button', {name: /对话备注/})).not.toBeInTheDocument()
     expect(screen.queryByRole('button', {name: '复制会话 ID'})).not.toBeInTheDocument()
     expect(screen.queryByRole('button', {name: '更多'})).not.toBeInTheDocument()
+    const headerAvatar = document.querySelector('.agent-compact-header .agent-compact-header-avatar')
+    expect(headerAvatar).toBeInTheDocument()
+    expect(headerAvatar).toHaveStyle({width: '28px', height: '28px'})
+    expect(compactStyles).toContain('.taskai-agent-chat[data-display-style="compact"] .agent-compact-header .agent-compact-header-avatar {')
+    expect(compactStyles).toContain('width: 28px;')
+    expect(compactStyles).toContain('height: 28px;')
 
     const bubble = screen.getByText('你好').closest('[data-selection-message-id]')!
     expect(bubble.className).toContain('agent-compact-bubble--user')
@@ -384,6 +393,17 @@ describe('AgentChatView', () => {
     const agentBubble = within(agentMessage).getByText('回复').closest('.agent-compact-bubble--agent')
     expect(agentBubble).not.toBeNull()
     expect(agentBubble).toHaveAttribute('data-selection-message-id', 'a1')
+  })
+
+  it('uses translucent glass surfaces for chat bubbles, cards and popovers', () => {
+    expect(compactStyles).toContain('--compact-composer-bg: rgba(255, 255, 255, 0.62);')
+    expect(compactStyles).toContain('--compact-agent-bubble-bg: rgba(255, 255, 255, 0.62);')
+    expect(compactStyles).toContain('--compact-bg-surface: rgba(255, 255, 255, 0.72);')
+    expect(compactStyles).toContain('--compact-bg-surface-raised: rgba(252, 252, 252, 0.66);')
+    expect(compactStyles).toContain('--selection-bg-surface: rgba(252, 252, 252, 0.7);')
+    expect(compactStyles).toContain('--compact-bg-surface: rgba(33, 33, 33, 0.68);')
+    expect(compactStyles).toContain('backdrop-filter: blur(14px);')
+    expect(compactStyles).toContain('.taskai-agent-chat [data-testid^="agent-approval-"]')
   })
 
   it('does not show the note button when selecting text in compact style', async () => {
@@ -692,6 +712,10 @@ describe('AgentChatView', () => {
     expect(pending).toBeInTheDocument()
     expect(screen.getByRole('status', {name: '思考中…'})).toBeInTheDocument()
     expect(pending.querySelector('.agent-activity-shine')).toBeInTheDocument()
+    expect(pending.querySelector('.agent-compact-activity-avatar')).toHaveStyle({width: '36px', height: '36px'})
+    expect(compactStyles).toContain('.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-avatar {')
+    expect(compactStyles).toContain('width: 36px;')
+    expect(compactStyles).toContain('height: 36px;')
     expect(screen.queryByTestId('agent-working-status')).not.toBeInTheDocument()
 
     cleanup()
@@ -734,7 +758,9 @@ describe('AgentChatView', () => {
     expect(toggle.querySelector('.agent-activity-shine')).toBeInTheDocument()
     const activity = screen.getByTestId('agent-compact-activity-r1')
     expect(activity).toHaveAttribute('data-live', '')
-    expect(activity.querySelector('.agent-compact-activity-avatar')).toBeInTheDocument()
+    const activityAvatar = activity.querySelector('.agent-compact-activity-avatar.agent-svg-avatar--working')
+    expect(activityAvatar).toBeInTheDocument()
+    expect(activityAvatar).toHaveStyle({width: '36px', height: '36px'})
 
     cleanup()
     renderView({
@@ -1656,6 +1682,22 @@ describe('AgentChatView', () => {
     expect(screen.getByRole('menuitemradio', {name: 'Model A'})).toHaveAttribute('aria-checked', 'true')
     await user.click(screen.getByRole('menuitemradio', {name: 'Model B'}))
     expect(onSetModel).toHaveBeenCalledWith('model-b')
+  })
+
+  it('keeps a long model list scrollable and selects models near the bottom', async () => {
+    const user = userEvent.setup()
+    const onSetModel = vi.fn()
+    const models = Array.from({length: 30}, (_, index) => ({
+      value: `model-${index}`,
+      displayName: `Model ${index}`,
+    }))
+    renderView({session: session({model: 'model-0', models}), onSetModel})
+    await user.click(screen.getByRole('button', {name: '切换模型'}))
+    const menu = screen.getByRole('menu')
+    expect(menu.className).toContain('overflow-y-auto')
+    expect(menu.className).toContain('max-h-[var(--radix-dropdown-menu-content-available-height,70vh)]')
+    await user.click(screen.getByRole('menuitemradio', {name: 'Model 29'}))
+    expect(onSetModel).toHaveBeenCalledWith('model-29')
   })
 
   it('matches the resolved model name in the header', () => {

@@ -594,7 +594,7 @@ describe('TaskTree', () => {
     expect(screen.queryByText('终端 2')).not.toBeInTheDocument()
   })
 
-  it('空闲终端以状态点表示状态，不显示状态文字', () => {
+  it('空闲终端用卡片状态和无障碍文本表示状态，不显示可见状态圆点', () => {
     render(
       <TaskTree
         tasks={[runningTask]}
@@ -616,8 +616,13 @@ describe('TaskTree', () => {
     if (!(terminalItem instanceof HTMLElement)) {
       throw new Error('未找到终端条目')
     }
-    expect(within(terminalItem).getByRole('status', {name: '终端状态：空闲'})).toBeInTheDocument()
-    expect(within(terminalItem).queryByText('空闲', {exact: true})).not.toBeInTheDocument()
+    const status = within(terminalItem).getByRole('status', {name: '终端状态：空闲'})
+    expect(terminalItem).toHaveAttribute('data-status', 'idle')
+    expect(status).toHaveAttribute('data-status', 'idle')
+    expect(status).toHaveClass('sr-only')
+    expect(status).toHaveTextContent('空闲')
+    expect(terminalItem.querySelector('.snap-status-pulse-ring')).toBeNull()
+    expect(terminalItem.querySelector('.rounded-full')).toBeNull()
   })
 
   it('为当前选中的任务提供 Nebula 选择态标记而不改变卡片结构', () => {
@@ -677,7 +682,9 @@ describe('TaskTree', () => {
     if (!(row instanceof HTMLElement)) {
       throw new Error('未找到任务行')
     }
-    expect(row).toHaveStyle({'--task-color': '#2563eb'})
+    const group = row.closest('[data-task-container]')
+    expect(group).toHaveClass('taskai-task-group')
+    expect(group).toHaveStyle({'--task-color': '#2563eb'})
     expect(appStyles).toContain('.taskai-task-row {')
     expect(appStyles).toContain('border: 1px solid transparent;')
     expect(appStyles).toContain('border-radius: 10px;')
@@ -686,6 +693,138 @@ describe('TaskTree', () => {
     expect(appStyles).not.toContain('box-shadow: 3px 3px 0 var(--snap-outline)')
     expect(appStyles).toContain('.taskai-task-row:hover')
     expect(appStyles).toContain('border-color: var(--snap-outline);')
+  })
+
+  it('将任务行和子项放在同一任务组，折叠时收起整组子项', () => {
+    const secondTask: TaskRecord = {...runningTask, id: 'task-2', title: '补充发布说明', color: '#16a34a'}
+    const terminalOne: TerminalRecord = {...terminal, id: 'terminal-1', taskId: 'task-1', title: '终端一'}
+    const terminalTwo: TerminalRecord = {...terminal, id: 'terminal-2', taskId: 'task-2', title: '终端二'}
+    const props = {
+      tasks: [runningTask, secondTask],
+      terminals: [terminalOne, terminalTwo],
+      selectedTerminalId: undefined,
+      onSelectTask: vi.fn(),
+      onSelectTerminal: vi.fn(),
+      onCreateTerminal: vi.fn(),
+      onEditTask: vi.fn(),
+      onOpenTaskFolder: vi.fn(),
+      onStartTask: vi.fn(),
+      onFinishTask: vi.fn(),
+      activeStatus: 'running' as const,
+      onChangeStatus: vi.fn(),
+    }
+    const {container, rerender} = render(<TaskTree {...props}/>)
+
+    const groups = container.querySelectorAll('[data-task-container]')
+    expect(groups).toHaveLength(2)
+    groups.forEach((group) => expect(group).toHaveClass('taskai-task-group'))
+    const firstGroup = screen.getByText('整理发布说明').closest('[data-task-container]')
+    const secondGroup = screen.getByText('补充发布说明').closest('[data-task-container]')
+    expect(firstGroup).toBe(groups[0])
+    expect(secondGroup).toBe(groups[1])
+    expect(firstGroup).toHaveStyle({'--task-color': runningTask.color})
+    expect(secondGroup).toHaveStyle({'--task-color': secondTask.color})
+    expect(firstGroup?.querySelector('ul.taskai-task-children')).toBeInTheDocument()
+    expect(secondGroup?.querySelector('ul.taskai-task-children')).toBeInTheDocument()
+    expect(within(firstGroup as HTMLElement).getByText('终端一')).toBeInTheDocument()
+    expect(within(secondGroup as HTMLElement).getByText('终端二')).toBeInTheDocument()
+    expect(appStyles).toContain('.taskai-task-group')
+    expect(appStyles).toContain('.taskai-task-children')
+    expect(appStyles).toContain('border-left: 2px solid color-mix(in srgb, var(--task-color) 45%, transparent);')
+
+    rerender(<TaskTree {...props} expandedTasks={{'task-1': false}}/>)
+    expect(screen.queryByText('终端一')).not.toBeInTheDocument()
+    expect(screen.getByText('终端二')).toBeInTheDocument()
+    const collapsedGroup = screen.getByText('整理发布说明').closest('[data-task-container]')
+    expect(collapsedGroup?.querySelector('ul.taskai-task-children')).toBeNull()
+  })
+
+  it('子项和折叠任务按状态映射 data-status 并保留隐藏状态文本', () => {
+    const terminals: TerminalRecord[] = [
+      {...terminal, id: 'terminal-idle', title: '空闲终端'},
+      {...terminal, id: 'terminal-working', title: '工作中终端', realtimeStatus: 'working'},
+      {...terminal, id: 'terminal-unread', title: '未读终端', realtimeStatus: 'unread'},
+      {...terminal, id: 'terminal-error', title: '异常终端', state: 'exited'},
+    ]
+    const sessions = [
+      {id: 'session-idle', taskId: 'task-1', agent: 'claude' as const, state: 'idle' as const, mode: 'bypass' as const, status: 'idle' as const, title: '空闲会话'},
+      {id: 'session-working', taskId: 'task-1', agent: 'claude' as const, state: 'working' as const, mode: 'bypass' as const, status: 'working' as const, title: '工作中会话'},
+      {id: 'session-unread', taskId: 'task-1', agent: 'codex' as const, state: 'idle' as const, mode: 'bypass' as const, status: 'unread' as const, title: '未读会话'},
+      {id: 'session-question', taskId: 'task-1', agent: 'codex' as const, state: 'working' as const, mode: 'bypass' as const, status: 'question' as const, title: '等待会话'},
+      {id: 'session-error', taskId: 'task-1', agent: 'codex' as const, state: 'idle' as const, mode: 'bypass' as const, status: 'error' as const, title: '异常会话'},
+    ]
+    render(
+      <TaskTree
+        tasks={[runningTask]}
+        terminals={terminals}
+        agentSessions={sessions}
+        selectedTerminalId={undefined}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+      />,
+    )
+
+    const expectations: Array<[string, string, string, string]> = [
+      ['空闲终端', 'idle', '终端状态：空闲', '空闲'],
+      ['工作中终端', 'working', '终端状态：工作中', '工作中'],
+      ['未读终端', 'unread', '终端状态：未读', '未读'],
+      ['异常终端', 'error', '终端状态：异常', '异常'],
+      ['空闲会话', 'idle', '代理会话状态：空闲', '空闲'],
+      ['工作中会话', 'working', '代理会话状态：正在执行', '正在执行'],
+      ['未读会话', 'unread', '代理会话状态：有未读回复', '有未读回复'],
+      ['等待会话', 'waiting', '代理会话状态：等待回答', '等待回答'],
+      ['异常会话', 'error', '代理会话状态：异常', '异常'],
+    ]
+    for (const [title, expectedStatus, accessibleName, label] of expectations) {
+      const row = screen.getByText(title).closest('[role="button"]')
+      if (!(row instanceof HTMLElement)) {
+        throw new Error(`未找到条目 ${title}`)
+      }
+      const status = within(row).getByRole('status', {name: accessibleName})
+      expect(row).toHaveAttribute('data-status', expectedStatus)
+      expect(status).toHaveAttribute('data-status', expectedStatus)
+      expect(status).toHaveClass('sr-only')
+      expect(status).toHaveTextContent(label)
+      expect(row.querySelector('.rounded-full')).toBeNull()
+      expect(row.querySelector('.snap-status-pulse-ring')).toBeNull()
+    }
+  })
+
+  it('折叠任务行展示聚合异常状态并隐藏状态圆点', () => {
+    render(
+      <TaskTree
+        tasks={[{...runningTask, realtimeStatus: 'error'}]}
+        terminals={[]}
+        selectedTerminalId={undefined}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+        expandedTasks={{'task-1': false}}
+      />,
+    )
+    const row = screen.getByText('整理发布说明').closest('[data-task-id]')
+    if (!(row instanceof HTMLElement)) {
+      throw new Error('未找到任务行')
+    }
+    const status = screen.getByRole('status', {name: '任务状态：异常'})
+    expect(row).toHaveAttribute('data-status', 'error')
+    expect(status).toHaveAttribute('data-status', 'error')
+    expect(status).toHaveClass('sr-only')
+    expect(status).toHaveTextContent('异常')
+    expect(row.querySelector('.rounded-full')).toBeNull()
   })
 
   it('将顶层任务项固定为 60px 高的两行 Nebula 排版', () => {
@@ -799,19 +938,40 @@ describe('TaskTree', () => {
     const terminalItem = screen.getByText('终端').closest('[role="button"]')
     expect(terminalItem).toHaveClass('taskai-terminal-row')
     expect(terminalItem).toHaveAttribute('aria-pressed', 'true')
-    expect(appStyles).toContain('.taskai-terminal-row {')
+    expect(terminalItem).toHaveAttribute('data-status', 'idle')
+    expect(appStyles).toContain('.taskai-terminal-row,')
+    expect(appStyles).toContain('.taskai-agent-session-row {')
     expect(appStyles).toContain('border-radius: 8px;')
     expect(appStyles).toContain('background-color: var(--snap-surface-2);')
     expect(appStyles).toContain('.taskai-terminal-row:hover')
     expect(appStyles).toContain('.taskai-terminal-row[aria-pressed="true"]')
     expect(appStyles).toContain('border-color: var(--snap-cobalt);')
+    expect(appStyles).toContain('.taskai-terminal-icon {')
+    expect(appStyles).toContain('width: 44px;')
     expect(appStyles).not.toContain('box-shadow: 2px 2px 0 var(--snap-outline)')
     expect(motionStyles).toContain('.taskai-task-row[data-task-start-feedback="flash"]::after')
     expect(motionStyles).toContain('.taskai-task-row[data-task-start-feedback="static"]::after { opacity: 1; }')
     expect(motionStyles).not.toMatch(/@keyframes taskai-task-start-feedback\s*\{[^}]*box-shadow/)
   })
 
-  it('任务收起时显示聚合状态点，展开后仅展示终端状态点', () => {
+  it('用卡片状态色、光晕和动画展示状态，并在减少动态效果时停止动画', () => {
+    expect(appStyles).toContain('.taskai-terminal-row[data-status="working"]')
+    expect(appStyles).toContain('.taskai-agent-session-row[data-status="working"]')
+    expect(appStyles).toContain('.taskai-task-row[data-status="working"]')
+    expect(appStyles).toContain('.taskai-terminal-row[data-status="unread"]')
+    expect(appStyles).toContain('.taskai-terminal-row[data-status="waiting"]')
+    expect(appStyles).toContain('.taskai-terminal-row[data-status="error"]')
+    expect(appStyles).toContain('--item-status-color: var(--snap-cobalt);')
+    expect(appStyles).toContain('--item-status-color: var(--snap-violet);')
+    expect(appStyles).toContain('--item-status-color: var(--snap-amber);')
+    expect(appStyles).toContain('--item-status-color: var(--snap-error);')
+    expect(appStyles).toContain('@keyframes taskai-status-breathe')
+    expect(appStyles).toContain('animation: taskai-status-breathe 2.4s ease-in-out infinite;')
+    expect(appStyles).toContain('box-shadow: 0 0 16px -2px var(--item-status-glow), inset 0 0 12px -4px var(--item-status-glow);')
+    expect(appStyles).toMatch(/prefers-reduced-motion:\s*reduce[\s\S]*\.taskai-terminal-row\[data-status\]::before[\s\S]*animation: none;/)
+  })
+
+  it('任务收起时在任务行展示聚合状态和隐藏文本，展开后不重复展示', () => {
     const props = {
       tasks: [{...runningTask, realtimeStatus: 'unread' as const}],
       terminals: [],
@@ -828,11 +988,19 @@ describe('TaskTree', () => {
     }
     const {rerender} = render(<TaskTree {...props} expandedTasks={{[runningTask.id]: false}}/>)
 
-    expect(screen.getByRole('status', {name: '任务状态：未读'})).toHaveAttribute('data-status', 'unread')
+    const taskRow = screen.getByText('整理发布说明').closest('[data-task-id]')
+    const status = screen.getByRole('status', {name: '任务状态：未读'})
+    expect(taskRow).toHaveAttribute('data-status', 'unread')
+    expect(status).toHaveAttribute('data-status', 'unread')
+    expect(status).toHaveClass('sr-only')
+    expect(status).toHaveTextContent('未读')
+    expect(taskRow?.querySelector('.snap-status-pulse-ring')).toBeNull()
+    expect(taskRow?.querySelector('.rounded-full')).toBeNull()
 
     rerender(<TaskTree {...props} expandedTasks={{[runningTask.id]: true}}/>)
 
     expect(screen.queryByRole('status', {name: '任务状态：未读'})).not.toBeInTheDocument()
+    expect(screen.getByText('整理发布说明').closest('[data-task-id]')).not.toHaveAttribute('data-status')
   })
 
   it('终端标题在可收缩容器中单行裁剪而不显示省略号', () => {
@@ -964,7 +1132,7 @@ describe('TaskTree', () => {
       />,
     )
 
-    expect(screen.getByText('待处理任务').closest('[data-task-id]')).toHaveStyle({'--task-color': '#f97316'})
+    expect(screen.getByText('待处理任务').closest('[data-task-container]')).toHaveStyle({'--task-color': '#f97316'})
     expect(appStyles).toContain('background-color: color-mix(in srgb, var(--task-color) 4%, var(--snap-surface));')
     expect(screen.queryByText('整理发布说明')).not.toBeInTheDocument()
     expect(screen.queryByText('已完成任务')).not.toBeInTheDocument()
@@ -1011,7 +1179,7 @@ describe('TaskTree', () => {
     expect(onSelectTask).toHaveBeenCalledWith(expect.objectContaining({id: 'task-12'}))
   })
 
-  it('异常退出终端以状态点表示异常状态，并允许关闭', async () => {
+  it('异常退出终端用卡片异常状态表示并允许关闭', async () => {
     const user = userEvent.setup()
     const onCloseTerminal = vi.fn()
     render(
@@ -1036,8 +1204,13 @@ describe('TaskTree', () => {
     if (!(terminalItem instanceof HTMLElement)) {
       throw new Error('未找到终端条目')
     }
-    expect(within(terminalItem).getByRole('status', {name: '终端状态：异常'})).toBeInTheDocument()
-    expect(within(terminalItem).queryByText('异常', {exact: true})).not.toBeInTheDocument()
+    const status = within(terminalItem).getByRole('status', {name: '终端状态：异常'})
+    expect(terminalItem).toHaveAttribute('data-status', 'error')
+    expect(status).toHaveAttribute('data-status', 'error')
+    expect(status).toHaveClass('sr-only')
+    expect(status).toHaveTextContent('异常')
+    expect(terminalItem.querySelector('.snap-status-pulse-ring')).toBeNull()
+    expect(terminalItem.querySelector('.rounded-full')).toBeNull()
 
     await user.click(within(terminalItem).getByRole('button', {name: '关闭终端'}))
     expect(onCloseTerminal).toHaveBeenCalledWith({...terminal, state: 'exited'})
@@ -1379,8 +1552,12 @@ describe('TaskTree', () => {
 
     expect(screen.getByText('Claude')).toBeInTheDocument()
     expect(screen.getByText('Codex')).toBeInTheDocument()
-    expect(screen.getByText('空闲')).toBeInTheDocument()
-    expect(screen.getByText('正在执行')).toBeInTheDocument()
+    const claudeRow = screen.getByText('Claude').closest('[role="button"]')
+    const codexRow = screen.getByText('Codex').closest('[role="button"]')
+    expect(claudeRow?.querySelector('.taskai-agent-session-status')).toHaveTextContent('空闲')
+    expect(codexRow?.querySelector('.taskai-agent-session-status')).toHaveTextContent('正在执行')
+    expect(claudeRow).toHaveAttribute('data-status', 'idle')
+    expect(codexRow).toHaveAttribute('data-status', 'working')
 
     await user.click(screen.getByText('Claude'))
     expect(onSelectAgentSession).toHaveBeenCalledWith(expect.objectContaining({id: 'agent-claude'}))
@@ -1398,6 +1575,66 @@ describe('TaskTree', () => {
     fireEvent.contextMenu(screen.getByText('整理发布说明'))
     const contextMenuItem = screen.getByRole('menuitem', {name: 'codex'})
     expect(contextMenuItem.querySelector('svg')).toBeInTheDocument()
+  })
+
+  it('代理会话行显示与聊天一致的生成头像并跟随会话状态', () => {
+    render(
+      <TaskTree
+        tasks={[runningTask]}
+        terminals={[]}
+        agentSessions={[{id: 'agent-avatar', taskId: 'task-1', agent: 'claude', state: 'working', mode: 'bypass', status: 'working', title: '头像会话'}]}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+      />,
+    )
+    const row = screen.getByText('头像会话').closest('[role="button"]')
+    expect(row?.querySelector('.agent-svg-avatar--working')).toBeInTheDocument()
+    expect(row?.querySelector('.agent-compact-activity-avatar, .agent-compact-header-avatar')).toBeNull()
+  })
+
+  it('放大代理会话子项头像并让终端图标列与代理标题对齐', () => {
+    render(
+      <TaskTree
+        tasks={[runningTask]}
+        terminals={[terminal]}
+        agentSessions={[{id: 'agent-size', taskId: 'task-1', agent: 'claude', state: 'working', mode: 'bypass', status: 'working', title: '代理会话'}]}
+        onSelectTask={vi.fn()}
+        onSelectTerminal={vi.fn()}
+        onCreateTerminal={vi.fn()}
+        onEditTask={vi.fn()}
+        onOpenTaskFolder={vi.fn()}
+        onStartTask={vi.fn()}
+        onFinishTask={vi.fn()}
+        activeStatus="running"
+        onChangeStatus={vi.fn()}
+      />,
+    )
+    const terminalRow = screen.getByText('终端').closest('[role="button"]')
+    const sessionRow = screen.getByText('代理会话').closest('[role="button"]')
+    if (!(terminalRow instanceof HTMLElement) || !(sessionRow instanceof HTMLElement)) {
+      throw new Error('未找到任务子项')
+    }
+    expect(sessionRow).toHaveClass('taskai-agent-session-row', 'min-h-[60px]', 'gap-2.5', 'px-2.5')
+    const avatar = sessionRow.querySelector('.taskai-agent-session-avatar')
+    expect(avatar).toHaveStyle({width: '44px', height: '44px'})
+    const title = within(sessionRow).getByText('代理会话')
+    expect(title).toHaveClass('text-sm', 'leading-5')
+    expect(sessionRow.querySelector('.taskai-agent-session-status')).toHaveClass('text-xs', 'leading-4')
+
+    expect(terminalRow).toHaveClass('taskai-terminal-row', 'min-h-[46px]', 'gap-2.5', 'px-2.5')
+    expect(terminalRow).not.toHaveClass('taskai-agent-session-row')
+    const iconColumn = terminalRow.querySelector('.taskai-terminal-icon')
+    expect(iconColumn).toHaveClass('h-11', 'w-11', 'justify-center')
+    expect(iconColumn?.querySelector('svg')).toHaveClass('h-5', 'w-5')
+    expect(appStyles).toContain('.taskai-terminal-icon {')
+    expect(appStyles).toContain('.taskai-agent-session-avatar {')
   })
 
   it('双击代理会话标题后可修改名称', async () => {
@@ -1447,9 +1684,11 @@ describe('TaskTree', () => {
         onChangeStatus={vi.fn()}
       />,
     )
-    const dot = screen.getByRole('status', {name: '任务状态：等待回答'})
-    expect(dot).toHaveAttribute('data-status', 'unread')
-    expect(dot.style.getPropertyValue('--snap-dot')).toBe('var(--snap-violet)')
+    const status = screen.getByRole('status', {name: '任务状态：等待回答'})
+    expect(status).toHaveAttribute('data-status', 'waiting')
+    expect(status).toHaveClass('sr-only')
+    expect(status).toHaveTextContent('等待回答')
+    expect(screen.getByText('整理发布说明').closest('[data-task-id]')).toHaveAttribute('data-status', 'waiting')
   })
 
   it('显示失败命令链进度、禁用任务操作并允许从首命令重试', async () => {

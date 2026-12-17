@@ -1,0 +1,116 @@
+/* OpenBot 风格 plush 代理头像：形状素材来自 Bloub（MIT），按 seed 上色并叠加状态表情。 */
+
+.agent-svg-avatar {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  vertical-align: middle;
+}
+
+.agent-svg-avatar-art {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.agent-svg-avatar-body {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform: scale(1.28);
+  transform-origin: center;
+  pointer-events: none;
+  user-select: none;
+}
+
+.agent-svg-avatar-body--fallback {
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+
+.agent-svg-avatar-face-layer {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.agent-svg-avatar-look {
+  transition: transform 220ms ease;
+}
+
+.agent-svg-avatar--thinking .agent-svg-avatar-look {
+  transform: translate(-1.5px, -2px);
+}
+
+.agent-svg-avatar--working .agent-svg-avatar-look {
+  animation: agent-svg-avatar-look 1.8s ease-in-out infinite alternate;
+}
+
+.agent-svg-avatar-eyes {
+  transform-box: view-box;
+  transform-origin: 50% 48%;
+  animation: agent-svg-avatar-blink 5.2s infinite;
+}
+
+.agent-svg-avatar--thinking .agent-svg-avatar-art {
+  animation: agent-svg-avatar-float 2.8s ease-in-out infinite;
+}
+
+.agent-svg-avatar--working .agent-svg-avatar-art {
+  animation: agent-svg-avatar-breathe 2.4s ease-in-out infinite;
+}
+
+.agent-svg-avatar--waiting .agent-svg-avatar-art {
+  animation: agent-svg-avatar-bob 1.9s ease-in-out infinite;
+}
+
+.agent-svg-avatar--failed .agent-svg-avatar-art {
+  animation: none;
+}
+
+@keyframes agent-svg-avatar-blink {
+  0%, 93%, 100% { transform: scaleY(1); }
+  96% { transform: scaleY(0.12); }
+}
+
+@keyframes agent-svg-avatar-look {
+  from { transform: translateX(-1.8px); }
+  to { transform: translateX(1.8px); }
+}
+
+@keyframes agent-svg-avatar-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-1.5px); }
+}
+
+@keyframes agent-svg-avatar-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.045); }
+}
+
+@keyframes agent-svg-avatar-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-svg-avatar *,
+  .agent-svg-avatar svg {
+    animation: none !important;
+    transition: none !important;
+  }
+}
