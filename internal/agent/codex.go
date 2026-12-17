@@ -49,7 +49,15 @@ func (session *Session) startCodex() error {
 	}
 	var threadResult json.RawMessage
 	if session.resumeRef != "" {
-		threadResult, err = session.rpcRequest("thread/resume", map[string]any{"threadId": session.resumeRef}, handshakeTimeout)
+		// 恢复线程时携带当前会话的权限覆盖，避免沿用线程之前保存的审批策略。
+		session.mu.Lock()
+		mode := session.Mode
+		session.mu.Unlock()
+		threadResult, err = session.rpcRequest("thread/resume", map[string]any{
+			"threadId":       session.resumeRef,
+			"approvalPolicy": codexApprovalPolicy(mode),
+			"sandbox":        codexSandboxMode(mode),
+		}, handshakeTimeout)
 		if err != nil {
 			return fmt.Errorf("恢复 codex 线程: %w", err)
 		}
@@ -290,6 +298,8 @@ func (session *Session) codexInput(parts []InputPart) ([]map[string]any, error) 
 func (session *Session) sendCodex(parts []InputPart) error {
 	session.mu.Lock()
 	threadID := session.sessionRef
+	mode := session.Mode
+	model := session.model
 	session.mu.Unlock()
 	if threadID == "" {
 		return errors.New("codex 线程尚未就绪")
@@ -298,7 +308,17 @@ func (session *Session) sendCodex(parts []InputPart) error {
 	if err != nil {
 		return err
 	}
-	result, err := session.rpcRequest("turn/start", map[string]any{"threadId": threadID, "input": input}, handshakeTimeout)
+	// 每回合携带当前权限与模型覆盖，使会话中切换的设置从下一回合生效。
+	params := map[string]any{
+		"threadId":       threadID,
+		"input":          input,
+		"approvalPolicy": codexApprovalPolicy(mode),
+		"sandboxPolicy":  codexSandboxPolicy(mode),
+	}
+	if model != "" {
+		params["model"] = model
+	}
+	result, err := session.rpcRequest("turn/start", params, handshakeTimeout)
 	if err != nil {
 		return err
 	}
@@ -584,21 +604,6 @@ func (session *Session) sendCodexInterruptNoWait(turnID string) error {
 		"jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
 		"params": map[string]any{"threadId": threadID, "turnId": turnID},
 	})
-}
-
-func (session *Session) sendCodexPermissionMode(mode settings.AgentChatPermissionMode) error {
-	session.mu.Lock()
-	threadID := session.sessionRef
-	session.mu.Unlock()
-	if threadID == "" {
-		return errors.New("codex 线程尚未就绪")
-	}
-	_, err := session.rpcRequest("thread/settings/update", map[string]any{
-		"threadId":       threadID,
-		"approvalPolicy": codexApprovalPolicy(mode),
-		"sandboxPolicy":  codexSandboxPolicy(mode),
-	}, 5*time.Second)
-	return err
 }
 
 func (session *Session) respondCodexApproval(requestID string, pending pendingApproval, decision ApprovalDecision) error {

@@ -672,14 +672,10 @@ func (session *Session) SetMode(mode settings.AgentChatPermissionMode) error {
 	agent := session.Agent
 	session.mu.Unlock()
 
-	var err error
 	if agent == AgentClaude {
-		err = session.sendClaudePermissionMode(mode)
-	} else {
-		err = session.sendCodexPermissionMode(mode)
-	}
-	if err != nil {
-		return err
+		if err := session.sendClaudePermissionMode(mode); err != nil {
+			return err
+		}
 	}
 	session.mu.Lock()
 	session.Mode = mode
@@ -699,20 +695,12 @@ func (session *Session) SetModel(model string) error {
 		return ErrSessionExited
 	}
 	agent := session.Agent
-	threadID := session.sessionRef
 	session.mu.Unlock()
 
-	var err error
 	if agent == AgentClaude {
-		err = session.sendClaudeControl("set_model", map[string]any{"model": model})
-	} else {
-		if threadID == "" {
-			return errors.New("codex 线程尚未就绪")
+		if err := session.sendClaudeControl("set_model", map[string]any{"model": model}); err != nil {
+			return err
 		}
-		_, err = session.rpcRequest("thread/settings/update", map[string]any{"threadId": threadID, "model": model}, 5*time.Second)
-	}
-	if err != nil {
-		return err
 	}
 	session.mu.Lock()
 	session.model = model

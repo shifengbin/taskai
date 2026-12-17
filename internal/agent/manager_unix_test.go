@@ -316,19 +316,7 @@ func TestManagerStartsCodexWithoutModelWhenValidationFails(t *testing.T) {
 
 func TestManagerResumeCodexDoesNotPassModel(t *testing.T) {
 	directory := t.TempDir()
-	script := `#!/bin/sh
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> requests.txt
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
-    *'"method":"thread/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-resumed\",\"model\":\"model-b\"}}}" ;;
-    *'"method":"skills/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
-    *'"method":"model/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
-  esac
-done
-`
-	writeFakeAgent(t, directory, "codex", script)
+	writeFakeAgent(t, directory, "codex", codexResumeRequestsScript())
 	manager := NewManager(func(Event) {})
 	info, err := manager.Resume("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "thread-resumed", "")
 	if err != nil {
@@ -347,6 +335,56 @@ done
 		t.Fatalf("恢复会话不应在 thread/resume 前校验模型: %s", requests)
 	}
 	manager.Close("task-1", info.ID)
+}
+
+func TestManagerResumeCodexPassesPermissionParameters(t *testing.T) {
+	for _, testCase := range []struct {
+		name           string
+		mode           settings.AgentChatPermissionMode
+		approvalPolicy string
+		sandbox        string
+	}{
+		{name: "跳过权限", mode: settings.AgentChatPermissionModeBypass, approvalPolicy: "never", sandbox: "danger-full-access"},
+		{name: "需要审批", mode: settings.AgentChatPermissionModeApproval, approvalPolicy: "on-request", sandbox: "workspace-write"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			directory := t.TempDir()
+			writeFakeAgent(t, directory, "codex", codexResumeRequestsScript())
+			manager := NewManager(func(Event) {})
+			info, err := manager.Resume("task-1", directory, AgentCodex, testCase.mode, "thread-resumed", "")
+			if err != nil {
+				t.Fatalf("Resume() error = %v", err)
+			}
+			defer manager.Close("task-1", info.ID)
+			requests := readFakeAgentRequests(t, directory)
+			threadRequest := requestLineContaining(t, requests, `"method":"thread/resume"`)
+			for _, want := range []string{
+				`"threadId":"thread-resumed"`,
+				`"approvalPolicy":"` + testCase.approvalPolicy + `"`,
+				`"sandbox":"` + testCase.sandbox + `"`,
+			} {
+				if !strings.Contains(threadRequest, want) {
+					t.Fatalf("thread/resume 参数缺少 %q: %s", want, threadRequest)
+				}
+			}
+		})
+	}
+}
+
+// codexResumeRequestsScript 构造记录请求并响应恢复线程握手的 Codex 假服务。
+func codexResumeRequestsScript() string {
+	return `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> requests.txt
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/resume"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"thread-resumed\",\"model\":\"model-b\"}}}" ;;
+    *'"method":"skills/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
+    *'"method":"model/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"data\":[]}}" ;;
+  esac
+done
+`
 }
 
 // codexScriptWithModelList 构造一个固定返回指定 model/list 结果的 Codex 假服务。
