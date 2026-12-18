@@ -56,6 +56,7 @@ import {AgentChatStyleCards} from './components/AgentChatStyleCards'
 import {normalizeAgentChatDisplayStyle, resolvedAgentChatDisplayStyle} from './agent-chat-style'
 import {ContentPaneBackground} from './components/ContentPaneBackground'
 import {
+	agentEffortSupported,
 	appendUserMessage,
 	applyAgentEvent,
 	applyAgentSessionEventToSessions,
@@ -1507,12 +1508,25 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   }
 
   const setAgentModel = async (session: AgentSessionRecord, model: string) => {
-    const previous = session.model
-    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, model} : item))
+    const previousModel = session.model
+    const previousEffort = session.effort
+    const nextEffort = agentEffortSupported(session.models, model, previousEffort) ? previousEffort : ''
+    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, model, effort: nextEffort} : item))
     try {
       await api.setAgentModel(session.taskId, session.id, model)
     } catch (error) {
-      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, model: previous} : item))
+      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, model: previousModel, effort: previousEffort} : item))
+      showError(error, setMessage)
+    }
+  }
+
+  const setAgentEffort = async (session: AgentSessionRecord, effort: string) => {
+    const previous = session.effort
+    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, effort} : item))
+    try {
+      await api.setAgentEffort(session.taskId, session.id, effort)
+    } catch (error) {
+      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, effort: previous} : item))
       showError(error, setMessage)
     }
   }
@@ -2443,6 +2457,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     onClose={() => void closeAgentChat(session)}
                     onSetMode={(mode) => void setAgentMode(session, mode)}
                     onSetModel={(model) => void setAgentModel(session, model)}
+                    onSetEffort={(effort) => void setAgentEffort(session, effort)}
                     externalSessions={active ? selectedAgentExternalSessions : EMPTY_EXTERNAL_AGENT_SESSIONS}
                     externalSessionsLoading={externalAgentSessionsLoading}
                     externalSessionsError={externalAgentSessionsError}

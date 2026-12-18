@@ -1692,3 +1692,41 @@ func TestValidateRejectsWorkspaceRootThatIsAFile(t *testing.T) {
 		t.Fatal("Validate() error = nil, want invalid workspace root error")
 	}
 }
+
+func TestValidateNormalizesAgentEfforts(t *testing.T) {
+	current := Default(t.TempDir())
+	current.AgentEfforts = map[string]string{
+		"claude": "  high  ",
+		"codex":  "   ",
+		"cursor": "ultra",
+		"CLAUDE": "upper-case-key",
+	}
+
+	validated, err := Validate(current)
+	if err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	want := map[string]string{"claude": "high"}
+	if !reflect.DeepEqual(validated.AgentEfforts, want) {
+		t.Fatalf("AgentEfforts = %#v, want %#v", validated.AgentEfforts, want)
+	}
+
+	missing := Default(t.TempDir())
+	validated, err = Validate(missing)
+	if err != nil {
+		t.Fatalf("Validate() 缺少等级偏好 error = %v", err)
+	}
+	if validated.AgentEfforts != nil {
+		t.Fatalf("缺少等级偏好时 AgentEfforts = %#v, want nil", validated.AgentEfforts)
+	}
+
+	tooLong := Default(t.TempDir())
+	tooLong.AgentEfforts = map[string]string{"codex": strings.Repeat("a", 201)}
+	validated, err = Validate(tooLong)
+	if err != nil {
+		t.Fatalf("Validate() 超长等级名 error = %v", err)
+	}
+	if validated.AgentEfforts != nil {
+		t.Fatalf("超长等级名未被丢弃: %#v", validated.AgentEfforts)
+	}
+}

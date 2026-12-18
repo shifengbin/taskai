@@ -5,6 +5,7 @@ import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, 
 import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
+import {agentModelEffortLevels} from '../agent-chat'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {AgentSelectionActions} from './AgentSelectionActions'
 import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
@@ -59,6 +60,7 @@ export interface AgentChatViewProps {
   onRemoveAttachment(attachmentId: string): void
   onCompact(): void
   onSetModel(model: string): void
+  onSetEffort?(effort: string): void
   externalSessions: AgentHistorySummary[]
   externalSessionsLoading: boolean
   externalSessionsError?: string
@@ -112,6 +114,7 @@ function AgentChatViewImpl({
   onRemoveAttachment,
   onCompact,
   onSetModel,
+  onSetEffort,
   externalSessions,
   externalSessionsLoading,
   externalSessionsError,
@@ -143,6 +146,7 @@ function AgentChatViewImpl({
   onFork = () => {},
 }: AgentChatViewProps) {
   const [showJump, setShowJump] = useState(false)
+  const [effortPreview, setEffortPreview] = useState<string | undefined>()
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const composerRef = useRef<AgentComposerHandle | null>(null)
   const prependRef = useRef<{height: number; top: number} | null>(null)
@@ -241,7 +245,26 @@ function AgentChatViewImpl({
   const selectedModel = session.models?.find((model) => model.value === session.model || model.resolvedModel === session.model)
   const modelLabel = selectedModel?.displayName || session.model || '默认模型'
   const modelSelectionDisabled = session.readOnly || session.state !== 'idle' || (session.models?.length ?? 0) === 0
+  const effortLevels = agentModelEffortLevels(selectedModel)
+  const effortOptions = ['', ...effortLevels.map((level) => level.value)]
+  const effortPreviewValue = effortPreview !== undefined && effortOptions.includes(effortPreview) ? effortPreview : undefined
+  const effortValue = effortPreviewValue ?? (session.effort && effortOptions.includes(session.effort) ? session.effort : '')
+  const effortLabel = effortValue || '默认'
+  const effortDescription = effortLevels.find((level) => level.value === effortValue)?.description
+  const effortSelectionDisabled = modelSelectionDisabled || effortLevels.length === 0
   const activity = workingActivity(session, chat)
+
+  /** 松手后提交滑块的预览等级；成功后由上层乐观更新会话状态。 */
+  const commitEffort = () => {
+    if (effortPreview === undefined) {
+      return
+    }
+    const next = effortPreview
+    setEffortPreview(undefined)
+    if (next !== (session.effort ?? '')) {
+      onSetEffort?.(next)
+    }
+  }
 
   const scrollToBottom = () => {
     const element = scrollRef.current
@@ -444,6 +467,10 @@ function AgentChatViewImpl({
   }, [session.id])
 
   useEffect(() => {
+    setEffortPreview(undefined)
+  }, [session.id, session.effort, session.model])
+
+  useEffect(() => {
     if (session.readOnly || session.state === 'exited' || session.state === 'starting') {
       setQuotedSelection(undefined)
     }
@@ -470,31 +497,79 @@ function AgentChatViewImpl({
           <span className="block truncate font-display text-sm font-bold">{sessionTitle}</span>
           <span className="block truncate text-xs text-snap-muted">{sessionStatusLabel(session)}</span>
         </div>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
+        <SnapPopover>
+          <SnapPopoverTrigger asChild>
             <button
               type="button"
               aria-label="切换模型"
               disabled={modelSelectionDisabled}
-              className="flex max-w-[10rem] items-center gap-1 rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
             >
-              <span className="truncate">{modelLabel}</span>
+              <span>{modelLabel}{effortLevels.length > 0 && <span className="text-snap-muted"> · {effortLabel}</span>}</span>
               <ChevronDown className="h-3.5 w-3.5 shrink-0"/>
             </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="max-w-72">
-            <DropdownMenuRadioGroup value={selectedModel?.value ?? ''} onValueChange={(value) => onSetModel(value)}>
-              {(session.models ?? []).map((model) => (
-                <DropdownMenuRadioItem key={model.value} value={model.value} className="items-start">
-                  <span className="grid min-w-0 gap-0.5">
-                    <span className="truncate">{model.displayName || model.value}</span>
-                    {model.description && <span className="block truncate text-xs font-normal text-snap-muted">{model.description}</span>}
-                  </span>
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+          </SnapPopoverTrigger>
+          <SnapPopoverContent align="end" className="w-80 p-2">
+            <div role="menu" aria-label="模型" className="max-h-72 overflow-y-auto overscroll-contain rounded-snap-sm p-1">
+              {(session.models ?? []).map((model) => {
+                const selected = selectedModel?.value === model.value
+                return (
+                  <button
+                    key={model.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      if (!selected) {
+                        onSetModel(model.value)
+                      }
+                    }}
+                    className={cn(
+                      'flex w-full items-start gap-2 rounded-snap-sm px-2.5 py-1.5 text-left text-sm font-semibold outline-none transition-colors hover:bg-snap-cobalt hover:text-white focus-visible:bg-snap-cobalt focus-visible:text-white',
+                      selected && 'bg-snap-cobalt/10',
+                    )}
+                  >
+                    <span aria-hidden className={cn('mt-1 flex h-3 w-3 shrink-0 items-center justify-center rounded-full border-2 border-current', selected && 'bg-snap-cobalt')}/>
+                    <span className="grid min-w-0 flex-1 gap-0.5">
+                      <span className="truncate">{model.displayName || model.value}</span>
+                      {model.description && <span className="block truncate text-xs font-normal text-snap-muted">{model.description}</span>}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+            {effortLevels.length > 0 && (
+              <div className="mt-1 border-t-2 border-snap-outline/20 px-1 pb-1 pt-2">
+                <div className="flex items-center justify-between gap-2 pb-1">
+                  <span className="font-display text-xs font-extrabold uppercase tracking-wide text-snap-muted">思考等级</span>
+                  <span className="truncate text-xs font-bold text-snap-ink">{effortLabel}</span>
+                </div>
+                <input
+                  type="range"
+                  aria-label="思考等级"
+                  aria-valuetext={effortLabel}
+                  min={0}
+                  max={effortOptions.length - 1}
+                  step={1}
+                  value={Math.max(0, effortOptions.indexOf(effortValue))}
+                  disabled={effortSelectionDisabled}
+                  onChange={(event) => setEffortPreview(effortOptions[Number(event.target.value)] ?? '')}
+                  onPointerUp={commitEffort}
+                  onTouchEnd={commitEffort}
+                  onKeyUp={commitEffort}
+                  onBlur={commitEffort}
+                  className="w-full accent-snap-cobalt disabled:opacity-50"
+                />
+                <div className="flex justify-between gap-1 text-[10px] font-bold text-snap-muted">
+                  {effortOptions.map((option) => (
+                    <span key={option || 'default'} className="truncate">{option || '默认'}</span>
+                  ))}
+                </div>
+                {effortDescription && <p className="mt-1 truncate text-xs text-snap-muted">{effortDescription}</p>}
+              </div>
+            )}
+          </SnapPopoverContent>
+        </SnapPopover>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -566,6 +641,7 @@ function AgentChatViewImpl({
         <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
       )}
 
+      <div className="relative flex min-h-0 min-w-0 flex-1">
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -636,6 +712,46 @@ function AgentChatViewImpl({
             回到底部
           </button>
         )}
+      </div>
+
+      {sideQuestionOpen && (
+        <aside
+          className={cn('absolute inset-y-0 right-0 z-30 flex w-96 max-w-[90%] flex-col bg-snap-drawer shadow-2xl', displayStyle === 'compact' ? 'border-l border-snap-outline/60' : 'border-l-2 border-snap-outline')}
+          aria-label="旁问面板"
+          data-testid="agent-side-question-panel"
+        >
+          <div className={cn('flex items-center justify-between gap-2 px-3 py-2 bg-snap-drawer-header', displayStyle === 'compact' ? 'border-b border-snap-outline/60' : 'border-b-2 border-snap-outline')}>
+            <span className="font-display text-sm font-bold">旁问</span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-label="清空旁问列表"
+                title="清空当前会话的旁问记录"
+                disabled={sideQuestions.length === 0}
+                className="text-xs font-bold text-snap-error disabled:opacity-40"
+                onClick={() => setClearSideQuestionsDialogOpen(true)}
+              >
+                清空
+              </button>
+              <IconButton aria-label="关闭旁问面板" title="关闭旁问面板" size="sm" onClick={onCloseSideQuestion}>
+                <X className="h-4 w-4"/>
+              </IconButton>
+            </div>
+          </div>
+          <div className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto p-3">
+            {sideQuestions.length === 0 ? (
+              <p className="text-sm text-snap-muted">使用 /btw 问题 向当前会话旁问，不会写入主对话记录。</p>
+            ) : sideQuestions.map((entry) => (
+              <SideQuestionItem
+                key={entry.id}
+                entry={entry}
+                onConfirm={onConfirmSideQuestion}
+                onDelete={onDeleteSideQuestion}
+              />
+            ))}
+          </div>
+        </aside>
+      )}
       </div>
 
       {displayStyle === 'detailed' && selectionNote && (
@@ -759,44 +875,6 @@ function AgentChatViewImpl({
         </SnapDialogContent>
       </SnapDialog>
       </div>
-      {sideQuestionOpen && (
-        <aside
-          className={cn('absolute inset-y-0 right-0 z-30 flex w-96 max-w-[90%] flex-col bg-snap-surface shadow-2xl', displayStyle === 'compact' ? 'border-l border-snap-outline/60' : 'border-l-2 border-snap-outline')}
-          aria-label="旁问面板"
-          data-testid="agent-side-question-panel"
-        >
-          <div className={cn('flex items-center justify-between gap-2 px-3 py-2', displayStyle === 'compact' ? 'border-b border-snap-outline/60' : 'border-b-2 border-snap-outline')}>
-            <span className="font-display text-sm font-bold">旁问</span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="清空旁问列表"
-                title="清空当前会话的旁问记录"
-                disabled={sideQuestions.length === 0}
-                className="text-xs font-bold text-snap-error disabled:opacity-40"
-                onClick={() => setClearSideQuestionsDialogOpen(true)}
-              >
-                清空
-              </button>
-              <IconButton aria-label="关闭旁问面板" title="关闭旁问面板" size="sm" onClick={onCloseSideQuestion}>
-                <X className="h-4 w-4"/>
-              </IconButton>
-            </div>
-          </div>
-          <div className="grid min-h-0 flex-1 content-start gap-3 overflow-y-auto p-3">
-            {sideQuestions.length === 0 ? (
-              <p className="text-sm text-snap-muted">使用 /btw 问题 向当前会话旁问，不会写入主对话记录。</p>
-            ) : sideQuestions.map((entry) => (
-              <SideQuestionItem
-                key={entry.id}
-                entry={entry}
-                onConfirm={onConfirmSideQuestion}
-                onDelete={onDeleteSideQuestion}
-              />
-            ))}
-          </div>
-        </aside>
-      )}
       </div>
     </div>
   )

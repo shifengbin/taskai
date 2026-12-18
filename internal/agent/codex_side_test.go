@@ -53,7 +53,7 @@ func TestManagerCodexSideQuestionUsesEphemeralForkAndReusesThread(t *testing.T) 
 	writeFakeAgent(t, directory, "codex", codexSideScript())
 	events := make(chan Event, 200)
 	manager := NewManager(func(event Event) { events <- event })
-	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -73,6 +73,7 @@ func TestManagerCodexSideQuestionUsesEphemeralForkAndReusesThread(t *testing.T) 
 	for _, want := range []string{
 		`"threadId":"thread-main"`,
 		`"ephemeral":true`,
+		`"excludeTurns":true`,
 		`"approvalPolicy":"never"`,
 		`"sandbox":"read-only"`,
 		"Side conversation boundary",
@@ -109,7 +110,7 @@ func TestManagerCodexSideQuestionRequiresMainMessage(t *testing.T) {
 	directory := t.TempDir()
 	writeFakeAgent(t, directory, "codex", codexSideScript())
 	manager := NewManager(func(Event) {})
-	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "")
+	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}

@@ -10,6 +10,8 @@
   --compact-agent-bubble-bg: rgba(255, 255, 255, 0.62);
   --compact-bg-surface: rgba(255, 255, 255, 0.72);
   --compact-bg-surface-raised: rgba(252, 252, 252, 0.66);
+  --compact-drawer-bg: rgba(255, 255, 255, 0.7);
+  --compact-drawer-header-bg: rgba(255, 255, 255, 0.97);
   --compact-bg-control: rgba(255, 255, 255, 0.68);
   --compact-bg-control-hover: rgba(240, 240, 242, 0.72);
   --compact-inset-bg: rgba(20, 20, 20, 0.05);
@@ -45,6 +47,8 @@
   --compact-agent-bubble-bg: rgba(33, 33, 33, 0.62);
   --compact-bg-surface: rgba(33, 33, 33, 0.68);
   --compact-bg-surface-raised: rgba(36, 36, 36, 0.64);
+  --compact-drawer-bg: rgba(33, 33, 33, 0.7);
+  --compact-drawer-header-bg: rgba(33, 33, 33, 0.97);
   --compact-bg-control: rgba(33, 33, 33, 0.64);
   --compact-bg-control-hover: rgba(42, 42, 42, 0.68);
   --compact-inset-bg: rgba(255, 255, 255, 0.07);
@@ -974,15 +978,16 @@
 
 .taskai-agent-chat[data-display-style="compact"] [data-testid="agent-side-question-panel"] {
   border-left: 1px solid var(--compact-border);
-  background: var(--compact-bg-surface);
+  background: var(--compact-drawer-bg);
   box-shadow: -12px 0 30px rgba(0, 0, 0, 0.12);
 }
 
 .taskai-agent-chat[data-display-style="compact"] [data-testid="agent-side-question-panel"] > div:first-child {
   border-bottom: 1px solid var(--compact-border);
+  background: var(--compact-drawer-header-bg);
 }
 
-.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-side-question-"] {
+.taskai-agent-chat[data-display-style="compact"] [data-testid^="agent-side-question-"]:not([data-testid="agent-side-question-panel"]) {
   border: 1px solid var(--compact-border);
   border-radius: 12px;
   background: transparent;

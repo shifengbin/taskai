@@ -183,6 +183,8 @@ export function SelectTerminal(arg1:string,arg2:string):Promise<void>;
 
 export function SendAgentMessage(arg1:string,arg2:string,arg3:Array<agent.InputPart>):Promise<void>;
 
+export function SetAgentEffort(arg1:string,arg2:string,arg3:string):Promise<void>;
+
 export function SetAgentModel(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function SetAgentPermissionMode(arg1:string,arg2:string,arg3:string):Promise<void>;

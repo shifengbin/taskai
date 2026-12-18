@@ -83,6 +83,7 @@ function renderView(overrides: {
   onRemoveAttachment?: ReturnType<typeof vi.fn>
   notes?: Array<{original: string; note: string}>
   onSetModel?: ReturnType<typeof vi.fn>
+  onSetEffort?: ReturnType<typeof vi.fn>
   onSetMode?: ReturnType<typeof vi.fn>
   externalSessions?: AgentHistorySummary[]
   externalSessionsLoading?: boolean
@@ -121,6 +122,7 @@ function renderView(overrides: {
   const onAddAttachmentData = overrides.onAddAttachmentData ?? vi.fn().mockResolvedValue([])
   const onRemoveAttachment = overrides.onRemoveAttachment ?? vi.fn()
   const onSetModel = overrides.onSetModel ?? vi.fn()
+  const onSetEffort = overrides.onSetEffort ?? vi.fn()
   const onSetMode = overrides.onSetMode ?? vi.fn()
   const onLoadExternalSessions = overrides.onLoadExternalSessions ?? vi.fn()
   const onRestoreExternalSession = overrides.onRestoreExternalSession ?? vi.fn()
@@ -159,6 +161,7 @@ function renderView(overrides: {
       onRemoveAttachment={onRemoveAttachment}
       onCompact={vi.fn()}
       onSetModel={onSetModel}
+      onSetEffort={onSetEffort}
       externalSessions={overrides.externalSessions ?? []}
       externalSessionsLoading={overrides.externalSessionsLoading ?? false}
       externalSessionsError={overrides.externalSessionsError}
@@ -186,7 +189,7 @@ function renderView(overrides: {
     />
   )
   const result = render(element)
-  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork}
+  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetEffort, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork}
 }
 
 /** 无思考工具组切换测试用的可控聊天视图。 */
@@ -1586,9 +1589,12 @@ describe('AgentChatView', () => {
     const composer = screen.getByTestId('agent-chat-composer')
     const status = screen.getByTestId('agent-working-status')
 
+    const timelineRegion = timeline.parentElement
+    expect(timelineRegion).not.toBeNull()
     expect(timeline.contains(status)).toBe(false)
+    expect(timelineRegion?.contains(status)).toBe(false)
     expect(composer.contains(status)).toBe(false)
-    expect(status.previousElementSibling).toBe(timeline)
+    expect(status.previousElementSibling).toBe(timelineRegion)
     expect(status.nextElementSibling).toBe(composer)
   })
 
@@ -1695,7 +1701,7 @@ describe('AgentChatView', () => {
     await user.click(screen.getByRole('button', {name: '切换模型'}))
     const menu = screen.getByRole('menu')
     expect(menu.className).toContain('overflow-y-auto')
-    expect(menu.className).toContain('max-h-[var(--radix-dropdown-menu-content-available-height,70vh)]')
+    expect(menu.className).toContain('max-h-72')
     await user.click(screen.getByRole('menuitemradio', {name: 'Model 29'}))
     expect(onSetModel).toHaveBeenCalledWith('model-29')
   })
@@ -1718,9 +1724,161 @@ describe('AgentChatView', () => {
     ['没有模型列表', session({model: 'model-a', models: []})],
     ['只读会话', session({readOnly: true, models: [{value: 'model-a', displayName: 'Model A'}]})],
     ['已退出会话', session({state: 'exited', models: [{value: 'model-a', displayName: 'Model A'}]})],
+    ['执行中会话', session({state: 'working', models: [{value: 'model-a', displayName: 'Model A'}]})],
   ])('模型下拉在%s时不可用', (_name, currentSession) => {
     renderView({session: currentSession})
     expect(screen.getByRole('button', {name: '切换模型'})).toBeDisabled()
+  })
+
+  it('shows the full selected model name and effort level on the collapsed trigger', async () => {
+    const longModelName = 'Very Long Model Display Name With Full Text'
+    renderView({
+      session: session({
+        model: 'model-a', effort: 'high',
+        models: [{
+          value: 'model-a', displayName: longModelName, supportsEffort: true,
+          effortLevels: [{value: 'low'}, {value: 'high'}],
+        }],
+      }),
+    })
+    const trigger = screen.getByRole('button', {name: '切换模型'})
+    expect(trigger).toHaveTextContent(`${longModelName} · high`)
+    expect(trigger.className).not.toContain('max-w-[10rem]')
+    expect(trigger.querySelector('.truncate')).toBeNull()
+  })
+
+  it('shows the default effort label on the collapsed trigger when effort is unset', () => {
+    renderView({
+      session: session({
+        model: 'model-a', effort: '',
+        models: [{
+          value: 'model-a', displayName: 'Model A', supportsEffort: true,
+          effortLevels: [{value: 'low'}, {value: 'high'}],
+        }],
+      }),
+    })
+    expect(screen.getByRole('button', {name: '切换模型'})).toHaveTextContent('Model A · 默认')
+  })
+
+  it('omits the effort label on the collapsed trigger when the model does not support effort', () => {
+    renderView({
+      session: session({
+        model: 'model-c',
+        models: [{value: 'model-c', displayName: 'Model C', supportsEffort: false}],
+      }),
+    })
+    expect(screen.getByRole('button', {name: '切换模型'})).toHaveTextContent(/^Model C$/i)
+  })
+
+  it('shows supported English effort levels with default first and displays the selected description', async () => {
+    const user = userEvent.setup()
+    const onSetEffort = vi.fn()
+    renderView({
+      session: session({
+        model: 'model-a', effort: '',
+        models: [{
+          value: 'model-a', displayName: 'Model A', supportsEffort: true,
+          effortLevels: [{value: 'low'}, {value: 'high', description: '深入思考'}, {value: 'ultra'}],
+        }],
+      }),
+      onSetEffort,
+    })
+    await user.click(screen.getByRole('button', {name: '切换模型'}))
+    const slider = screen.getByRole('slider', {name: '思考等级'})
+    expect(slider).toHaveAttribute('min', '0')
+    expect(slider).toHaveAttribute('max', '3')
+    expect(slider).toHaveValue('0')
+    expect(slider).toHaveAttribute('aria-valuetext', '默认')
+    expect(within(screen.getByRole('dialog')).getByText('low')).toBeInTheDocument()
+    expect(within(screen.getByRole('dialog')).getByText('high')).toBeInTheDocument()
+    expect(within(screen.getByRole('dialog')).getByText('ultra')).toBeInTheDocument()
+
+    fireEvent.change(slider, {target: {value: '2'}})
+    expect(slider).toHaveAttribute('aria-valuetext', 'high')
+    expect(screen.getByText('深入思考')).toBeInTheDocument()
+    fireEvent.pointerUp(slider)
+    expect(onSetEffort).toHaveBeenCalledTimes(1)
+    expect(onSetEffort).toHaveBeenCalledWith('high')
+  })
+
+  it('commits slider effort once on release and restores the old value when the parent does not update', async () => {
+    const user = userEvent.setup()
+    const onSetEffort = vi.fn()
+    renderView({
+      session: session({
+        model: 'model-a', effort: 'low',
+        models: [{
+          value: 'model-a', displayName: 'Model A', supportsEffort: true,
+          effortLevels: [{value: 'low'}, {value: 'high'}, {value: 'ultra'}],
+        }],
+      }),
+      onSetEffort,
+    })
+    await user.click(screen.getByRole('button', {name: '切换模型'}))
+    const slider = screen.getByRole('slider', {name: '思考等级'})
+    expect(slider).toHaveValue('1')
+    fireEvent.change(slider, {target: {value: '3'}})
+    expect(slider).toHaveAttribute('aria-valuetext', 'ultra')
+    expect(onSetEffort).not.toHaveBeenCalled()
+    fireEvent.pointerUp(slider)
+    expect(onSetEffort).toHaveBeenCalledTimes(1)
+    expect(onSetEffort).toHaveBeenCalledWith('ultra')
+    // 父组件回调未更新会话时恢复原等级，模拟接口失败后的回滚显示。
+    await waitFor(() => expect(screen.getByRole('slider', {name: '思考等级'})).toHaveAttribute('aria-valuetext', 'low'))
+    fireEvent.blur(slider)
+    expect(onSetEffort).toHaveBeenCalledTimes(1)
+  })
+
+  it('commits the default effort when dragging back to the default stop', async () => {
+    const user = userEvent.setup()
+    const onSetEffort = vi.fn()
+    renderView({
+      session: session({
+        model: 'model-a', effort: 'high',
+        models: [{
+          value: 'model-a', displayName: 'Model A', supportsEffort: true,
+          effortLevels: [{value: 'low'}, {value: 'high'}],
+        }],
+      }),
+      onSetEffort,
+    })
+    await user.click(screen.getByRole('button', {name: '切换模型'}))
+    const slider = screen.getByRole('slider', {name: '思考等级'})
+    expect(slider).toHaveValue('2')
+    fireEvent.change(slider, {target: {value: '0'}})
+    fireEvent.keyUp(slider)
+    expect(onSetEffort).toHaveBeenCalledTimes(1)
+    expect(onSetEffort).toHaveBeenCalledWith('')
+  })
+
+  it('hides the effort slider when the current model does not support effort levels', async () => {
+    const user = userEvent.setup()
+    renderView({
+      session: session({
+        model: 'model-c',
+        models: [{value: 'model-c', displayName: 'Model C', supportsEffort: false}],
+      }),
+    })
+    await user.click(screen.getByRole('button', {name: '切换模型'}))
+    expect(screen.getByRole('menuitemradio', {name: 'Model C'})).toBeInTheDocument()
+    expect(screen.queryByRole('slider', {name: '思考等级'})).not.toBeInTheDocument()
+  })
+
+  it('treats an unknown effort value as default on the slider', async () => {
+    const user = userEvent.setup()
+    renderView({
+      session: session({
+        model: 'model-a', effort: 'removed-level',
+        models: [{
+          value: 'model-a', displayName: 'Model A', supportsEffort: true,
+          effortLevels: [{value: 'low'}, {value: 'high'}],
+        }],
+      }),
+    })
+    await user.click(screen.getByRole('button', {name: '切换模型'}))
+    const slider = screen.getByRole('slider', {name: '思考等级'})
+    expect(slider).toHaveValue('0')
+    expect(slider).toHaveAttribute('aria-valuetext', '默认')
   })
 
   it('does not offer the model command in the slash palette', async () => {
@@ -2180,6 +2338,25 @@ describe('代理会话命令和旁问面板', () => {
     await user.keyboard('{Enter}')
     expect(screen.getByTestId('agent-composer-notice')).toHaveTextContent('当前会话已有旁问正在等待答案')
     expect(view.onAskSideQuestion).not.toHaveBeenCalled()
+  })
+
+  it('旁问面板只覆盖消息区，不遮挡输入框和发送按钮', () => {
+    renderView({sideQuestionOpen: true})
+    const panel = screen.getByTestId('agent-side-question-panel')
+    const timeline = screen.getByTestId('agent-chat-timeline')
+    const composer = screen.getByTestId('agent-chat-composer')
+    expect(panel).toHaveClass('inset-y-0')
+    expect(panel.parentElement).toBe(timeline.parentElement)
+    expect(panel.parentElement?.contains(composer)).toBe(false)
+    expect(screen.getByLabelText('代理聊天输入框')).toBeVisible()
+  })
+
+  it('旁问面板和标题栏使用更不透明的抽屉表面', () => {
+    renderView({sideQuestionOpen: true})
+    const panel = screen.getByTestId('agent-side-question-panel')
+    expect(panel).toHaveClass('bg-snap-drawer')
+    const header = panel.firstElementChild
+    expect(header).toHaveClass('bg-snap-drawer-header')
   })
 
   it('旁问面板显示问答历史、错误和复制操作', async () => {

@@ -173,6 +173,11 @@ func normalizeData(data Data, recoverInterruptedLifecycle bool) (Data, bool, err
 		changed = true
 	}
 	data.Settings.AgentModels = normalizedAgentModels
+	normalizedAgentEfforts := settings.NormalizeAgentEfforts(data.Settings.AgentEfforts)
+	if !sameJSON(data.Settings.AgentEfforts, normalizedAgentEfforts) {
+		changed = true
+	}
+	data.Settings.AgentEfforts = normalizedAgentEfforts
 	migratedMenuItems, menuItemsMigrated := settings.MigrateDetectedAgentCommandMenuItems(data.Settings.TaskMenuItems)
 	if menuItemsMigrated {
 		data.Settings.TaskMenuItems = migratedMenuItems
@@ -693,6 +698,8 @@ func (repository *Repository) SaveSettings(next settings.Settings) (settings.Set
 	next.LegacyLifecycleDefaultChains = data.Settings.LegacyLifecycleDefaultChains
 	// 模型偏好只通过聊天窗口的 /model 更新，普通设置快照不能覆盖最新选择。
 	next.AgentModels = settings.NormalizeAgentModels(data.Settings.AgentModels)
+	// 思考等级偏好只通过聊天窗口更新，普通设置快照不能覆盖最新选择。
+	next.AgentEfforts = settings.NormalizeAgentEfforts(data.Settings.AgentEfforts)
 	validated, err := settings.NormalizeTaskTemplates(next)
 	if err != nil {
 		return settings.Settings{}, err

@@ -20,6 +20,7 @@ type claudeHistoryLine struct {
 	SessionID   string `json:"sessionId"`
 	UUID        string `json:"uuid"`
 	Timestamp   string `json:"timestamp"`
+	Effort      string `json:"effort"`
 	AITitle     string `json:"aiTitle"`
 	CustomTitle string `json:"customTitle"`
 	Summary     string `json:"summary"`

@@ -48,8 +48,8 @@ func NewManager(publish func(Event)) *Manager {
 	}
 }
 
-func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, command string) (SessionInfo, error) {
-	return manager.startSession(taskID, directory, agentKind, mode, model, "", command, "")
+func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, command string) (SessionInfo, error) {
+	return manager.startSession(taskID, directory, agentKind, mode, model, effort, "", command, "")
 }
 
 func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef, command string) (SessionInfo, error) {
@@ -57,7 +57,7 @@ func (manager *Manager) Resume(taskID, directory, agentKind string, mode setting
 	if sessionRef == "" {
 		return SessionInfo{}, errors.New("恢复会话的 ID 不能为空")
 	}
-	return manager.startSession(taskID, directory, agentKind, mode, "", sessionRef, command, "")
+	return manager.startSession(taskID, directory, agentKind, mode, "", "", sessionRef, command, "")
 }
 
 // Fork 把当前会话复制成一个新的后台会话，原会话保持不变。
@@ -71,6 +71,7 @@ func (manager *Manager) Fork(taskID, sessionID string) (SessionInfo, error) {
 	directory := source.Directory
 	mode := source.Mode
 	model := source.model
+	effort := source.effort
 	command := source.Command
 	sourceRef := source.sessionRef
 	unavailable := source.closed || source.state == StateExited || strings.TrimSpace(sourceRef) == ""
@@ -78,19 +79,8 @@ func (manager *Manager) Fork(taskID, sessionID string) (SessionInfo, error) {
 	if unavailable || !sessionHasConversation(agentKind, directory, sourceRef) {
 		return SessionInfo{}, errors.New("当前会话还没有可复制的内容，请先发送一条消息")
 	}
-	if agentKind == AgentCodex {
-		newRef, err := source.forkCodexThread()
-		if err != nil {
-			return SessionInfo{}, err
-		}
-		info, err := manager.startSession(taskID, directory, AgentCodex, mode, model, newRef, command, sourceRef)
-		if err != nil {
-			_, _ = source.rpcRequest("thread/delete", map[string]any{"threadId": newRef}, 3*time.Second)
-			return SessionInfo{}, err
-		}
-		return info, nil
-	}
-	return manager.startSession(taskID, directory, agentKind, mode, model, "", command, sourceRef)
+	// Codex 由新会话进程自己执行 thread/fork，避免原进程持有的线程写入锁阻塞新进程恢复。
+	return manager.startSession(taskID, directory, agentKind, mode, model, effort, "", command, sourceRef)
 }
 
 // AskSideQuestion 在当前会话上发起旁问，不写入主会话记录。
@@ -116,7 +106,7 @@ func sessionHasConversation(agentKind, directory, sessionRef string) bool {
 	return len(page.Items) > 0
 }
 
-func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, resumeRef, command, forkRef string) (SessionInfo, error) {
+func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, resumeRef, command, forkRef string) (SessionInfo, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return SessionInfo{}, errors.New("任务 ID 不能为空")
 	}
@@ -141,6 +131,7 @@ func (manager *Manager) startSession(taskID, directory, agentKind string, mode s
 		Command:             strings.TrimSpace(command),
 		Mode:                mode,
 		model:               strings.TrimSpace(model),
+		effort:              strings.TrimSpace(effort),
 		resumeRef:           resumeRef,
 		forkRef:             strings.TrimSpace(forkRef),
 		publish:             manager.publish,
@@ -221,6 +212,15 @@ func (manager *Manager) SetModel(taskID, sessionID, model string) error {
 		return errors.New("代理会话不存在")
 	}
 	return session.SetModel(model)
+}
+
+// SetEffort 调整会话的思考等级；空字符串表示回到模型默认等级。
+func (manager *Manager) SetEffort(taskID, sessionID, effort string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.SetEffort(effort)
 }
 
 func (manager *Manager) RespondApproval(taskID, sessionID, requestID string, decision ApprovalDecision) error {
@@ -374,6 +374,7 @@ type Session struct {
 	claudeTitleRequests  map[string]bool
 	claudeTitleRetries   int
 	pendingSideQuestions map[string]chan sideQuestionResult
+	pendingEffortChanges map[string]*pendingEffortChange
 	codexSideThreadID    string
 	codexSideAnswer      string
 	codexSideDone        chan codexSideTurnResult
@@ -381,6 +382,7 @@ type Session struct {
 	codexTitleText       string
 	codexTitleDone       chan codexTitleResult
 	model                string
+	effort               string
 	commands             []Command
 	skills               []Skill
 	models               []ModelInfo
@@ -410,6 +412,13 @@ type Session struct {
 
 	attachmentDir string
 	attachments   map[string]Attachment
+}
+
+// pendingEffortChange 记录一次等待 Claude 控制响应确认的思考等级调整。
+type pendingEffortChange struct {
+	previous string
+	next     string
+	handled  bool
 }
 
 type pendingApproval struct {
@@ -462,6 +471,7 @@ func (session *Session) Info() SessionInfo {
 		Models:     append([]ModelInfo(nil), session.models...),
 		Commands:   append([]Command(nil), session.commands...),
 		Skills:     append([]Skill(nil), session.skills...),
+		Effort:     session.effort,
 	}
 }
 
@@ -704,11 +714,113 @@ func (session *Session) SetModel(model string) error {
 	}
 	session.mu.Lock()
 	session.model = model
+	clearedEffort := false
+	if session.effort != "" && !modelEffortSupported(session.models, model, session.effort) {
+		session.effort = ""
+		clearedEffort = true
+	}
+	session.mu.Unlock()
+	if clearedEffort && agent == AgentClaude {
+		_ = session.clearClaudeEffort()
+	}
+	session.emitCommandsUpdated()
+	return nil
+}
+
+// modelEffortSupported 判断模型是否支持指定思考等级；空等级始终有效，找不到匹配模型时不支持明确等级。
+func modelEffortSupported(models []ModelInfo, model, effort string) bool {
+	if effort == "" {
+		return true
+	}
+	candidate := strings.TrimSpace(model)
+	if candidate == "" {
+		candidate = "default"
+	}
+	for _, item := range models {
+		if item.Value != candidate && (item.ResolvedModel == "" || item.ResolvedModel != candidate) {
+			continue
+		}
+		if !item.SupportsEffort {
+			return false
+		}
+		for _, level := range item.EffortLevels {
+			if level.Value == effort {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// emitCommandsUpdated 把当前命令、模型和思考等级推送给前端。
+func (session *Session) emitCommandsUpdated() {
+	session.mu.Lock()
 	commands := append([]Command(nil), session.commands...)
 	skills := append([]Skill(nil), session.skills...)
 	models := append([]ModelInfo(nil), session.models...)
+	model := session.model
+	effort := session.effort
 	session.mu.Unlock()
-	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model})
+	session.emit(EventCommandsUpdated, CommandsEventData{
+		Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort,
+	})
+}
+
+// SetEffort 调整会话的思考等级；空字符串表示回到模型默认等级。
+func (session *Session) SetEffort(effort string) error {
+	effort = strings.TrimSpace(effort)
+	session.mu.Lock()
+	if session.state == StateExited || session.closed {
+		session.mu.Unlock()
+		return ErrSessionExited
+	}
+	if !modelEffortSupported(session.models, session.model, effort) {
+		session.mu.Unlock()
+		return fmt.Errorf("当前模型不支持思考等级: %q", effort)
+	}
+	agent := session.Agent
+	previous := session.effort
+	if agent == AgentClaude {
+		applyID := newSessionRef()
+		thinkingID := newSessionRef()
+		change := &pendingEffortChange{previous: previous, next: effort}
+		if session.pendingEffortChanges == nil {
+			session.pendingEffortChanges = make(map[string]*pendingEffortChange)
+		}
+		session.effort = effort
+		session.pendingEffortChanges[applyID] = change
+		session.pendingEffortChanges[thinkingID] = change
+		session.mu.Unlock()
+		rollback := func() {
+			session.mu.Lock()
+			if session.pendingEffortChanges[applyID] == change {
+				delete(session.pendingEffortChanges, applyID)
+			}
+			if session.pendingEffortChanges[thinkingID] == change {
+				delete(session.pendingEffortChanges, thinkingID)
+			}
+			if session.effort == effort {
+				session.effort = previous
+			}
+			session.mu.Unlock()
+		}
+		if err := session.sendClaudeEffortControl(applyID, effort); err != nil {
+			rollback()
+			return err
+		}
+		if err := session.sendClaudeThinkingControl(thinkingID, effort); err != nil {
+			rollback()
+			_ = session.sendClaudeEffortControl(newSessionRef(), previous)
+			_ = session.sendClaudeThinkingControl(newSessionRef(), previous)
+			return err
+		}
+		session.emitCommandsUpdated()
+		return nil
+	}
+	session.effort = effort
+	session.mu.Unlock()
+	session.emitCommandsUpdated()
 	return nil
 }
 

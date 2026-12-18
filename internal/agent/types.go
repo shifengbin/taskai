@@ -61,13 +61,22 @@ type SessionInfo struct {
 	Models     []ModelInfo                      `json:"models,omitempty"`
 	Commands   []Command                        `json:"commands,omitempty"`
 	Skills     []Skill                          `json:"skills,omitempty"`
+	Effort     string                           `json:"effort"`
+}
+
+// EffortLevel 是模型支持的一个思考等级选项。
+type EffortLevel struct {
+	Value       string `json:"value"`
+	Description string `json:"description,omitempty"`
 }
 
 type ModelInfo struct {
-	Value         string `json:"value"`
-	DisplayName   string `json:"displayName"`
-	Description   string `json:"description,omitempty"`
-	ResolvedModel string `json:"resolvedModel,omitempty"`
+	Value          string        `json:"value"`
+	DisplayName    string        `json:"displayName"`
+	Description    string        `json:"description,omitempty"`
+	ResolvedModel  string        `json:"resolvedModel,omitempty"`
+	SupportsEffort bool          `json:"supportsEffort,omitempty"`
+	EffortLevels   []EffortLevel `json:"effortLevels,omitempty"`
 }
 
 type Command struct {
@@ -139,6 +148,7 @@ type SessionReadyData struct {
 	Models     []ModelInfo `json:"models,omitempty"`
 	Commands   []Command   `json:"commands,omitempty"`
 	Skills     []Skill     `json:"skills,omitempty"`
+	Effort     string      `json:"effort"`
 }
 
 type SessionStateData struct {
@@ -216,4 +226,5 @@ type CommandsEventData struct {
 	Skills   []Skill     `json:"skills,omitempty"`
 	Models   []ModelInfo `json:"models,omitempty"`
 	Model    string      `json:"model,omitempty"`
+	Effort   string      `json:"effort"`
 }

@@ -4303,3 +4303,215 @@ func receiveCommandEvent(t *testing.T, events <-chan string) string {
 		return ""
 	}
 }
+
+// writeFakeClaudeEffortScript 启动一个返回模型思考等级元数据并应答控制请求的 Claude 假进程。
+func writeFakeClaudeEffortScript(t *testing.T, directory string) string {
+	t.Helper()
+	argsPath := filepath.Join(directory, "args.txt")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > '` + argsPath + `'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"fake-session","model":"model-a","slash_commands":[],"skills":[]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '` + filepath.Join(directory, "requests.txt") + `'
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"model-a","displayName":"Model A","supportsEffort":true,"supportedEffortLevels":["low","high"]},{"value":"model-b","displayName":"Model B","supportsEffort":true,"supportedEffortLevels":["low"]}]}}}\n' "$rid"
+      ;;
+    *'"subtype":"apply_flag_settings"'*|*'"subtype":"set_max_thinking_tokens"'*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
+      ;;
+  esac
+done
+`
+	path := filepath.Join(directory, "claude")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(claude) error = %v", err)
+	}
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return argsPath
+}
+
+func waitForAgentModels(t *testing.T, app *App, taskID, sessionID string) agent.SessionInfo {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := app.GetAgentSession(taskID, sessionID)
+		if err == nil && len(info.Models) > 0 {
+			return info
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待代理模型列表超时: info=%#v, err=%v", info, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAppStartAgentChatUsesSavedEffort(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	created, err := app.CreateTask("代理聊天等级", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	if err := app.repository.SaveAgentEffortPreference(settings.AgentKindClaude, "high"); err != nil {
+		t.Fatalf("保存等级偏好 error = %v", err)
+	}
+	argsPath := writeFakeClaudeEffortScript(t, t.TempDir())
+
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	defer app.CloseAgentChat(created.ID, info.ID)
+	arguments := waitForAgentArgs(t, argsPath)
+	if strings.Contains(arguments, "--effort") {
+		t.Fatalf("新建会话不应通过 --effort 应用等级，启动参数 = %q", arguments)
+	}
+	requestsPath := filepath.Join(filepath.Dir(argsPath), "requests.txt")
+	deadline := time.Now().Add(5 * time.Second)
+	var requests string
+	for {
+		contents, err := os.ReadFile(requestsPath)
+		if err == nil && strings.Contains(string(contents), `"CLAUDE_CODE_EFFORT_LEVEL":"high"`) {
+			requests = string(contents)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待新会话思考等级控制请求超时: %q, err = %v", contents, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, want := range []string{`"effortLevel":"high"`, `"max_thinking_tokens":32000`} {
+		if !strings.Contains(requests, want) {
+			t.Fatalf("新建会话缺少思考等级控制请求 %s: %s", want, requests)
+		}
+	}
+	if info.Effort != "high" {
+		t.Fatalf("会话思考等级 = %q，期望 high", info.Effort)
+	}
+}
+
+func TestAppSetAgentEffortSavesAndClearsPreference(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	created, err := app.CreateTask("代理聊天等级", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeEffortScript(t, t.TempDir())
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	defer app.CloseAgentChat(created.ID, info.ID)
+	waitForAgentModels(t, app, created.ID, info.ID)
+
+	if err := app.SetAgentEffort(created.ID, info.ID, "high"); err != nil {
+		t.Fatalf("SetAgentEffort() error = %v", err)
+	}
+	current, err := app.GetAgentSession(created.ID, info.ID)
+	if err != nil {
+		t.Fatalf("GetAgentSession() error = %v", err)
+	}
+	if current.Effort != "high" {
+		t.Fatalf("会话思考等级 = %q，期望 high", current.Effort)
+	}
+	saved, err := app.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings() error = %v", err)
+	}
+	if got := saved.AgentEfforts[settings.AgentKindClaude]; got != "high" {
+		t.Fatalf("保存的 Claude 等级 = %q，期望 high", got)
+	}
+
+	if err := app.SetAgentEffort(created.ID, info.ID, ""); err != nil {
+		t.Fatalf("SetAgentEffort(default) error = %v", err)
+	}
+	saved, err = app.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings() error = %v", err)
+	}
+	if _, exists := saved.AgentEfforts[settings.AgentKindClaude]; exists {
+		t.Fatalf("选择默认后应清除保存的等级: %#v", saved.AgentEfforts)
+	}
+}
+
+func TestAppSetAgentModelClearsUnsupportedEffortPreference(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	created, err := app.CreateTask("代理聊天等级", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeEffortScript(t, t.TempDir())
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	defer app.CloseAgentChat(created.ID, info.ID)
+	waitForAgentModels(t, app, created.ID, info.ID)
+	if err := app.SetAgentEffort(created.ID, info.ID, "high"); err != nil {
+		t.Fatalf("SetAgentEffort() error = %v", err)
+	}
+
+	if err := app.SetAgentModel(created.ID, info.ID, "model-b"); err != nil {
+		t.Fatalf("SetAgentModel() error = %v", err)
+	}
+	current, err := app.GetAgentSession(created.ID, info.ID)
+	if err != nil {
+		t.Fatalf("GetAgentSession() error = %v", err)
+	}
+	if current.Model != "model-b" || current.Effort != "" {
+		t.Fatalf("切换模型后会话 = %q / %q，期望 model-b / 默认", current.Model, current.Effort)
+	}
+	saved, err := app.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings() error = %v", err)
+	}
+	if got := saved.AgentModels[settings.AgentKindClaude]; got != "model-b" {
+		t.Fatalf("保存的模型 = %q，期望 model-b", got)
+	}
+	if _, exists := saved.AgentEfforts[settings.AgentKindClaude]; exists {
+		t.Fatalf("等级回退默认后应清除保存的等级: %#v", saved.AgentEfforts)
+	}
+}
+
+func TestAppSetAgentEffortKeepsSessionWhenPreferenceSaveFails(t *testing.T) {
+	dataDirectory := t.TempDir()
+	app := newAppWithoutActiveTaskTemplate(t, dataDirectory)
+	created, err := app.CreateTask("代理聊天等级", "", task.DefaultColor)
+	if err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+	startTaskAndWait(t, app, created.ID)
+	writeFakeClaudeEffortScript(t, t.TempDir())
+	info, err := app.StartAgentChat(created.ID, "claude", "")
+	if err != nil {
+		t.Fatalf("StartAgentChat() error = %v", err)
+	}
+	waitForAgentModels(t, app, created.ID, info.ID)
+
+	dataPath := filepath.Join(dataDirectory, "tasks.json")
+	if err := os.Remove(dataPath); err != nil {
+		t.Fatalf("Remove(tasks.json) error = %v", err)
+	}
+	if err := os.Mkdir(dataPath, 0o700); err != nil {
+		t.Fatalf("Mkdir(tasks.json) error = %v", err)
+	}
+
+	if err := app.SetAgentEffort(created.ID, info.ID, "high"); err != nil {
+		t.Fatalf("保存偏好失败时 SetAgentEffort() error = %v", err)
+	}
+	current, err := app.GetAgentSession(created.ID, info.ID)
+	if err != nil {
+		t.Fatalf("GetAgentSession() error = %v", err)
+	}
+	if current.Effort != "high" {
+		t.Fatalf("当前会话思考等级 = %q，期望 high", current.Effort)
+	}
+	if err := app.CloseAgentChat(created.ID, info.ID); err != nil {
+		t.Fatalf("CloseAgentChat() error = %v", err)
+	}
+}

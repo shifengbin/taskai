@@ -84,6 +84,9 @@ const bindings = vi.hoisted(() => ({
   ResumeAgentChat: vi.fn(),
   AskAgentSideQuestion: vi.fn(),
   ForkAgentChat: vi.fn(),
+  SetAgentModel: vi.fn(),
+  SetAgentEffort: vi.fn(),
+  SetAgentPermissionMode: vi.fn(),
   SendAgentMessage: vi.fn(),
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
@@ -5555,4 +5558,101 @@ describe('App confirmation flows', () => {
     await user.click(within(dialog).getByRole('button', {name: '关闭会话'}))
     await waitFor(() => expect(bindings.CloseAgentChat).toHaveBeenCalledWith('task-1', 'working-session'))
   })
+  it('切换模型时回退不支持的思考等级并在失败时联合回滚', async () => {
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-effort'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-effort'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '等级会话历史'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'effort-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-effort',
+      model: 'model-a', effort: 'high',
+      models: [
+        {value: 'model-a', displayName: 'Model A', supportsEffort: true, effortLevels: [{value: 'low'}, {value: 'high'}]},
+        {value: 'model-b', displayName: 'Model B', supportsEffort: true, effortLevels: [{value: 'low'}]},
+      ],
+    })
+    render(<App/>)
+    expect(await screen.findByText('等级会话历史')).toBeInTheDocument()
+    const sessionProps = () => keepAlivePropsLog.entries.filter((props) => (props.session as {id?: string} | undefined)?.id === 'effort-session').at(-1)
+    const firstProps = sessionProps()
+    if (!firstProps) {
+      throw new Error('未记录会话 props')
+    }
+
+    bindings.SetAgentModel.mockRejectedValueOnce(new Error('切换模型失败'))
+    await act(async () => {
+      ;(firstProps.onSetModel as (model: string) => void)('model-b')
+    })
+    await waitFor(() => expect(bindings.SetAgentModel).toHaveBeenCalledWith('task-1', 'effort-session', 'model-b'))
+    await waitFor(() => {
+      const current = sessionProps()?.session as {model?: string; effort?: string} | undefined
+      expect(current?.model).toBe('model-a')
+      expect(current?.effort).toBe('high')
+    })
+
+    bindings.SetAgentModel.mockResolvedValue(undefined)
+    const retryProps = sessionProps()
+    if (!retryProps) {
+      throw new Error('未记录重试 props')
+    }
+    await act(async () => {
+      ;(retryProps.onSetModel as (model: string) => void)('model-b')
+    })
+    await waitFor(() => {
+      const current = sessionProps()?.session as {model?: string; effort?: string} | undefined
+      expect(current?.model).toBe('model-b')
+      expect(current?.effort).toBe('')
+    })
+  })
+
+  it('调整思考等级时乐观更新并在接口失败后回滚', async () => {
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-effort-update'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-effort-update'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '等级调整历史'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'effort-update-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-effort-update',
+      model: 'model-a', effort: '',
+      models: [{value: 'model-a', displayName: 'Model A', supportsEffort: true, effortLevels: [{value: 'low'}, {value: 'high'}]}],
+    })
+    let resolveSetEffort: (() => void) | undefined
+    bindings.SetAgentEffort.mockImplementation(() => new Promise<void>((resolve) => { resolveSetEffort = resolve }))
+    render(<App/>)
+    expect(await screen.findByText('等级调整历史')).toBeInTheDocument()
+    const sessionProps = () => keepAlivePropsLog.entries.filter((props) => (props.session as {id?: string} | undefined)?.id === 'effort-update-session').at(-1)
+    const props = sessionProps()
+    if (!props) {
+      throw new Error('未记录会话 props')
+    }
+    act(() => {
+      ;(props.onSetEffort as (effort: string) => void)('high')
+    })
+    await waitFor(() => expect(bindings.SetAgentEffort).toHaveBeenCalledWith('task-1', 'effort-update-session', 'high'))
+    expect((sessionProps()?.session as {effort?: string} | undefined)?.effort).toBe('high')
+    await act(async () => {
+      resolveSetEffort?.()
+      await Promise.resolve()
+    })
+
+    bindings.SetAgentEffort.mockRejectedValueOnce(new Error('切换等级失败'))
+    const beforeRollback = sessionProps()
+    if (!beforeRollback) {
+      throw new Error('未记录回滚前 props')
+    }
+    await act(async () => {
+      ;(beforeRollback.onSetEffort as (effort: string) => void)('low')
+      await Promise.resolve()
+    })
+    await waitFor(() => {
+      const current = sessionProps()?.session as {effort?: string} | undefined
+      expect(current?.effort).toBe('high')
+    })
+  })
+
 })

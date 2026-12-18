@@ -23,7 +23,7 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
 
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -38,7 +38,7 @@ func TestManagerStartsMultipleClaudeSessionsForSameTask(t *testing.T) {
 		t.Fatalf("就绪事件会话 ID = %q，期望 %q", ready.SessionID, info.ID)
 	}
 
-	second, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
+	second, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("第二次 Start() error = %v", err)
 	}
@@ -71,7 +71,7 @@ func TestManagerStartsClaudeSessionWithCustomCommand(t *testing.T) {
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", customPath)
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", customPath)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -89,7 +89,7 @@ func TestManagerStartsClaudeSessionWithCustomCommand(t *testing.T) {
 func TestManagerReportsMissingCustomCommand(t *testing.T) {
 	directory := t.TempDir()
 	manager := NewManager(func(Event) {})
-	if _, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", filepath.Join(directory, "missing-claude")); err == nil {
+	if _, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", filepath.Join(directory, "missing-claude")); err == nil {
 		t.Fatal("自定义命令不存在时未返回错误")
 	}
 }
@@ -110,7 +110,7 @@ done
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "")
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -198,7 +198,7 @@ func TestManagerStartsClaudeWithModelArguments(t *testing.T) {
 			events := make(chan Event, 100)
 			manager := NewManager(func(event Event) { events <- event })
 
-			info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, testCase.model, "")
+			info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, testCase.model, "", "")
 			if err != nil {
 				t.Fatalf("Start() error = %v", err)
 			}
@@ -259,7 +259,7 @@ done
 `
 	writeFakeAgent(t, directory, "codex", script)
 	manager := NewManager(func(Event) {})
-	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -280,7 +280,7 @@ func TestManagerStartsCodexWithoutUnavailableModel(t *testing.T) {
 	script := codexScriptWithModelList(`{"jsonrpc":"2.0","id":$id,"result":{"data":[{"id":"model-b","model":"model-b","displayName":"Model B"}]}}`)
 	writeFakeAgent(t, directory, "codex", script)
 	manager := NewManager(func(Event) {})
-	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -301,7 +301,7 @@ func TestManagerStartsCodexWithoutModelWhenValidationFails(t *testing.T) {
 	script := codexScriptWithModelList(`{"jsonrpc":"2.0","id":$id,"error":{"code":-32601,"message":"method not found"}}`)
 	writeFakeAgent(t, directory, "codex", script)
 	manager := NewManager(func(Event) {})
-	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	info, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -472,7 +472,7 @@ func TestManagerReportsUnexpectedAgentExit(t *testing.T) {
 
 	events := make(chan Event, 100)
 	manager := NewManager(func(event Event) { events <- event })
-	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
+	info, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}

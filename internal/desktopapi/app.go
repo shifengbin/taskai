@@ -1363,7 +1363,7 @@ func (app *App) StartAgentChat(taskID, agentKind, command string) (agent.Session
 	if err != nil {
 		return agent.SessionInfo{}, err
 	}
-	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode, current.AgentModels[agentKind], command)
+	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode, current.AgentModels[agentKind], current.AgentEfforts[agentKind], command)
 }
 
 func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef, command string) (agent.SessionInfo, error) {
@@ -1443,15 +1443,36 @@ func (app *App) SetAgentPermissionMode(taskID, sessionID, mode string) error {
 }
 
 func (app *App) SetAgentModel(taskID, sessionID, model string) error {
+	before, _ := app.agents.Get(taskID, sessionID)
 	if err := app.agents.SetModel(taskID, sessionID, model); err != nil {
 		return err
 	}
 	info, found := app.agents.Get(taskID, sessionID)
-	if !found || info.Model == "" {
+	if !found {
 		return nil
 	}
-	// 保存偏好失败只影响下次新建会话，不回滚当前会话已经生效的模型切换。
-	_ = app.repository.SaveAgentModelPreference(info.Agent, info.Model)
+	if info.Model != "" {
+		// 保存偏好失败只影响下次新建会话，不回滚当前会话已经生效的模型切换。
+		_ = app.repository.SaveAgentModelPreference(info.Agent, info.Model)
+	}
+	// 切换模型导致思考等级回退默认时，同步清除已保存的等级偏好。
+	if before.Effort != "" && info.Effort == "" {
+		_ = app.repository.SaveAgentEffortPreference(info.Agent, "")
+	}
+	return nil
+}
+
+// SetAgentEffort 调整会话思考等级，并按代理类型保存或清除等级偏好。
+func (app *App) SetAgentEffort(taskID, sessionID, effort string) error {
+	if err := app.agents.SetEffort(taskID, sessionID, effort); err != nil {
+		return err
+	}
+	info, found := app.agents.Get(taskID, sessionID)
+	if !found {
+		return nil
+	}
+	// 保存偏好失败只影响下次新建会话，不回滚当前会话已经生效的等级调整。
+	_ = app.repository.SaveAgentEffortPreference(info.Agent, info.Effort)
 	return nil
 }
 

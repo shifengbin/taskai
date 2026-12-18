@@ -156,12 +156,22 @@ const maxAgentModelLength = 200
 // NormalizeAgentModels 只保留 claude/codex 两个代理的模型偏好，
 // 去掉值两端空白，并丢弃空值或过长的模型名。
 func NormalizeAgentModels(models map[string]string) map[string]string {
-	if len(models) == 0 {
+	return normalizeAgentPreferences(models)
+}
+
+// NormalizeAgentEfforts 只保留 claude/codex 两个代理的思考等级偏好，
+// 去掉值两端空白，并丢弃空值或过长的等级名。
+func NormalizeAgentEfforts(efforts map[string]string) map[string]string {
+	return normalizeAgentPreferences(efforts)
+}
+
+func normalizeAgentPreferences(values map[string]string) map[string]string {
+	if len(values) == 0 {
 		return nil
 	}
 	normalized := make(map[string]string, 2)
 	for _, agent := range []string{AgentKindClaude, AgentKindCodex} {
-		value := strings.TrimSpace(models[agent])
+		value := strings.TrimSpace(values[agent])
 		if value == "" || len(value) > maxAgentModelLength {
 			continue
 		}
@@ -334,6 +344,7 @@ type Settings struct {
 	AgentChatBackground          string                   `json:"agentChatBackground"`
 	AgentChatDisplayStyle        AgentChatDisplayStyle    `json:"agentChatDisplayStyle"`
 	AgentModels                  map[string]string        `json:"agentModels,omitempty"`
+	AgentEfforts                 map[string]string        `json:"agentEfforts,omitempty"`
 	ActiveTaskStatus             TaskStatus               `json:"activeTaskStatus"`
 	StatusManagementMode         StatusManagementMode     `json:"statusManagementMode"`
 	StatusManagementHTTPPort     int                      `json:"statusManagementHTTPPort"`
@@ -1098,6 +1109,7 @@ func Validate(next Settings) (Settings, error) {
 	next.AgentChatBackground = background
 	next.AgentChatDisplayStyle = NormalizeAgentChatDisplayStyle(next.AgentChatDisplayStyle)
 	next.AgentModels = NormalizeAgentModels(next.AgentModels)
+	next.AgentEfforts = NormalizeAgentEfforts(next.AgentEfforts)
 	next.TerminalFontFamily = strings.TrimSpace(next.TerminalFontFamily)
 	next.TerminalFontSize = NormalizeTerminalFontSize(next.TerminalFontSize)
 	next.TerminalTheme = NormalizeTerminalTheme(next.TerminalTheme)

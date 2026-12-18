@@ -123,6 +123,24 @@ describe('agent session reducer', () => {
     expect(ready.commands).toEqual([{name: 'compact', kind: 'command'}])
   })
 
+  it('syncs session effort from readiness and commands events including clearing to default', () => {
+    const models = [{
+      value: 'model-a', displayName: 'Model A', supportsEffort: true,
+      effortLevels: [{value: 'low'}, {value: 'high', description: '深入思考'}],
+    }]
+    const session = createAgentSessionRecord({...baseSession, effort: 'high', models})
+    const ready = applyAgentSessionEvent(session, event('session.ready', {mode: 'bypass', sessionRef: 'ref-1', effort: ''}))
+    expect(ready.effort).toBe('')
+    expect(ready.models?.[0].effortLevels).toEqual(models[0].effortLevels)
+
+    const updated = applyAgentSessionEvent(ready, event('commands.updated', {model: 'model-a', effort: 'low', models}))
+    expect(updated.effort).toBe('low')
+    expect(updated.models?.[0].effortLevels).toEqual(models[0].effortLevels)
+
+    const cleared = applyAgentSessionEvent(updated, event('commands.updated', {effort: ''}))
+    expect(cleared.effort).toBe('')
+  })
+
   it('maps working and exited states to statuses', () => {
     const session = createAgentSessionRecord(baseSession)
     expect(applyAgentSessionEvent(session, event('turn.started')).status).toBe('working')

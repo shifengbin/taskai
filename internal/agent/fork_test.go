@@ -55,7 +55,7 @@ for arg in "$@"; do
   prev="$arg"
 done
 printf '%s\n' "$@" > "args-$sid.txt"
-while IFS= read -r line; do :; done
+while IFS= read -r line; do printf '%s\n' "$line" >> "requests-$sid.txt"; done
 `
 }
 
@@ -65,7 +65,7 @@ func TestManagerForksClaudeSession(t *testing.T) {
 	writeFakeAgent(t, directory, "claude", claudeForkScript())
 	manager := NewManager(func(Event) {})
 
-	source, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeApproval, "model-a", "")
+	source, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeApproval, "model-a", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -100,7 +100,7 @@ func TestManagerForkRejectsEmptyClaudeSession(t *testing.T) {
 	directory := t.TempDir()
 	writeFakeAgent(t, directory, "claude", claudeForkScript())
 	manager := NewManager(func(Event) {})
-	source, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
+	source, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -121,7 +121,7 @@ func TestManagerForkFailureCleansUpClaudeSession(t *testing.T) {
 	directory := t.TempDir()
 	writeFakeAgent(t, directory, "claude", claudeForkScript())
 	manager := NewManager(func(Event) {})
-	source, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "")
+	source, err := manager.Start("task-1", directory, AgentClaude, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -145,7 +145,7 @@ func TestManagerForkFailureCleansUpClaudeSession(t *testing.T) {
 	}
 }
 
-func codexForkScript(resumeResult string) string {
+func codexForkScript(forkResponse string) string {
 	return `#!/bin/sh
 while IFS= read -r line; do
   printf '%s\n' "$line" >> requests.txt
@@ -153,11 +153,11 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"thread/start"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-source","model":"model-a"}}}\n' "$id" ;;
-    *'"method":"thread/fork"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-forked","model":"model-a"}}}\n' "$id" ;;
-    *'"method":"thread/resume"'*) printf '{"jsonrpc":"2.0","id":%s,"result":` + resumeResult + `}\n' "$id" ;;
+    *'"method":"thread/fork"'*) printf '{"jsonrpc":"2.0","id":%s,` + forkResponse + `}\n' "$id" ;;
+    *'"method":"thread/resume"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thread-resumed","model":"model-a"}}}\n' "$id" ;;
     *'"method":"thread/delete"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"skills/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[]}}\n' "$id" ;;
-    *'"method":"model/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"model-a","model":"model-a","displayName":"A","description":"A"}]}}\n' "$id" ;;
+    *'"method":"model/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"model-a","model":"model-a","displayName":"A","description":"A","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"低"},{"reasoningEffort":"high","description":"高"}]}]}}\n' "$id" ;;
   esac
 done
 `
@@ -166,9 +166,9 @@ done
 func TestManagerForksCodexThread(t *testing.T) {
 	t.Setenv("CODEX_HOME", t.TempDir())
 	directory := t.TempDir()
-	writeFakeAgent(t, directory, "codex", codexForkScript(`{"thread":{"id":"thread-forked","model":"model-a"}}`))
+	writeFakeAgent(t, directory, "codex", codexForkScript(`"result":{"thread":{"id":"thread-forked","model":"model-a"}}`))
 	manager := NewManager(func(Event) {})
-	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "")
+	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "model-a", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -187,6 +187,9 @@ func TestManagerForksCodexThread(t *testing.T) {
 		t.Fatalf("fork 会话信息 = %#v", forked)
 	}
 	requests := readFakeAgentRequests(t, directory)
+	if strings.Contains(requests, `"method":"thread/resume"`) {
+		t.Fatalf("fork 新会话不应恢复源进程占用的线程: %s", requests)
+	}
 	forkLine := requestLineContaining(t, requests, `"method":"thread/fork"`)
 	for _, want := range []string{
 		`"threadId":"thread-source"`,
@@ -204,9 +207,9 @@ func TestManagerForksCodexThread(t *testing.T) {
 func TestManagerForkRejectsEmptyCodexThread(t *testing.T) {
 	t.Setenv("CODEX_HOME", t.TempDir())
 	directory := t.TempDir()
-	writeFakeAgent(t, directory, "codex", codexForkScript(`{"thread":{"id":"thread-forked","model":"model-a"}}`))
+	writeFakeAgent(t, directory, "codex", codexForkScript(`"result":{"thread":{"id":"thread-forked","model":"model-a"}}`))
 	manager := NewManager(func(Event) {})
-	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "")
+	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -216,19 +219,19 @@ func TestManagerForkRejectsEmptyCodexThread(t *testing.T) {
 	}
 }
 
-func TestManagerForkCodexResumeFailureCleansUp(t *testing.T) {
+func TestManagerForkCodexFailureReturnsError(t *testing.T) {
 	t.Setenv("CODEX_HOME", t.TempDir())
 	directory := t.TempDir()
-	writeFakeAgent(t, directory, "codex", codexForkScript(`{"error":{"code":-1,"message":"resume failed"}}`))
+	writeFakeAgent(t, directory, "codex", codexForkScript(`"error":{"code":-1,"message":"fork failed"}`))
 	manager := NewManager(func(Event) {})
-	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "")
+	source, err := manager.Start("task-1", directory, AgentCodex, settings.AgentChatPermissionModeBypass, "", "", "")
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
 	defer manager.Close("task-1", source.ID)
 	writeCodexForkFixture(t, directory, source.SessionRef)
-	if _, err := manager.Fork("task-1", source.ID); err == nil {
-		t.Fatal("fork 新会话恢复失败时应返回错误")
+	if _, err := manager.Fork("task-1", source.ID); err == nil || !strings.Contains(err.Error(), "复制 codex 线程") {
+		t.Fatalf("fork 失败 error = %v", err)
 	}
 	manager.mu.Lock()
 	sessionCount := len(manager.sessions)
@@ -236,8 +239,7 @@ func TestManagerForkCodexResumeFailureCleansUp(t *testing.T) {
 	if sessionCount != 1 {
 		t.Fatalf("fork 失败后会话数 = %d，期望 1", sessionCount)
 	}
-	requests := readFakeAgentRequests(t, directory)
-	if !strings.Contains(requests, `"method":"thread/delete"`) {
-		t.Fatalf("fork 失败后未清理复制线程: %s", requests)
+	if _, found := manager.Get("task-1", source.ID); !found {
+		t.Fatal("fork 失败不应移除源会话")
 	}
 }

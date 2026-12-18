@@ -39,12 +39,20 @@ func (session *Session) startCodex() error {
 	if err := session.rpcNotify("initialized", nil); err != nil {
 		return err
 	}
-	// 新建会话先校验保存的模型，模型不可用或校验失败时回退默认模型。
+	// 新建会话先校验保存的模型和思考等级，不可用或校验失败时回退默认值。
 	model := ""
+	var models []ModelInfo
+	session.mu.Lock()
+	requestedModel := session.model
+	requestedEffort := session.effort
+	session.mu.Unlock()
 	if session.resumeRef == "" {
-		model = session.model
-		if model != "" && !codexModelAvailable(session.fetchCodexModels(), model) {
-			model = ""
+		model = requestedModel
+		if model != "" || requestedEffort != "" {
+			models = session.fetchCodexModels()
+			if model != "" && !codexModelAvailable(models, model) {
+				model = ""
+			}
 		}
 	}
 	var threadResult json.RawMessage
@@ -60,6 +68,21 @@ func (session *Session) startCodex() error {
 		}, handshakeTimeout)
 		if err != nil {
 			return fmt.Errorf("恢复 codex 线程: %w", err)
+		}
+	} else if session.forkRef != "" {
+		// 在本进程内直接复制源线程，避免源进程仍持有新分叉线程的写入锁。
+		params := map[string]any{
+			"threadId":       session.forkRef,
+			"cwd":            session.Directory,
+			"approvalPolicy": codexApprovalPolicy(session.Mode),
+			"sandbox":        codexSandboxMode(session.Mode),
+		}
+		if model != "" {
+			params["model"] = model
+		}
+		threadResult, err = session.rpcRequest("thread/fork", params, handshakeTimeout)
+		if err != nil {
+			return fmt.Errorf("复制 codex 线程: %w", err)
 		}
 	} else {
 		params := map[string]any{
@@ -77,11 +100,13 @@ func (session *Session) startCodex() error {
 	}
 	var thread struct {
 		Thread struct {
-			ID    string `json:"id"`
-			Model string `json:"model"`
-			Name  string `json:"name"`
+			ID              string `json:"id"`
+			Model           string `json:"model"`
+			Name            string `json:"name"`
+			ReasoningEffort string `json:"reasoningEffort"`
 		} `json:"thread"`
-		Model string `json:"model"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoningEffort"`
 	}
 	if err := json.Unmarshal(threadResult, &thread); err != nil {
 		return fmt.Errorf("解析 codex 线程: %w", err)
@@ -100,6 +125,22 @@ func (session *Session) startCodex() error {
 		session.title = name
 		session.titleResolved = true
 	}
+	if session.resumeRef == "" {
+		if len(models) > 0 {
+			session.models = models
+		}
+		effort := requestedEffort
+		if effort != "" && !modelEffortSupported(models, session.model, effort) {
+			effort = ""
+		}
+		session.effort = effort
+	} else {
+		reportedEffort := strings.TrimSpace(thread.ReasoningEffort)
+		if reportedEffort == "" {
+			reportedEffort = strings.TrimSpace(thread.Thread.ReasoningEffort)
+		}
+		session.effort = reportedEffort
+	}
 	session.mu.Unlock()
 
 	commands := codexAppCommands()
@@ -109,8 +150,10 @@ func (session *Session) startCodex() error {
 	session.skills = skills
 	session.state = StateIdle
 	model = session.model
+	effort := session.effort
+	models = append([]ModelInfo(nil), session.models...)
 	session.mu.Unlock()
-	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Model: model})
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort})
 	session.markReady()
 	go session.refreshCodexModels()
 	return nil
@@ -123,11 +166,15 @@ func (session *Session) refreshCodexModels() {
 	}
 	session.mu.Lock()
 	session.models = models
+	if session.effort != "" && !modelEffortSupported(models, session.model, session.effort) {
+		session.effort = ""
+	}
 	commands := append([]Command(nil), session.commands...)
 	skills := append([]Skill(nil), session.skills...)
 	model := session.model
+	effort := session.effort
 	session.mu.Unlock()
-	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model})
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort})
 }
 
 func codexInitializeParams() map[string]any {
@@ -203,11 +250,15 @@ func (session *Session) fetchCodexModels() []ModelInfo {
 	}
 	var response struct {
 		Data []struct {
-			ID          string `json:"id"`
-			Model       string `json:"model"`
-			DisplayName string `json:"displayName"`
-			Description string `json:"description"`
-			Hidden      bool   `json:"hidden"`
+			ID                        string `json:"id"`
+			Model                     string `json:"model"`
+			DisplayName               string `json:"displayName"`
+			Description               string `json:"description"`
+			Hidden                    bool   `json:"hidden"`
+			SupportedReasoningEfforts []struct {
+				ReasoningEffort string `json:"reasoningEffort"`
+				Description     string `json:"description"`
+			} `json:"supportedReasoningEfforts"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(result, &response); err != nil {
@@ -225,7 +276,17 @@ func (session *Session) fetchCodexModels() []ModelInfo {
 		if value == "" {
 			continue
 		}
-		models = append(models, ModelInfo{Value: value, DisplayName: model.DisplayName, Description: model.Description})
+		effortLevels := make([]EffortLevel, 0, len(model.SupportedReasoningEfforts))
+		for _, option := range model.SupportedReasoningEfforts {
+			if option.ReasoningEffort == "" {
+				continue
+			}
+			effortLevels = append(effortLevels, EffortLevel{Value: option.ReasoningEffort, Description: option.Description})
+		}
+		models = append(models, ModelInfo{
+			Value: value, DisplayName: model.DisplayName, Description: model.Description,
+			SupportsEffort: len(effortLevels) > 0, EffortLevels: effortLevels,
+		})
 	}
 	return models
 }
@@ -300,6 +361,7 @@ func (session *Session) sendCodex(parts []InputPart) error {
 	threadID := session.sessionRef
 	mode := session.Mode
 	model := session.model
+	effort := session.effort
 	session.mu.Unlock()
 	if threadID == "" {
 		return errors.New("codex 线程尚未就绪")
@@ -317,6 +379,9 @@ func (session *Session) sendCodex(parts []InputPart) error {
 	}
 	if model != "" {
 		params["model"] = model
+	}
+	if effort != "" {
+		params["effort"] = effort
 	}
 	result, err := session.rpcRequest("turn/start", params, handshakeTimeout)
 	if err != nil {
@@ -378,6 +443,7 @@ func (session *Session) askCodexSideQuestion(question string) (string, error) {
 			"threadId":              mainThreadID,
 			"cwd":                   directory,
 			"ephemeral":             true,
+			"excludeTurns":          true,
 			"approvalPolicy":        "never",
 			"sandbox":               "read-only",
 			"developerInstructions": codexSideChatInstructions,
@@ -514,45 +580,6 @@ func (session *Session) handleCodexSideNotification(method string, params json.R
 		}
 	}
 	return true
-}
-
-// forkCodexThread 在源会话的 app-server 上复制当前线程，返回新线程 ID。
-func (session *Session) forkCodexThread() (string, error) {
-	session.mu.Lock()
-	threadID := session.sessionRef
-	directory := session.Directory
-	mode := session.Mode
-	model := session.model
-	unavailable := session.closed || session.state == StateExited || threadID == ""
-	session.mu.Unlock()
-	if unavailable {
-		return "", errors.New("当前会话还没有可复制的内容，请先发送一条消息")
-	}
-	params := map[string]any{
-		"threadId":       threadID,
-		"cwd":            directory,
-		"approvalPolicy": codexApprovalPolicy(mode),
-		"sandbox":        codexSandboxMode(mode),
-	}
-	if model != "" {
-		params["model"] = model
-	}
-	result, err := session.rpcRequest("thread/fork", params, handshakeTimeout)
-	if err != nil {
-		return "", fmt.Errorf("复制 codex 线程: %w", err)
-	}
-	var response struct {
-		Thread struct {
-			ID string `json:"id"`
-		} `json:"thread"`
-	}
-	if err := json.Unmarshal(result, &response); err != nil {
-		return "", fmt.Errorf("解析复制的 codex 线程: %w", err)
-	}
-	if response.Thread.ID == "" {
-		return "", errors.New("codex app-server 未返回复制线程 ID")
-	}
-	return response.Thread.ID, nil
 }
 
 // steerCodex 把消息插入 Codex 正在执行的回合。

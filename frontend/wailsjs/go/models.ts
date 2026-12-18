@@ -60,6 +60,20 @@ export namespace agent {
 	        this.kind = source["kind"];
 	    }
 	}
+	export class EffortLevel {
+	    value: string;
+	    description?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new EffortLevel(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.value = source["value"];
+	        this.description = source["description"];
+	    }
+	}
 	export class ExternalSessionSummary {
 	    agent: string;
 	    sessionRef: string;
@@ -198,6 +212,8 @@ export namespace agent {
 	    displayName: string;
 	    description?: string;
 	    resolvedModel?: string;
+	    supportsEffort?: boolean;
+	    effortLevels?: EffortLevel[];
 	
 	    static createFrom(source: any = {}) {
 	        return new ModelInfo(source);
@@ -209,7 +225,27 @@ export namespace agent {
 	        this.displayName = source["displayName"];
 	        this.description = source["description"];
 	        this.resolvedModel = source["resolvedModel"];
+	        this.supportsEffort = source["supportsEffort"];
+	        this.effortLevels = this.convertValues(source["effortLevels"], EffortLevel);
 	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class QuestionAnswer {
 	    questionId: string;
@@ -254,6 +290,7 @@ export namespace agent {
 	    models?: ModelInfo[];
 	    commands?: Command[];
 	    skills?: Skill[];
+	    effort: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new SessionInfo(source);
@@ -273,6 +310,7 @@ export namespace agent {
 	        this.models = this.convertValues(source["models"], ModelInfo);
 	        this.commands = this.convertValues(source["commands"], Command);
 	        this.skills = this.convertValues(source["skills"], Skill);
+	        this.effort = source["effort"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -802,6 +840,7 @@ export namespace settings {
 	    agentChatBackground: string;
 	    agentChatDisplayStyle: string;
 	    agentModels?: Record<string, string>;
+	    agentEfforts?: Record<string, string>;
 	    activeTaskStatus: string;
 	    statusManagementMode: string;
 	    statusManagementHTTPPort: number;
@@ -837,6 +876,7 @@ export namespace settings {
 	        this.agentChatBackground = source["agentChatBackground"];
 	        this.agentChatDisplayStyle = source["agentChatDisplayStyle"];
 	        this.agentModels = source["agentModels"];
+	        this.agentEfforts = source["agentEfforts"];
 	        this.activeTaskStatus = source["activeTaskStatus"];
 	        this.statusManagementMode = source["statusManagementMode"];
 	        this.statusManagementHTTPPort = source["statusManagementHTTPPort"];

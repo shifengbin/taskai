@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	claudeTitleTimeout    = 30 * time.Second
-	claudeTitleRetryDelay = 3 * time.Second
-	maxClaudeTitleRetries = 5
+	claudeTitleTimeout         = 30 * time.Second
+	claudeTitleRetryDelay      = 3 * time.Second
+	maxClaudeTitleRetries      = 5
+	claudeThinkingEnableBudget = 32000
 )
 
 // claudeSideQuestionTimeout 是单次旁问等待答案的最长时间，测试中可缩短。
@@ -34,6 +35,16 @@ func (session *Session) startClaude() error {
 		session.titleResolved = true
 		session.mu.Unlock()
 	}
+	// 恢复会话沿用原会话记录中的思考等级，不使用按代理保存的偏好。
+	if session.resumeRef != "" && session.forkRef == "" && session.effort == "" {
+		if effort := readClaudeSessionEffort(session.Directory, session.resumeRef); effort != "" {
+			session.mu.Lock()
+			if session.effort == "" {
+				session.effort = effort
+			}
+			session.mu.Unlock()
+		}
+	}
 	arguments := session.claudeArguments()
 	started, err := startAgentProcess(session.executable(), session.Directory, arguments, []string{"TASKAI_TASK_ID=" + session.TaskID})
 	if err != nil {
@@ -48,6 +59,15 @@ func (session *Session) startClaude() error {
 		"hooks":         map[string]any{},
 		"sdkMcpServers": []any{},
 	})
+	// 明确思考等级在首个回合前通过控制请求应用，同时覆盖本机 effort 环境并开启思考；
+	// 选择默认时不发送任何控制，完全沿用 CLI/用户自己的配置。
+	session.mu.Lock()
+	initialEffort := session.effort
+	session.mu.Unlock()
+	if initialEffort != "" {
+		_ = session.sendClaudeEffortControl(newSessionRef(), initialEffort)
+		_ = session.sendClaudeThinkingControl(newSessionRef(), initialEffort)
+	}
 	session.markReady()
 	return nil
 }
@@ -100,6 +120,7 @@ func (session *Session) markReady() {
 	mode := string(session.Mode)
 	sessionRef := session.sessionRef
 	model := session.model
+	effort := session.effort
 	models := append([]ModelInfo(nil), session.models...)
 	commands := append([]Command(nil), session.commands...)
 	skills := append([]Skill(nil), session.skills...)
@@ -111,6 +132,7 @@ func (session *Session) markReady() {
 		Models:     models,
 		Commands:   commands,
 		Skills:     skills,
+		Effort:     effort,
 	})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 }
@@ -571,6 +593,52 @@ func (session *Session) handleClaudeCommandLifecycle(line []byte) {
 	session.mu.Unlock()
 }
 
+// readClaudeSessionEffort 读取 Claude 会话记录中最后一条主要助手消息的思考等级。
+func readClaudeSessionEffort(directory, sessionRef string) string {
+	source, err := findClaudeHistorySource(directory, sessionRef)
+	if err != nil || len(source.files) == 0 {
+		return ""
+	}
+	effort := ""
+	_ = scanHistoryLines(source.files[0], func(line []byte) error {
+		var entry claudeHistoryLine
+		if json.Unmarshal(line, &entry) != nil || entry.IsMeta || entry.IsSidechain || entry.Type != "assistant" {
+			return nil
+		}
+		if value := strings.TrimSpace(entry.Effort); value != "" {
+			effort = value
+		}
+		return nil
+	})
+	return effort
+}
+
+// claudeModelEffortSupported 判断当前模型是否支持指定思考等级；缺少模型元数据或匹配不到模型时不做判断。
+func claudeModelEffortSupported(models []ModelInfo, model, effort string) bool {
+	if effort == "" || len(models) == 0 {
+		return true
+	}
+	candidate := strings.TrimSpace(model)
+	if candidate == "" {
+		candidate = "default"
+	}
+	for _, item := range models {
+		if item.Value != candidate && (item.ResolvedModel == "" || item.ResolvedModel != candidate) {
+			continue
+		}
+		if !item.SupportsEffort {
+			return false
+		}
+		for _, level := range item.EffortLevels {
+			if level.Value == effort {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func (session *Session) handleClaudeInit(line []byte) {
 	var message struct {
 		SessionID             string   `json:"session_id"`
@@ -621,16 +689,25 @@ func (session *Session) handleClaudeInit(line []byte) {
 	if session.state == StateStarting {
 		session.state = StateIdle
 	}
+	clearedEffort := false
+	if session.effort != "" && !claudeModelEffortSupported(session.models, session.model, session.effort) {
+		session.effort = ""
+		clearedEffort = true
+	}
 	model := session.model
+	effort := session.effort
 	models := append([]ModelInfo(nil), session.models...)
 	sessionRef := session.sessionRef
 	mode := string(session.Mode)
 	state := session.state
 	session.mu.Unlock()
 
-	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model})
+	if clearedEffort {
+		_ = session.clearClaudeEffort()
+	}
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort})
 	session.emit(EventSessionReady, SessionReadyData{
-		Model: model, Models: models, SessionRef: sessionRef, Mode: mode, Commands: commands, Skills: skills,
+		Model: model, Models: models, SessionRef: sessionRef, Mode: mode, Commands: commands, Skills: skills, Effort: effort,
 	})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 }
@@ -906,10 +983,12 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 					Builtin      bool   `json:"builtin"`
 				} `json:"commands"`
 				Models []struct {
-					Value         string `json:"value"`
-					DisplayName   string `json:"displayName"`
-					Description   string `json:"description"`
-					ResolvedModel string `json:"resolvedModel"`
+					Value                 string   `json:"value"`
+					DisplayName           string   `json:"displayName"`
+					Description           string   `json:"description"`
+					ResolvedModel         string   `json:"resolvedModel"`
+					SupportsEffort        bool     `json:"supportsEffort"`
+					SupportedEffortLevels []string `json:"supportedEffortLevels"`
 				} `json:"models"`
 			} `json:"response"`
 		} `json:"response"`
@@ -931,6 +1010,10 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 	if activeTitleRequest {
 		session.claudeTitleRequest = ""
 		session.titleGenerating = false
+	}
+	effortChange, isEffortRequest := session.pendingEffortChanges[message.Response.RequestID]
+	if isEffortRequest {
+		delete(session.pendingEffortChanges, message.Response.RequestID)
 	}
 	session.mu.Unlock()
 	if isSideQuestion {
@@ -968,6 +1051,30 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 		}
 		return
 	}
+	if isEffortRequest {
+		if message.Response.Subtype == "error" {
+			reason := strings.TrimSpace(message.Response.Error)
+			if reason == "" {
+				reason = "思考等级调整失败"
+			}
+			session.mu.Lock()
+			restored := false
+			if !effortChange.handled && session.effort == effortChange.next {
+				session.effort = effortChange.previous
+				restored = true
+			}
+			effortChange.handled = true
+			previous := effortChange.previous
+			session.mu.Unlock()
+			if restored {
+				session.emitCommandsUpdated()
+				_ = session.sendClaudeEffortControl(newSessionRef(), previous)
+				_ = session.sendClaudeThinkingControl(newSessionRef(), previous)
+			}
+			session.emit(EventError, ErrorEventData{Message: reason})
+		}
+		return
+	}
 	if message.Response.Subtype == "error" && message.Response.Error != "" {
 		session.emit(EventError, ErrorEventData{Message: message.Response.Error})
 		return
@@ -981,8 +1088,17 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 	}
 	models := make([]ModelInfo, 0, len(message.Response.Response.Models))
 	for _, model := range message.Response.Response.Models {
+		effortLevels := make([]EffortLevel, 0, len(model.SupportedEffortLevels))
+		if model.SupportsEffort {
+			for _, level := range model.SupportedEffortLevels {
+				if level != "" {
+					effortLevels = append(effortLevels, EffortLevel{Value: level})
+				}
+			}
+		}
 		models = append(models, ModelInfo{
 			Value: model.Value, DisplayName: model.DisplayName, Description: model.Description, ResolvedModel: model.ResolvedModel,
+			SupportsEffort: model.SupportsEffort, EffortLevels: effortLevels,
 		})
 	}
 	if len(commands) == 0 && len(models) == 0 {
@@ -999,10 +1115,55 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 	} else {
 		models = append([]ModelInfo(nil), session.models...)
 	}
+	clearedEffort := false
+	if session.effort != "" && !claudeModelEffortSupported(session.models, session.model, session.effort) {
+		session.effort = ""
+		clearedEffort = true
+	}
 	model := session.model
+	effort := session.effort
 	skills := append([]Skill(nil), session.skills...)
 	session.mu.Unlock()
-	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model})
+	if clearedEffort {
+		_ = session.clearClaudeEffort()
+	}
+	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort})
+}
+
+// clearClaudeEffort 清除会话级思考等级和思考开关覆盖，恢复 CLI/用户默认配置。
+func (session *Session) clearClaudeEffort() error {
+	return errors.Join(
+		session.sendClaudeEffortControl(newSessionRef(), ""),
+		session.sendClaudeThinkingControl(newSessionRef(), ""),
+	)
+}
+
+// sendClaudeEffortControl 发送思考等级覆盖请求；空等级恢复 CLI/用户默认配置。
+func (session *Session) sendClaudeEffortControl(requestID, effort string) error {
+	var settingsValue map[string]any
+	if effort == "" {
+		settingsValue = map[string]any{"effortLevel": nil, "env": nil}
+	} else {
+		// CLAUDE_CODE_EFFORT_LEVEL 的优先级高于 effortLevel 和 --effort，需要一起覆盖。
+		settingsValue = map[string]any{
+			"effortLevel": effort,
+			"env":         map[string]any{"CLAUDE_CODE_EFFORT_LEVEL": effort},
+		}
+	}
+	return session.sendClaudeControlWithID("apply_flag_settings", requestID, map[string]any{
+		"settings": settingsValue,
+	})
+}
+
+// sendClaudeThinkingControl 在明确等级时开启思考，默认等级时恢复会话默认思考设置。
+func (session *Session) sendClaudeThinkingControl(requestID, effort string) error {
+	var budget any
+	if effort != "" {
+		budget = claudeThinkingEnableBudget
+	}
+	return session.sendClaudeControlWithID("set_max_thinking_tokens", requestID, map[string]any{
+		"max_thinking_tokens": budget,
+	})
 }
 
 func claudeAttachmentBlock(attachment Attachment, model string) ([]map[string]any, error) {

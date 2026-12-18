@@ -75,3 +75,60 @@ func TestRepositorySaveSettingsPreservesAgentModels(t *testing.T) {
 		t.Fatalf("重新加载后 Claude = %q", got)
 	}
 }
+
+func TestRepositoryAgentEffortPreference(t *testing.T) {
+	dataPath := filepath.Join(t.TempDir(), "state.json")
+	repository := New(dataPath, settings.Default(t.TempDir()))
+
+	if err := repository.SaveAgentEffortPreference(settings.AgentKindClaude, "  high  "); err != nil {
+		t.Fatalf("保存 Claude 等级偏好 error = %v", err)
+	}
+	if err := repository.SaveAgentEffortPreference(settings.AgentKindCodex, "low"); err != nil {
+		t.Fatalf("保存 Codex 等级偏好 error = %v", err)
+	}
+	data, err := repository.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := map[string]string{"claude": "high", "codex": "low"}
+	if !reflect.DeepEqual(data.Settings.AgentEfforts, want) {
+		t.Fatalf("AgentEfforts = %#v, want %#v", data.Settings.AgentEfforts, want)
+	}
+
+	if err := repository.SaveAgentEffortPreference(settings.AgentKindClaude, ""); err != nil {
+		t.Fatalf("清除 Claude 等级偏好 error = %v", err)
+	}
+	data, err = repository.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want = map[string]string{"codex": "low"}
+	if !reflect.DeepEqual(data.Settings.AgentEfforts, want) {
+		t.Fatalf("清除后 AgentEfforts = %#v, want %#v", data.Settings.AgentEfforts, want)
+	}
+	if err := repository.SaveAgentEffortPreference("cursor", "high"); err == nil {
+		t.Fatal("未知代理类型未返回错误")
+	}
+}
+
+func TestRepositorySaveSettingsPreservesAgentEfforts(t *testing.T) {
+	dataPath := filepath.Join(t.TempDir(), "state.json")
+	repository := New(dataPath, settings.Default(t.TempDir()))
+	if err := repository.SaveAgentEffortPreference(settings.AgentKindClaude, "high"); err != nil {
+		t.Fatalf("保存等级偏好 error = %v", err)
+	}
+	current, err := repository.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	stale := current.Settings
+	stale.AgentEfforts = nil
+
+	saved, err := repository.SaveSettings(stale)
+	if err != nil {
+		t.Fatalf("SaveSettings() error = %v", err)
+	}
+	if got := saved.AgentEfforts[settings.AgentKindClaude]; got != "high" {
+		t.Fatalf("旧设置快照覆盖了等级偏好，Claude = %q", got)
+	}
+}

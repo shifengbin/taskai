@@ -342,6 +342,10 @@ export function SendAgentMessage(arg1, arg2, arg3) {
   return window['go']['main']['App']['SendAgentMessage'](arg1, arg2, arg3);
 }
 
+export function SetAgentEffort(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SetAgentEffort'](arg1, arg2, arg3);
+}
+
 export function SetAgentModel(arg1, arg2, arg3) {
   return window['go']['main']['App']['SetAgentModel'](arg1, arg2, arg3);
 }

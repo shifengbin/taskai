@@ -29,12 +29,26 @@ describe('Nebula visual tokens', () => {
       'surface-2': 'var(--snap-surface-2)',
       detail: 'var(--snap-detail)',
       overlay: 'var(--snap-overlay)',
+      drawer: 'var(--snap-drawer)',
+      'drawer-header': 'var(--snap-drawer-header)',
       ink: 'var(--snap-ink)',
       muted: 'var(--snap-muted)',
       outline: 'var(--snap-outline)',
       cobalt: 'rgb(var(--snap-cobalt-rgb) / <alpha-value>)',
       violet: 'var(--snap-violet)',
     })
+  })
+
+  it('uses 30% transparency surfaces for side question drawer and opaque header', () => {
+    const styles = readFileSync('src/style.css', 'utf8')
+    expect(styles).toContain('--snap-drawer: rgba(255, 255, 255, 0.7);')
+    expect(styles).toContain('--snap-drawer-header: rgba(255, 255, 255, 0.97);')
+    expect(styles).toContain('--snap-drawer: rgba(22, 29, 54, 0.7);')
+    expect(styles).toContain('--snap-drawer-header: rgba(22, 29, 54, 0.97);')
+    const compactStyles = readFileSync('src/compact-chat.css', 'utf8')
+    expect(compactStyles).toContain('--compact-drawer-bg: rgba(255, 255, 255, 0.7);')
+    expect(compactStyles).toContain('--compact-drawer-bg: rgba(33, 33, 33, 0.7);')
+    expect(compactStyles).toContain('[data-testid^="agent-side-question-"]:not([data-testid="agent-side-question-panel"])')
   })
 
   it('defines RGB channels for cobalt so opacity modifiers render', () => {

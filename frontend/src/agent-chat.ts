@@ -17,11 +17,18 @@ export interface AgentSkill {
   path?: string
 }
 
+export interface AgentEffortLevel {
+  value: string
+  description?: string
+}
+
 export interface AgentModel {
   value: string
   displayName: string
   description?: string
   resolvedModel?: string
+  supportsEffort?: boolean
+  effortLevels?: AgentEffortLevel[]
 }
 
 export interface AgentSessionInfo {
@@ -34,6 +41,7 @@ export interface AgentSessionInfo {
   sessionRef?: string
   title?: string
   model?: string
+  effort?: string
   models?: AgentModel[]
   commands?: AgentCommand[]
   skills?: AgentSkill[]
@@ -44,6 +52,30 @@ export interface AgentSessionRecord extends AgentSessionInfo {
   alias?: string
   readOnly?: boolean
   error?: string
+}
+
+/** 返回模型可用的思考等级列表；不支持或缺少元数据时返回空数组。 */
+export function agentModelEffortLevels(model?: AgentModel): AgentEffortLevel[] {
+  if (!model?.supportsEffort) {
+    return []
+  }
+  return model.effortLevels ?? []
+}
+
+/** 判断模型列表中的模型是否支持指定思考等级；空等级始终有效。 */
+export function agentEffortSupported(
+  models: AgentModel[] | undefined,
+  model: string | undefined,
+  effort: string | undefined,
+): boolean {
+  if (!effort) {
+    return true
+  }
+  const selected = (models ?? []).find((item) => item.value === model || (item.resolvedModel !== undefined && item.resolvedModel === model))
+  if (!selected) {
+    return false
+  }
+  return agentModelEffortLevels(selected).some((level) => level.value === effort)
 }
 
 export interface AgentHistorySummary {
@@ -218,6 +250,8 @@ export interface AgentEvent {
 
 export interface AgentSessionReadyData {
   model?: string
+  effort?: string
+  models?: AgentModel[]
   sessionRef?: string
   mode?: AgentChatPermissionMode
   commands?: AgentCommand[]
@@ -306,6 +340,7 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
         mode: normalizeMode(data.mode ?? session.mode),
         sessionRef: data.sessionRef ?? session.sessionRef,
         model: data.model ?? session.model,
+        effort: data.effort ?? session.effort,
         models: data.models ?? session.models,
         commands: data.commands ?? session.commands,
         skills: data.skills ?? session.skills,
@@ -333,6 +368,7 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
         skills: data.skills ?? session.skills,
         models: data.models ?? session.models,
         model: data.model ?? session.model,
+        effort: data.effort ?? session.effort,
       }
     case 'session.title': {
       const title = typeof data.title === 'string' ? data.title.trim() : ''
