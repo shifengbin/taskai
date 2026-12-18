@@ -54,6 +54,7 @@ const terminalInstances = vi.hoisted(() => [] as Array<{
   paste: ReturnType<typeof vi.fn>
   options: {altClickMovesCursor?: boolean, fontFamily?: string, fontSize?: number, macOptionClickForcesSelection?: boolean, scrollback?: number, theme?: unknown}
   refresh: ReturnType<typeof vi.fn>
+  reset: ReturnType<typeof vi.fn>
   select: ReturnType<typeof vi.fn>
   scrollToBottom: ReturnType<typeof vi.fn>
   triggerSelectionChange(): void
@@ -172,6 +173,7 @@ vi.mock('@xterm/xterm', () => ({
     paste = vi.fn()
     options: {altClickMovesCursor?: boolean, fontFamily?: string, fontSize?: number, macOptionClickForcesSelection?: boolean, scrollback?: number, theme?: unknown}
     refresh = vi.fn()
+    reset = vi.fn()
     select = vi.fn()
     scrollToBottom = vi.fn(() => {
       this.buffer.active.viewportY = this.buffer.active.baseY
@@ -564,6 +566,23 @@ describe('TerminalSessionRegistry', () => {
     expect(secondContainer.contains(terminalInstances[0].element!)).toBe(true)
     expect(fitAddonInstances[0].fit).toHaveBeenCalledTimes(2)
     expect(onResize).toHaveBeenCalledWith(100, 30)
+  })
+
+  it('转移所有权后重新获得终端时重置画布并写入完整快照', () => {
+    vi.useFakeTimers()
+    const registry = new TerminalSessionRegistry(vi.fn())
+    registry.handleTerminalEvent({...terminal, terminalId: terminal.id, type: 'output', data: '首次输出'})
+    flushTerminalOutput()
+    expect(terminalInstances).toHaveLength(1)
+    expect(terminalInstances[0].write).toHaveBeenCalledWith('首次输出')
+
+    registry.dispose('task-1', 'terminal-1')
+    expect(terminalInstances[0].dispose).toHaveBeenCalledOnce()
+
+    expect(registry.replayTransferredSnapshot('task-1', 'terminal-1', '完整快照')).toBe(true)
+    expect(terminalInstances).toHaveLength(2)
+    expect(terminalInstances[1].reset).toHaveBeenCalled()
+    expect(terminalInstances[1].write).toHaveBeenCalledWith('完整快照')
   })
 
   it('附着后立即同步底部状态，并在滚动与尺寸适配时更新', () => {

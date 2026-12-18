@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"unicode/utf8"
 )
+
+const maxOutputBufferBytes = 512 * 1024
 
 var ErrTaskClosing = errors.New("任务正在结束，不能新增终端")
 
@@ -17,6 +20,7 @@ type Manager struct {
 
 	mu            sync.Mutex
 	sessions      map[string]map[string]*managedSession
+	exited        map[string]map[string]*exitedSession
 	closed        map[string]map[string]bool
 	exitReasons   map[string]map[string]ExitReason
 	exitCallbacks map[string]map[string][]func()
@@ -24,11 +28,24 @@ type Manager struct {
 }
 
 type managedSession struct {
+	info            Info
+	owner           string
+	command         string
+	shellPath       string
+	session         Session
+	done            chan struct{}
+	outputChunks    []string
+	outputSize      int
+	outputTruncated bool
+	seq             uint64
+}
+
+type exitedSession struct {
 	info      Info
-	command   string
-	shellPath string
-	session   Session
-	done      chan struct{}
+	owner     string
+	output    string
+	seq       uint64
+	truncated bool
 }
 
 type TerminalEnvironmentBuilder func(terminalID string) []string
@@ -41,6 +58,7 @@ func NewManager(backend Backend, publish func(Event)) *Manager {
 		backend:       backend,
 		publish:       publish,
 		sessions:      make(map[string]map[string]*managedSession),
+		exited:        make(map[string]map[string]*exitedSession),
 		closed:        make(map[string]map[string]bool),
 		exitReasons:   make(map[string]map[string]ExitReason),
 		exitCallbacks: make(map[string]map[string][]func()),
@@ -64,7 +82,12 @@ func (manager *Manager) CreateWithEnvironment(taskID, directory, shellPath strin
 }
 
 func (manager *Manager) CreateWithEnvironmentBuilder(taskID, directory, shellPath string, environment TerminalEnvironmentBuilder, columns, rows uint16) (Info, error) {
-	return manager.createWithEnvironmentBuilder(StartRequest{
+	return manager.CreateWithEnvironmentBuilderForOwner("", taskID, directory, shellPath, environment, columns, rows)
+}
+
+// CreateWithEnvironmentBuilderForOwner 创建并登记指定客户端拥有的终端。
+func (manager *Manager) CreateWithEnvironmentBuilderForOwner(owner, taskID, directory, shellPath string, environment TerminalEnvironmentBuilder, columns, rows uint16) (Info, error) {
+	return manager.createWithEnvironmentBuilder(owner, StartRequest{
 		TaskID:    taskID,
 		Directory: directory,
 		ShellPath: shellPath,
@@ -91,7 +114,12 @@ func (manager *Manager) CreateCommandWithEnvironment(taskID, directory, shellPat
 }
 
 func (manager *Manager) CreateCommandWithEnvironmentBuilder(taskID, directory, shellPath, command string, arguments []string, environment TerminalEnvironmentBuilder, columns, rows uint16) (Info, error) {
-	return manager.createWithEnvironmentBuilder(StartRequest{
+	return manager.CreateCommandWithEnvironmentBuilderForOwner("", taskID, directory, shellPath, command, arguments, environment, columns, rows)
+}
+
+// CreateCommandWithEnvironmentBuilderForOwner 创建并登记指定客户端拥有的命令终端。
+func (manager *Manager) CreateCommandWithEnvironmentBuilderForOwner(owner, taskID, directory, shellPath, command string, arguments []string, environment TerminalEnvironmentBuilder, columns, rows uint16) (Info, error) {
+	return manager.createWithEnvironmentBuilder(owner, StartRequest{
 		TaskID:    taskID,
 		Directory: directory,
 		ShellPath: shellPath,
@@ -103,10 +131,10 @@ func (manager *Manager) CreateCommandWithEnvironmentBuilder(taskID, directory, s
 }
 
 func (manager *Manager) create(request StartRequest) (Info, error) {
-	return manager.createWithEnvironmentBuilder(request, nil)
+	return manager.createWithEnvironmentBuilder("", request, nil)
 }
 
-func (manager *Manager) createWithEnvironmentBuilder(request StartRequest, environment TerminalEnvironmentBuilder) (Info, error) {
+func (manager *Manager) createWithEnvironmentBuilder(owner string, request StartRequest, environment TerminalEnvironmentBuilder) (Info, error) {
 	if request.TaskID == "" {
 		return Info{}, fmt.Errorf("任务 ID 不能为空")
 	}
@@ -140,8 +168,10 @@ func (manager *Manager) createWithEnvironmentBuilder(request StartRequest, envir
 		TaskID:  request.TaskID,
 		State:   StateActive,
 		Command: command,
+		Columns: request.Columns,
+		Rows:    request.Rows,
 	}
-	managed := &managedSession{info: info, command: command, shellPath: request.ShellPath, session: session, done: make(chan struct{})}
+	managed := &managedSession{info: info, owner: owner, command: command, shellPath: request.ShellPath, session: session, done: make(chan struct{})}
 	if manager.sessions[request.TaskID] == nil {
 		manager.sessions[request.TaskID] = make(map[string]*managedSession)
 	}
@@ -166,6 +196,102 @@ func (manager *Manager) ListActive(taskID string) []ActiveSession {
 	}
 	sort.Slice(items, func(left, right int) bool { return items[left].ID < items[right].ID })
 	return items
+}
+
+// List 返回所有活动终端的当前信息，按任务和终端标识排序。
+func (manager *Manager) List() []Info {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	items := make([]Info, 0)
+	for _, byID := range manager.sessions {
+		for _, managed := range byID {
+			items = append(items, managed.info)
+		}
+	}
+	sort.Slice(items, func(left, right int) bool {
+		if items[left].TaskID != items[right].TaskID {
+			return items[left].TaskID < items[right].TaskID
+		}
+		return items[left].ID < items[right].ID
+	})
+	return items
+}
+
+// Owner 返回活动终端或异常退出快照的所属客户端。
+func (manager *Manager) Owner(taskID, terminalID string) (string, bool) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if managed := manager.sessions[taskID][terminalID]; managed != nil {
+		return managed.owner, true
+	}
+	if snapshot := manager.exited[taskID][terminalID]; snapshot != nil {
+		return snapshot.owner, true
+	}
+	return "", false
+}
+
+// SetOwner 修改活动终端的所有者；已结束的终端不能转移。
+func (manager *Manager) SetOwner(taskID, terminalID, owner string) error {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	managed := manager.sessions[taskID][terminalID]
+	if managed == nil {
+		if manager.exited[taskID][terminalID] != nil {
+			return fmt.Errorf("终端已结束，不能转移所有权")
+		}
+		return fmt.Errorf("终端不存在或不属于当前任务")
+	}
+	managed.owner = owner
+	return nil
+}
+
+// Snapshot 返回终端当前输出缓冲、行列数与序号。
+func (manager *Manager) Snapshot(taskID, terminalID string) (Snapshot, bool) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if managed := manager.sessions[taskID][terminalID]; managed != nil {
+		return Snapshot{
+			Info:      managed.info,
+			Output:    strings.Join(managed.outputChunks, ""),
+			Seq:       managed.seq,
+			Truncated: managed.outputTruncated,
+		}, true
+	}
+	if snapshot := manager.exited[taskID][terminalID]; snapshot != nil {
+		return Snapshot{
+			Info:      snapshot.info,
+			Output:    snapshot.output,
+			Seq:       snapshot.seq,
+			Truncated: snapshot.truncated,
+		}, true
+	}
+	return Snapshot{}, false
+}
+
+// CloseOwnedBy 关闭指定客户端拥有的所有活动终端并清理其异常退出快照。
+func (manager *Manager) CloseOwnedBy(owner string) error {
+	manager.mu.Lock()
+	var sessions []*managedSession
+	for taskID, byID := range manager.sessions {
+		for terminalID, managed := range byID {
+			if managed.owner == owner {
+				manager.setExitReasonLocked(taskID, terminalID, ExitReasonClosed)
+				sessions = append(sessions, managed)
+			}
+		}
+	}
+	for taskID, byID := range manager.exited {
+		for terminalID, snapshot := range byID {
+			if snapshot.owner == owner {
+				delete(byID, terminalID)
+			}
+		}
+		if len(byID) == 0 {
+			delete(manager.exited, taskID)
+		}
+	}
+	manager.mu.Unlock()
+	return closeSessions(sessions)
 }
 
 func (manager *Manager) Write(taskID, terminalID, data string) error {
@@ -195,7 +321,16 @@ func (manager *Manager) Resize(taskID, terminalID string, columns, rows uint16) 
 	if err != nil {
 		return err
 	}
-	return managed.session.Resize(normalizedDimension(columns, 80), normalizedDimension(rows, 24))
+	nextColumns := normalizedDimension(columns, 80)
+	nextRows := normalizedDimension(rows, 24)
+	if err := managed.session.Resize(nextColumns, nextRows); err != nil {
+		return err
+	}
+	manager.mu.Lock()
+	managed.info.Columns = nextColumns
+	managed.info.Rows = nextRows
+	manager.mu.Unlock()
+	return nil
 }
 
 func (manager *Manager) Close(taskID, terminalID string) error {
@@ -204,6 +339,9 @@ func (manager *Manager) Close(taskID, terminalID string) error {
 	alreadyClosed := manager.closed[taskID][terminalID]
 	if managed != nil {
 		manager.setExitReasonLocked(taskID, terminalID, ExitReasonClosed)
+	}
+	if managed == nil && alreadyClosed {
+		manager.removeExitedLocked(taskID, terminalID)
 	}
 	manager.mu.Unlock()
 	if managed == nil {
@@ -265,6 +403,9 @@ func (manager *Manager) CloseTask(taskID string) error {
 		manager.mu.Unlock()
 		return err
 	}
+	manager.mu.Lock()
+	delete(manager.exited, taskID)
+	manager.mu.Unlock()
 	return nil
 }
 
@@ -286,6 +427,7 @@ func (manager *Manager) CloseAll() error {
 		}
 		all = append(all, sessions...)
 	}
+	manager.exited = make(map[string]map[string]*exitedSession)
 	manager.mu.Unlock()
 	return closeSessions(all)
 }
@@ -325,13 +467,18 @@ func (manager *Manager) watch(managed *managedSession) {
 		manager.closed[managed.info.TaskID][managed.info.ID] = true
 		exitReason := manager.exitReasonLocked(managed.info.TaskID, managed.info.ID, exitResult, waitErr)
 		manager.clearExitReasonLocked(managed.info.TaskID, managed.info.ID, exitReason)
+		managed.seq++
+		seq := managed.seq
+		if exitReason == ExitReasonUnexpected {
+			manager.retainExitedLocked(managed)
+		}
 		callbacks := manager.exitCallbacks[managed.info.TaskID][managed.info.ID]
 		delete(manager.exitCallbacks[managed.info.TaskID], managed.info.ID)
 		if len(manager.exitCallbacks[managed.info.TaskID]) == 0 {
 			delete(manager.exitCallbacks, managed.info.TaskID)
 		}
 		manager.mu.Unlock()
-		manager.publish(Event{TaskID: managed.info.TaskID, TerminalID: managed.info.ID, Type: "exited", ExitCode: exitResult.ExitCode, ExitReason: exitReason})
+		manager.publish(Event{TaskID: managed.info.TaskID, TerminalID: managed.info.ID, Type: "exited", ExitCode: exitResult.ExitCode, ExitReason: exitReason, Seq: seq})
 		for _, callback := range callbacks {
 			go callback()
 		}
@@ -348,18 +495,83 @@ func (manager *Manager) watch(managed *managedSession) {
 		if err != nil {
 			manager.publishOutput(managed, output.flush())
 			if !errors.Is(err, io.EOF) && !isExpectedTerminalReadError(err) {
-				manager.publish(Event{TaskID: managed.info.TaskID, TerminalID: managed.info.ID, Type: "error", Data: err.Error()})
+				manager.publish(manager.nextEvent(managed, Event{TaskID: managed.info.TaskID, TerminalID: managed.info.ID, Type: "error", Data: err.Error()}))
 			}
 			return
 		}
 	}
 }
 
+// nextEvent 为终端事件分配单调序号，保证快照与实时事件可去重。
+func (manager *Manager) nextEvent(managed *managedSession, event Event) Event {
+	manager.mu.Lock()
+	managed.seq++
+	event.Seq = managed.seq
+	manager.mu.Unlock()
+	return event
+}
+
+// publishOutput 记录输出缓冲并分配序号后发布输出事件。
 func (manager *Manager) publishOutput(managed *managedSession, data string) {
 	if data == "" {
 		return
 	}
-	manager.publish(Event{TaskID: managed.info.TaskID, TerminalID: managed.info.ID, Type: "output", Data: data})
+	manager.mu.Lock()
+	appendOutputBufferLocked(managed, data)
+	managed.seq++
+	event := Event{TaskID: managed.info.TaskID, TerminalID: managed.info.ID, Type: "output", Data: data, Seq: managed.seq}
+	manager.mu.Unlock()
+	manager.publish(event)
+}
+
+// appendOutputBufferLocked 按完整事件块淘汰旧输出，保留最近约 512KiB 内容。
+func appendOutputBufferLocked(managed *managedSession, data string) {
+	if len(data) >= maxOutputBufferBytes {
+		tail := data[len(data)-maxOutputBufferBytes:]
+		for len(tail) > 0 && !utf8.FullRuneInString(tail) {
+			tail = tail[1:]
+		}
+		managed.outputChunks = []string{tail}
+		managed.outputSize = len(tail)
+		managed.outputTruncated = true
+		return
+	}
+	managed.outputChunks = append(managed.outputChunks, data)
+	managed.outputSize += len(data)
+	for managed.outputSize > maxOutputBufferBytes && len(managed.outputChunks) > 0 {
+		removed := managed.outputChunks[0]
+		managed.outputChunks = managed.outputChunks[1:]
+		managed.outputSize -= len(removed)
+		managed.outputTruncated = true
+	}
+}
+
+// retainExitedLocked 保存异常退出终端的只读输出快照，调用方需持有锁。
+func (manager *Manager) retainExitedLocked(managed *managedSession) {
+	info := managed.info
+	info.State = StateExited
+	if manager.exited[managed.info.TaskID] == nil {
+		manager.exited[managed.info.TaskID] = make(map[string]*exitedSession)
+	}
+	manager.exited[managed.info.TaskID][managed.info.ID] = &exitedSession{
+		info:      info,
+		owner:     managed.owner,
+		output:    strings.Join(managed.outputChunks, ""),
+		seq:       managed.seq,
+		truncated: managed.outputTruncated,
+	}
+}
+
+// removeExitedLocked 删除异常退出快照，调用方需持有锁。
+func (manager *Manager) removeExitedLocked(taskID, terminalID string) {
+	byID := manager.exited[taskID]
+	if byID == nil {
+		return
+	}
+	delete(byID, terminalID)
+	if len(byID) == 0 {
+		delete(manager.exited, taskID)
+	}
 }
 
 type terminalOutputFramer struct {

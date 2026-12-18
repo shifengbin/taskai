@@ -219,7 +219,7 @@ describe('TerminalView', () => {
   it('右侧终端标题栏仅保留始终可见的快捷输入入口', () => {
     render(<TerminalView terminal={terminal} sessionRegistry={new TerminalSessionRegistry(vi.fn())} onResize={vi.fn()} onClose={vi.fn()} />)
 
-    expect(screen.getByTestId('terminal-view-header').parentElement).toHaveStyle({gridTemplateRows: '40px minmax(0, 1fr)'})
+    expect(screen.getByTestId('terminal-view-header').parentElement).toHaveStyle({gridTemplateRows: '40px minmax(0, 1fr) auto'})
     const header = screen.getByTestId('terminal-view-header')
     const actions = screen.getByTestId('terminal-view-actions')
     expect(header).not.toHaveClass('taskai-contextual-container')
@@ -962,5 +962,19 @@ describe('TerminalView', () => {
 
     expect(() => render(<TerminalView terminal={terminal} sessionRegistry={new TerminalSessionRegistry(vi.fn())} onResize={vi.fn()} onClose={vi.fn()} />)).not.toThrow()
     expect(api.writeTerminalFilePaths).not.toHaveBeenCalled()
+  })
+
+  it('手机端终端快捷键栏发送 Esc、Tab、Ctrl+C 与方向键序列', () => {
+    const registry = new TerminalSessionRegistry(vi.fn())
+    const writeInput = vi.spyOn(registry, 'writeInput').mockReturnValue(true)
+    render(<TerminalView terminal={terminal} sessionRegistry={registry} onResize={vi.fn()} onClose={vi.fn()}/>)
+    fireEvent.click(screen.getByRole('button', {name: '终端快捷键 Esc'}))
+    fireEvent.click(screen.getByRole('button', {name: '终端快捷键 Tab'}))
+    fireEvent.click(screen.getByRole('button', {name: '终端快捷键 Ctrl+C'}))
+    fireEvent.click(screen.getByRole('button', {name: '终端快捷键 上'}))
+    expect(writeInput).toHaveBeenNthCalledWith(1, 'task-1', 'terminal-1', '\x1b')
+    expect(writeInput).toHaveBeenNthCalledWith(2, 'task-1', 'terminal-1', '\t')
+    expect(writeInput).toHaveBeenNthCalledWith(3, 'task-1', 'terminal-1', '\x03')
+    expect(writeInput).toHaveBeenNthCalledWith(4, 'task-1', 'terminal-1', '\x1b[A')
   })
 })

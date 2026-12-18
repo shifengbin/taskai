@@ -10,11 +10,30 @@ import (
 	"strings"
 	"unicode"
 
+	"taskai/internal/publicorigin"
 	"taskai/internal/task"
 )
 
 const DefaultTaskTreeWidth = 360
 const MinimumTaskTreeWidth = 280
+
+// DefaultRemoteAccessPort 是远程访问服务默认监听的本地回环端口。
+const DefaultRemoteAccessPort = 18766
+
+// NormalizeRemoteAccessPort 把旧数据中缺失端口的 0 值补为默认端口。
+func NormalizeRemoteAccessPort(port int) int {
+	if port == 0 {
+		return DefaultRemoteAccessPort
+	}
+	return port
+}
+
+// NormalizeRemoteAccessPublicOrigin 校验对外访问地址只包含 https 的协议与主机端口。
+// 支持 https://*.example.com 形式的子域名通配符。
+func NormalizeRemoteAccessPublicOrigin(origin string) (string, error) {
+	normalized, _, err := publicorigin.Normalize(origin)
+	return normalized, err
+}
 
 const (
 	DefaultGitScanDepth = 3
@@ -349,6 +368,9 @@ type Settings struct {
 	StatusManagementMode         StatusManagementMode     `json:"statusManagementMode"`
 	StatusManagementHTTPPort     int                      `json:"statusManagementHTTPPort"`
 	HTTPServiceEnabled           bool                     `json:"httpServiceEnabled"`
+	RemoteAccessEnabled          bool                     `json:"remoteAccessEnabled"`
+	RemoteAccessPort             int                      `json:"remoteAccessPort"`
+	RemoteAccessPublicOrigin     string                   `json:"remoteAccessPublicOrigin"`
 	LifecycleCommands            []LifecycleCommand       `json:"lifecycleCommands"`
 	LifecycleChains              []LifecycleCommandChain  `json:"lifecycleChains"`
 	LifecyclePresets             []LifecyclePreset        `json:"lifecyclePresets"`
@@ -374,6 +396,7 @@ func Default(applicationDataDirectory string) Settings {
 		AgentChatPermissionMode:  DefaultAgentChatPermissionMode,
 		ActiveTaskStatus:         DefaultActiveTaskStatus,
 		StatusManagementMode:     DefaultStatusManagementMode,
+		RemoteAccessPort:         DefaultRemoteAccessPort,
 		LifecycleCommands:        DefaultLifecycleCommands(),
 		LifecycleChains:          newInstallationLifecycleChains(),
 		LifecyclePresets:         newInstallationLifecyclePresets(),
@@ -1136,6 +1159,15 @@ func Validate(next Settings) (Settings, error) {
 	if (next.StatusManagementMode == StatusManagementModeHTTP || next.HTTPServiceEnabled) && next.StatusManagementHTTPPort == 0 {
 		return Settings{}, fmt.Errorf("启用 HTTP 服务需要配置端口")
 	}
+	next.RemoteAccessPort = NormalizeRemoteAccessPort(next.RemoteAccessPort)
+	if next.RemoteAccessPort < 1 || next.RemoteAccessPort > 65535 {
+		return Settings{}, fmt.Errorf("远程访问端口必须在 1 到 65535 之间")
+	}
+	publicOrigin, err := NormalizeRemoteAccessPublicOrigin(next.RemoteAccessPublicOrigin)
+	if err != nil {
+		return Settings{}, err
+	}
+	next.RemoteAccessPublicOrigin = publicOrigin
 	if strings.TrimSpace(next.ShellPath) == "" {
 		next.ShellPath = DefaultShellPath()
 	}

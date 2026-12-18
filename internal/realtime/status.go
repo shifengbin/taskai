@@ -81,7 +81,7 @@ type Service struct {
 	publish  func(Event)
 	version  uint64
 	tasks    map[string]*taskState
-	selected terminalKey
+	selected map[string]terminalKey
 }
 
 type taskState struct {
@@ -122,10 +122,11 @@ func New(options Options) *Service {
 		mode = ModeTitleChange
 	}
 	return &Service{
-		clock:   clock,
-		mode:    mode,
-		publish: options.Publish,
-		tasks:   make(map[string]*taskState),
+		clock:    clock,
+		mode:     mode,
+		publish:  options.Publish,
+		tasks:    make(map[string]*taskState),
+		selected: make(map[string]terminalKey),
 	}
 }
 
@@ -262,8 +263,16 @@ func (service *Service) reportActivity(taskID, terminalID string, source Mode) b
 }
 
 func (service *Service) SelectTerminal(taskID, terminalID string) {
+	service.SelectTerminalFor("local", taskID, terminalID)
+}
+
+// SelectTerminalFor 记录指定客户端当前查看的终端，并用它判断未读状态。
+func (service *Service) SelectTerminalFor(clientID, taskID, terminalID string) {
 	service.mu.Lock()
-	service.selected = terminalKey{taskID: taskID, terminalID: terminalID}
+	if service.selected == nil {
+		service.selected = make(map[string]terminalKey)
+	}
+	service.selected[clientID] = terminalKey{taskID: taskID, terminalID: terminalID}
 	task := service.tasks[taskID]
 	if task == nil || task.terminals[terminalID] == nil || task.terminals[terminalID].status != StatusUnread {
 		service.mu.Unlock()
@@ -277,9 +286,25 @@ func (service *Service) SelectTerminal(taskID, terminalID string) {
 }
 
 func (service *Service) ClearSelection() {
+	service.ClearSelectionFor("local")
+}
+
+// ClearSelectionFor 清除指定客户端的终端选中记录。
+func (service *Service) ClearSelectionFor(clientID string) {
 	service.mu.Lock()
-	service.selected = terminalKey{}
+	delete(service.selected, clientID)
 	service.mu.Unlock()
+}
+
+// isSelectedLocked 判断是否有任意客户端正在查看指定终端。
+func (service *Service) isSelectedLocked(taskID, terminalID string) bool {
+	target := terminalKey{taskID: taskID, terminalID: terminalID}
+	for _, selected := range service.selected {
+		if selected == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (service *Service) RemoveTerminal(taskID, terminalID string) bool {
@@ -297,8 +322,11 @@ func (service *Service) RemoveTerminal(taskID, terminalID string) bool {
 	}
 	delete(task.terminals, terminalID)
 	task.removed[terminalID] = true
-	if service.selected == (terminalKey{taskID: taskID, terminalID: terminalID}) {
-		service.selected = terminalKey{}
+	target := terminalKey{taskID: taskID, terminalID: terminalID}
+	for clientID, selected := range service.selected {
+		if selected == target {
+			delete(service.selected, clientID)
+		}
 	}
 	event := service.eventLocked(taskID, terminalID, true)
 	service.mu.Unlock()
@@ -321,8 +349,10 @@ func (service *Service) RemoveTask(taskID string) {
 		}
 	}
 	delete(service.tasks, taskID)
-	if service.selected.taskID == taskID {
-		service.selected = terminalKey{}
+	for clientID, selected := range service.selected {
+		if selected.taskID == taskID {
+			delete(service.selected, clientID)
+		}
 	}
 	service.mu.Unlock()
 }
@@ -410,7 +440,7 @@ func (service *Service) handleActivityTimeout(taskID, terminalID string, source 
 		return
 	}
 	terminal.timer = nil
-	if service.selected == (terminalKey{taskID: taskID, terminalID: terminalID}) {
+	if service.isSelectedLocked(taskID, terminalID) {
 		terminal.status = StatusIdle
 	} else {
 		terminal.status = StatusUnread

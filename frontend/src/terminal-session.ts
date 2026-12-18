@@ -1,7 +1,7 @@
 import {FitAddon} from '@xterm/addon-fit'
 import {Terminal, type IBufferCell, type ITheme} from '@xterm/xterm'
 
-import {ClipboardSetText} from '../wailsjs/runtime/runtime'
+import {copyTextToClipboard} from './platform'
 import {type TerminalEvent, type TerminalRecord} from './types'
 import {resolveTerminalFontFamily} from './terminal-font'
 import {defaultTerminalFontSize, normalizeTerminalFontSize} from './terminal-font-size'
@@ -240,9 +240,42 @@ export class TerminalSessionRegistry {
     return true
   }
 
+  /** 用服务端输出快照重置终端画面，用于所有权转移或断线重连补齐。 */
+  replaySnapshot(taskID: string, terminalID: string, output: string): boolean {
+    const key = terminalSessionKey(taskID, terminalID)
+    if (this.closedTerminalKeys.has(key)) {
+      return false
+    }
+    const session = this.getOrCreate(taskID, terminalID)
+    if (!session) {
+      return false
+    }
+    this.cancelScheduledFlush(session)
+    this.cancelScheduledSynchronizedOutputRelease(session)
+    session.pendingOutput.length = 0
+    session.pendingOutputLength = 0
+    session.terminal.reset()
+    this.resetDisplay(session)
+    if (output) {
+      session.terminal.write(output)
+    }
+    return true
+  }
+
+  /** 重新获得被转移终端的所有权时清除关闭标记并重置画布写入完整快照，避免内容重复或空白。 */
+  replayTransferredSnapshot(taskID: string, terminalID: string, output: string): boolean {
+    const key = terminalSessionKey(taskID, terminalID)
+    this.closedTerminalKeys.delete(key)
+    return this.replaySnapshot(taskID, terminalID, output)
+  }
+
   dispose(taskID: string, terminalID: string): void {
     const key = terminalSessionKey(taskID, terminalID)
     this.closedTerminalKeys.add(key)
+    this.destroySession(key)
+  }
+
+  private destroySession(key: string): void {
     const session = this.sessions.get(key)
     if (!session) {
       return
@@ -304,7 +337,7 @@ export class TerminalSessionRegistry {
     const onSelectionChange = terminal.onSelectionChange(() => {
       const selection = terminal.getSelection()
       if (selection) {
-        void ClipboardSetText(selection).catch(() => {})
+        void copyTextToClipboard(selection).catch(() => {})
       } else {
         session?.mouseGesture?.restorePreservedSelection()
       }

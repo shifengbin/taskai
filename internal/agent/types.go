@@ -34,7 +34,10 @@ const (
 	EventTurnStarted       = "turn.started"
 	EventTurnCompleted     = "turn.completed"
 	EventApprovalRequested = "approval.requested"
+	EventApprovalResolved  = "approval.resolved"
 	EventQuestionRequested = "question.requested"
+	EventQuestionAnswered  = "question.answered"
+	EventUserMessage       = "user.message"
 	EventError             = "error"
 	EventExited            = "exited"
 	EventCommandsUpdated   = "commands.updated"
@@ -46,6 +49,15 @@ type Event struct {
 	Agent     string          `json:"agent"`
 	Type      string          `json:"type"`
 	Data      json.RawMessage `json:"data,omitempty"`
+	Seq       uint64          `json:"seq,omitempty"`
+}
+
+// SessionSnapshot 是活动会话的事件回放快照，用于所有权转移或重连接回。
+type SessionSnapshot struct {
+	Info      SessionInfo `json:"info"`
+	Events    []Event     `json:"events"`
+	Seq       uint64      `json:"seq"`
+	Truncated bool        `json:"truncated,omitempty"`
 }
 
 type SessionInfo struct {
@@ -99,6 +111,28 @@ type InputPart struct {
 	Name         string `json:"name,omitempty"`
 	Path         string `json:"path,omitempty"`
 	AttachmentID string `json:"attachmentId,omitempty"`
+	MessageID    string `json:"messageId,omitempty"`
+}
+
+// UserMessageAttachment 是回放用户消息时携带的附件摘要。
+type UserMessageAttachment struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"`
+	Size int64  `json:"size,omitempty"`
+}
+
+// UserMessageData 是规范化后的用户消息事件数据。
+type UserMessageData struct {
+	MessageID   string                  `json:"messageId"`
+	Text        string                  `json:"text,omitempty"`
+	Attachments []UserMessageAttachment `json:"attachments,omitempty"`
+}
+
+// ResolutionEventData 是审批或提问已处理的规范化事件数据。
+type ResolutionEventData struct {
+	RequestID string `json:"requestId"`
+	Decision  string `json:"decision,omitempty"`
 }
 
 // SideQuestionTurn 是 Claude 旁问历史中的一轮问答。

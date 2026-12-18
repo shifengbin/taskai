@@ -24,6 +24,7 @@ import (
 	"taskai/internal/lifecycle"
 	"taskai/internal/quickinput"
 	"taskai/internal/realtime"
+	"taskai/internal/remote"
 	"taskai/internal/repositorygit"
 	"taskai/internal/settings"
 	"taskai/internal/storage"
@@ -50,6 +51,7 @@ type Options struct {
 	WindowIsMaximised      func(context.Context) bool
 	PrepareStartup         func()
 	NewUpdater             func(dataDirectory, version string, publish func(updater.State)) (updateService, updater.Launcher)
+	StaticAssets           http.Handler
 }
 
 type App struct {
@@ -98,6 +100,12 @@ type App struct {
 	updateStatePublisher    func(updater.State)
 	gitLabDefaultsSaver     func(gitlab.ConnectionDefaults) (gitlab.ConnectionDefaults, error)
 	endingTasks             map[string]bool
+	remoteStore             *remote.Store
+	remoteServer            *remote.Server
+	remoteInitErr           error
+	sessionOwnerMu          sync.RWMutex
+	sessionOwners           map[sessionKey]string
+	sessionTransferMu       sync.Mutex
 }
 
 type commandWaiter interface {
@@ -210,6 +218,7 @@ func NewApp(dataDirectory string, options Options) *App {
 		scriptStarter:           startTaskScript,
 		endingTasks:             make(map[string]bool),
 		lifecycleTaskMux:        make(map[string]*sync.Mutex),
+		sessionOwners:           make(map[sessionKey]string),
 		windowMaximise:          windowMaximise,
 		windowIsMaximised:       windowIsMaximised,
 		prepareStartup:          prepareStartup,
@@ -236,6 +245,7 @@ func NewApp(dataDirectory string, options Options) *App {
 	app.startupErrorPublisher = app.publishRealtimeStatusError
 	app.updateStatePublisher = app.emitUpdateStateEvent
 	app.updaterService, app.updateLauncher = app.newUpdater(dataDirectory, app.version, app.publishUpdateStateEvent)
+	app.initRemoteAccess(options.StaticAssets)
 	return app
 }
 
@@ -273,6 +283,9 @@ func (app *App) startup(ctx context.Context) {
 		if err := app.applyStatusSettings(current); err != nil {
 			app.publishRealtimeStatusError(err.Error())
 		}
+		if err := app.applyRemoteSettings(current); err != nil {
+			app.startupErrorPublisher(err.Error())
+		}
 	}
 	app.registerRunningRealtimeTasks()
 	if app.updaterService != nil {
@@ -295,6 +308,9 @@ func (app *App) waitForStartupSynchronization() {
 func (app *App) shutdown(context.Context) {
 	if app.updaterService != nil {
 		app.updaterService.Stop()
+	}
+	if app.remoteServer != nil {
+		_ = app.remoteServer.Close()
 	}
 	_ = app.statusHTTP.Close()
 	app.backgroundServerMu.Lock()
@@ -422,23 +438,43 @@ func (app *App) windowMaximized(ctx context.Context) (maximized, ok bool) {
 }
 
 func (app *App) CreateTask(title, description, color string) (task.Task, error) {
-	return app.tasks.CreateTask(title, description, color)
+	created, err := app.tasks.CreateTask(title, description, color)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return created, err
 }
 
 func (app *App) CreateTaskWithExtraInfo(title, description, color string, extraInfo []task.TaskExtraInfo) (task.Task, error) {
-	return app.tasks.CreateTaskWithExtraInfo(title, description, color, extraInfo)
+	created, err := app.tasks.CreateTaskWithExtraInfo(title, description, color, extraInfo)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return created, err
 }
 
 func (app *App) CreateTaskWithExtraInfoAndTemplateFields(title, description, color string, extraInfo []task.TaskExtraInfo, templateFields map[string]any) (task.Task, error) {
-	return app.tasks.CreateTaskWithExtraInfoAndTemplateFields(title, description, color, extraInfo, templateFields)
+	created, err := app.tasks.CreateTaskWithExtraInfoAndTemplateFields(title, description, color, extraInfo, templateFields)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return created, err
 }
 
 func (app *App) CreateTaskWithExtraInfoAndLifecycleChains(title, description, color string, extraInfo []task.TaskExtraInfo, chains map[task.LifecycleHook]string) (task.Task, error) {
-	return app.tasks.CreateTaskWithExtraInfoAndLifecycleChains(title, description, color, extraInfo, chains)
+	created, err := app.tasks.CreateTaskWithExtraInfoAndLifecycleChains(title, description, color, extraInfo, chains)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return created, err
 }
 
 func (app *App) CreateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(title, description, color string, extraInfo []task.TaskExtraInfo, templateFields map[string]any, chains map[task.LifecycleHook]string) (task.Task, error) {
-	return app.tasks.CreateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(title, description, color, extraInfo, templateFields, chains)
+	created, err := app.tasks.CreateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(title, description, color, extraInfo, templateFields, chains)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return created, err
 }
 
 func (app *App) ListTasks() ([]task.Task, error) {
@@ -456,6 +492,8 @@ func (app *App) DeleteTasks(taskIDs []string) ([]task.Task, error) {
 	for _, taskID := range taskIDs {
 		app.realtime.RemoveTask(taskID)
 	}
+	app.publishTaskCatalogEvent()
+	app.publishSessionCatalogEvent()
 	return remaining, nil
 }
 
@@ -487,7 +525,11 @@ func (app *App) ReorderTasks(status task.Status, taskIDs []string) ([]task.Task,
 			return nil, fmt.Errorf("任务正在执行命令链，暂不能调整排序")
 		}
 	}
-	return app.tasks.ReorderTasks(status, taskIDs)
+	reordered, err := app.tasks.ReorderTasks(status, taskIDs)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return reordered, err
 }
 
 func (app *App) SetTaskShelved(taskID string, shelved bool) ([]task.Task, error) {
@@ -501,7 +543,11 @@ func (app *App) SetTaskShelved(taskID string, shelved bool) ([]task.Task, error)
 	if current.IsLifecycleLocked() {
 		return nil, fmt.Errorf("任务正在执行命令链，暂不能切换搁置状态")
 	}
-	return app.tasks.SetTaskShelved(taskID, shelved)
+	updated, err := app.tasks.SetTaskShelved(taskID, shelved)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return updated, err
 }
 
 func (app *App) UpdateTask(taskID, title, description, color string) (task.Task, error) {
@@ -519,6 +565,7 @@ func (app *App) UpdateTask(taskID, title, description, color string) (task.Task,
 	if err != nil {
 		return task.Task{}, err
 	}
+	app.publishTaskCatalogEvent()
 	if updated.Status != task.StatusRunning {
 		return updated, nil
 	}
@@ -540,6 +587,7 @@ func (app *App) UpdateTaskWithExtraInfo(taskID, title, description, color string
 	if err != nil {
 		return task.Task{}, err
 	}
+	app.publishTaskCatalogEvent()
 	if updated.Status != task.StatusRunning {
 		return updated, nil
 	}
@@ -561,6 +609,7 @@ func (app *App) UpdateTaskWithExtraInfoAndTemplateFields(taskID, title, descript
 	if err != nil {
 		return task.Task{}, err
 	}
+	app.publishTaskCatalogEvent()
 	if updated.Status != task.StatusRunning {
 		return updated, nil
 	}
@@ -581,7 +630,11 @@ func (app *App) UpdateTaskWithExtraInfoAndLifecycleChains(taskID, title, descrip
 	if current.Status != task.StatusPending {
 		return task.Task{}, fmt.Errorf("仅未执行任务可以修改生命周期命令链")
 	}
-	return app.tasks.UpdateTaskWithExtraInfoAndLifecycleChains(taskID, title, description, color, extraInfo, chains)
+	updated, err := app.tasks.UpdateTaskWithExtraInfoAndLifecycleChains(taskID, title, description, color, extraInfo, chains)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return updated, err
 }
 
 func (app *App) UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(taskID, title, description, color string, extraInfo []task.TaskExtraInfo, templateFields map[string]any, chains map[task.LifecycleHook]string) (task.Task, error) {
@@ -598,7 +651,11 @@ func (app *App) UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(taskID, 
 	if current.Status != task.StatusPending {
 		return task.Task{}, fmt.Errorf("仅未执行任务可以修改生命周期命令链")
 	}
-	return app.tasks.UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(taskID, title, description, color, extraInfo, templateFields, chains)
+	updated, err := app.tasks.UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(taskID, title, description, color, extraInfo, templateFields, chains)
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return updated, err
 }
 
 func (app *App) ListExtraInfoTemplates() ([]task.ExtraInfoTemplate, error) {
@@ -688,7 +745,11 @@ func (app *App) SaveGitLabImportDefaults(address, username, token string) error 
 }
 
 func (app *App) ImportGitLabProjects(projects []gitlab.Project, mode string) (storage.GitLabImportResult, error) {
-	return app.repository.ImportGitLabProjects(projects, gitlab.CloneURLMode(strings.TrimSpace(mode)))
+	result, err := app.repository.ImportGitLabProjects(projects, gitlab.CloneURLMode(strings.TrimSpace(mode)))
+	if err == nil {
+		app.publishTaskCatalogEvent()
+	}
+	return result, err
 }
 
 func extraInfoRepository(information task.ExtraInfo) string {
@@ -1202,12 +1263,8 @@ func lifecycleChain(current settings.Settings, chainID string) (settings.Lifecyc
 }
 
 func (app *App) publishLifecycleTask(current task.Task) {
-	app.mu.RLock()
-	ctx := app.ctx
-	app.mu.RUnlock()
-	if ctx != nil {
-		app.publishEvent("task-lifecycle:event", current)
-	}
+	app.broadcastEvent("task-lifecycle:event", current)
+	app.publishTaskCatalogEvent()
 }
 
 func (app *App) GetSettings() (settings.Settings, error) {
@@ -1246,10 +1303,21 @@ func (app *App) SaveSettings(next settings.Settings) (settings.Settings, error) 
 			return settings.Settings{}, err
 		}
 	}
+	if remoteAccessSettingsChanged(previous, validated) {
+		if err := app.applyRemoteSettings(validated); err != nil {
+			if statusHTTPSettingsChanged(previous, validated) {
+				_ = app.applyStatusSettings(previous)
+			}
+			return settings.Settings{}, err
+		}
+	}
 	saved, err := app.repository.SaveSettings(validated)
 	if err != nil {
 		if statusHTTPSettingsChanged(previous, validated) {
 			_ = app.applyStatusSettings(previous)
+		}
+		if remoteAccessSettingsChanged(previous, validated) {
+			_ = app.applyRemoteSettings(previous)
 		}
 		return settings.Settings{}, err
 	}
@@ -1262,6 +1330,12 @@ func statusHTTPSettingsChanged(previous, current settings.Settings) bool {
 		previous.StatusManagementHTTPPort != current.StatusManagementHTTPPort
 }
 
+func remoteAccessSettingsChanged(previous, current settings.Settings) bool {
+	return previous.RemoteAccessEnabled != current.RemoteAccessEnabled ||
+		previous.RemoteAccessPort != current.RemoteAccessPort ||
+		previous.RemoteAccessPublicOrigin != current.RemoteAccessPublicOrigin
+}
+
 func (app *App) DetectShells() []string {
 	return settings.DetectShells()
 }
@@ -1271,35 +1345,11 @@ func (app *App) ListTerminalFonts() []fonts.Candidate {
 }
 
 func (app *App) CreateTerminal(taskID string, columns, rows uint16) (terminal.Info, error) {
-	_, directory, shellPath, err := app.taskOperationContext(taskID)
-	if err != nil {
-		return terminal.Info{}, err
-	}
-	environment, unregister := app.terminalStatusEnvironmentBuilder(taskID)
-	created, err := app.terminals.CreateWithEnvironmentBuilder(taskID, directory, shellPath, environment, columns, rows)
-	if err != nil {
-		unregister()
-		return terminal.Info{}, err
-	}
-	return created, nil
+	return app.createTerminalAs(localClientID, taskID, columns, rows)
 }
 
 func (app *App) CreateCommandTerminal(taskID, command string, arguments []string, columns, rows uint16) (terminal.Info, error) {
-	_, directory, shellPath, err := app.taskOperationContext(taskID)
-	if err != nil {
-		return terminal.Info{}, err
-	}
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return terminal.Info{}, fmt.Errorf("任务命令不能为空")
-	}
-	environment, unregister := app.terminalStatusEnvironmentBuilder(taskID)
-	created, err := app.terminals.CreateCommandWithEnvironmentBuilder(taskID, directory, shellPath, command, arguments, environment, columns, rows)
-	if err != nil {
-		unregister()
-		return terminal.Info{}, err
-	}
-	return created, nil
+	return app.createCommandTerminalAs(localClientID, taskID, command, arguments, columns, rows)
 }
 
 func (app *App) RunTaskCommand(taskID, command string, arguments []string) error {
@@ -1315,77 +1365,25 @@ func (app *App) RunTaskCommand(taskID, command string, arguments []string) error
 }
 
 func (app *App) ExecuteTaskMenuCommand(taskID, itemID string, columns, rows uint16) (application.TaskMenuCommandResult, error) {
-	invocation, item, err := app.taskMenuCommand(taskID, itemID)
-	if err != nil {
-		return application.TaskMenuCommandResult{}, err
-	}
-	if err := app.runTaskScript(invocation, item.BeforeScript); err != nil {
-		return application.TaskMenuCommandResult{}, fmt.Errorf("执行前置脚本: %w", err)
-	}
-	if item.ShowTerminal {
-		environment, unregister := app.terminalStatusEnvironmentBuilder(taskID)
-		created, err := app.terminals.CreateCommandWithEnvironmentBuilder(
-			taskID,
-			invocation.directory,
-			invocation.shellPath,
-			invocation.command,
-			invocation.arguments,
-			environment,
-			columns,
-			rows,
-		)
-		if err != nil {
-			unregister()
-			return application.TaskMenuCommandResult{}, err
-		}
-		afterScript := cloneTaskScript(item.AfterScript)
-		app.terminals.OnExit(taskID, created.ID, func() { app.runAfterScript(invocation, afterScript) })
-		return application.TaskMenuCommandResult{Terminal: &created}, nil
-	}
-	process, err := app.commandStarter(invocation.directory, invocation.shellPath, invocation.command, invocation.arguments, app.taskCommandEnvironment(invocation.taskID))
-	if err != nil {
-		return application.TaskMenuCommandResult{}, err
-	}
-	afterScript := cloneTaskScript(item.AfterScript)
-	go func() {
-		_ = process.Wait()
-		app.runAfterScript(invocation, afterScript)
-	}()
-	return application.TaskMenuCommandResult{}, nil
+	return app.executeTaskMenuCommandAs(localClientID, taskID, itemID, columns, rows)
 }
 
 func (app *App) StartAgentChat(taskID, agentKind, command string) (agent.SessionInfo, error) {
-	_, directory, _, err := app.taskOperationContext(taskID)
-	if err != nil {
-		return agent.SessionInfo{}, err
-	}
-	current, err := app.GetSettings()
-	if err != nil {
-		return agent.SessionInfo{}, err
-	}
-	return app.agents.Start(taskID, directory, agentKind, current.AgentChatPermissionMode, current.AgentModels[agentKind], current.AgentEfforts[agentKind], command)
+	return app.startAgentChatAs(localClientID, taskID, agentKind, command)
 }
 
 func (app *App) ResumeAgentChat(taskID, agentKind, sessionRef, command string) (agent.SessionInfo, error) {
-	_, directory, _, err := app.taskOperationContext(taskID)
-	if err != nil {
-		return agent.SessionInfo{}, err
-	}
-	current, err := app.GetSettings()
-	if err != nil {
-		return agent.SessionInfo{}, err
-	}
-	return app.agents.Resume(taskID, directory, agentKind, current.AgentChatPermissionMode, sessionRef, command)
+	return app.resumeAgentChatAs(localClientID, taskID, agentKind, sessionRef, command)
 }
 
 // AskAgentSideQuestion 在当前 Claude 会话上发起旁问，不写入主会话记录。
 func (app *App) AskAgentSideQuestion(taskID, sessionID, question string, history []agent.SideQuestionTurn) (string, error) {
-	return app.agents.AskSideQuestion(taskID, sessionID, question, history)
+	return app.askAgentSideQuestionAs(localClientID, taskID, sessionID, question, history)
 }
 
 // ForkAgentChat 把当前代理会话复制为一个新的后台会话。
 func (app *App) ForkAgentChat(taskID, sessionID string) (agent.SessionInfo, error) {
-	return app.agents.Fork(taskID, sessionID)
+	return app.forkAgentChatAs(localClientID, taskID, sessionID)
 }
 
 // ListAgentSessionHistory 列出当前任务目录下 Claude/Codex 的原生会话记录。
@@ -1399,11 +1397,7 @@ func (app *App) ListAgentSessionHistory(taskID string) ([]agent.ExternalSessionS
 
 // ReadAgentSessionHistory 读取一个原生会话的历史分页。
 func (app *App) ReadAgentSessionHistory(taskID, agentKind, sessionRef, cursor string) (agent.HistoryPage, error) {
-	_, directory, _, err := app.taskOperationContext(taskID)
-	if err != nil {
-		return agent.HistoryPage{}, err
-	}
-	return agent.ReadExternalHistory(directory, agentKind, sessionRef, cursor)
+	return app.readAgentSessionHistoryAs(localClientID, taskID, agentKind, sessionRef, cursor)
 }
 
 // CheckAgentAttachmentPaths 检查粘贴路径是普通文件、文件夹还是不存在。
@@ -1412,83 +1406,51 @@ func (app *App) CheckAgentAttachmentPaths(paths []string) ([]agent.AttachmentPat
 }
 
 func (app *App) GetAgentSession(taskID, sessionID string) (agent.SessionInfo, error) {
-	info, found := app.agents.Get(taskID, sessionID)
-	if !found {
-		return agent.SessionInfo{}, fmt.Errorf("代理会话不存在")
-	}
-	return info, nil
+	return app.getAgentSessionAs(localClientID, taskID, sessionID)
 }
 
 func (app *App) SendAgentMessage(taskID, sessionID string, parts []agent.InputPart) error {
-	return app.agents.Send(taskID, sessionID, parts)
+	return app.sendAgentMessageAs(localClientID, taskID, sessionID, parts)
 }
 
 // SteerAgentMessage 把消息直接附加到正在执行的回合；会话空闲时按普通消息发送。
 func (app *App) SteerAgentMessage(taskID, sessionID string, parts []agent.InputPart) error {
-	return app.agents.Steer(taskID, sessionID, parts)
+	return app.steerAgentMessageAs(localClientID, taskID, sessionID, parts)
 }
 
 func (app *App) InterruptAgentTurn(taskID, sessionID string) error {
-	return app.agents.Interrupt(taskID, sessionID)
+	return app.interruptAgentTurnAs(localClientID, taskID, sessionID)
 }
 
 func (app *App) SetAgentPermissionMode(taskID, sessionID, mode string) error {
-	parsed := settings.AgentChatPermissionMode(mode)
-	switch parsed {
-	case settings.AgentChatPermissionModeBypass, settings.AgentChatPermissionModeApproval:
-	default:
-		return fmt.Errorf("不支持的代理权限模式: %q", mode)
-	}
-	return app.agents.SetMode(taskID, sessionID, parsed)
+	return app.setAgentPermissionModeAs(localClientID, taskID, sessionID, mode)
 }
 
 func (app *App) SetAgentModel(taskID, sessionID, model string) error {
-	before, _ := app.agents.Get(taskID, sessionID)
-	if err := app.agents.SetModel(taskID, sessionID, model); err != nil {
-		return err
-	}
-	info, found := app.agents.Get(taskID, sessionID)
-	if !found {
-		return nil
-	}
-	if info.Model != "" {
-		// 保存偏好失败只影响下次新建会话，不回滚当前会话已经生效的模型切换。
-		_ = app.repository.SaveAgentModelPreference(info.Agent, info.Model)
-	}
-	// 切换模型导致思考等级回退默认时，同步清除已保存的等级偏好。
-	if before.Effort != "" && info.Effort == "" {
-		_ = app.repository.SaveAgentEffortPreference(info.Agent, "")
-	}
-	return nil
+	return app.setAgentModelAs(localClientID, taskID, sessionID, model)
 }
 
 // SetAgentEffort 调整会话思考等级，并按代理类型保存或清除等级偏好。
 func (app *App) SetAgentEffort(taskID, sessionID, effort string) error {
-	if err := app.agents.SetEffort(taskID, sessionID, effort); err != nil {
-		return err
-	}
-	info, found := app.agents.Get(taskID, sessionID)
-	if !found {
-		return nil
-	}
-	// 保存偏好失败只影响下次新建会话，不回滚当前会话已经生效的等级调整。
-	_ = app.repository.SaveAgentEffortPreference(info.Agent, info.Effort)
-	return nil
+	return app.setAgentEffortAs(localClientID, taskID, sessionID, effort)
 }
 
 func (app *App) RespondAgentApproval(taskID, sessionID, requestID, decision string) error {
-	return app.agents.RespondApproval(taskID, sessionID, requestID, agent.ApprovalDecision(decision))
+	return app.respondAgentApprovalAs(localClientID, taskID, sessionID, requestID, decision)
 }
 
 func (app *App) AnswerAgentQuestion(taskID, sessionID, requestID string, answers []agent.QuestionAnswer) error {
-	return app.agents.AnswerQuestion(taskID, sessionID, requestID, answers)
+	return app.answerAgentQuestionAs(localClientID, taskID, sessionID, requestID, answers)
 }
 
 func (app *App) CloseAgentChat(taskID, sessionID string) error {
-	return app.agents.Close(taskID, sessionID)
+	return app.closeAgentChatAs(localClientID, taskID, sessionID)
 }
 
 func (app *App) SelectAgentAttachments(taskID, sessionID string) ([]agent.Attachment, error) {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, localClientID); err != nil {
+		return nil, err
+	}
 	paths, err := app.agentAttachmentSelector(app.applicationContext())
 	if err != nil {
 		return nil, err
@@ -1500,19 +1462,19 @@ func (app *App) SelectAgentAttachments(taskID, sessionID string) ([]agent.Attach
 }
 
 func (app *App) AddAgentAttachmentPaths(taskID, sessionID string, paths []string) ([]agent.Attachment, error) {
-	return app.agents.AddAttachments(taskID, sessionID, paths)
+	return app.addAgentAttachmentPathsAs(localClientID, taskID, sessionID, paths)
 }
 
 func (app *App) AddAgentAttachmentData(taskID, sessionID, name, mediaType, data string) ([]agent.Attachment, error) {
-	return app.agents.AddAttachmentData(taskID, sessionID, name, mediaType, data)
+	return app.addAgentAttachmentDataAs(localClientID, taskID, sessionID, name, mediaType, data)
 }
 
 func (app *App) RemoveAgentAttachment(taskID, sessionID, attachmentID string) error {
-	return app.agents.RemoveAttachment(taskID, sessionID, attachmentID)
+	return app.removeAgentAttachmentAs(localClientID, taskID, sessionID, attachmentID)
 }
 
 func (app *App) CompactAgentChat(taskID, sessionID string) error {
-	return app.agents.Compact(taskID, sessionID)
+	return app.compactAgentChatAs(localClientID, taskID, sessionID)
 }
 
 func (app *App) OpenTaskFolder(taskID string) error {
@@ -1642,39 +1604,35 @@ func (app *App) SyncTaskGitRepository(taskID, repositoryPath string) (repository
 }
 
 func (app *App) WriteTerminal(taskID, terminalID, data string) error {
-	return app.terminals.Write(taskID, terminalID, data)
+	return app.writeTerminalAs(localClientID, taskID, terminalID, data)
 }
 
 func (app *App) WriteTerminalFilePaths(taskID, terminalID string, paths []string) error {
-	return app.terminals.WriteFilePaths(taskID, terminalID, paths)
+	return app.writeTerminalFilePathsAs(localClientID, taskID, terminalID, paths)
 }
 
 func (app *App) ResizeTerminal(taskID, terminalID string, columns, rows uint16) error {
-	return app.terminals.Resize(taskID, terminalID, columns, rows)
+	return app.resizeTerminalAs(localClientID, taskID, terminalID, columns, rows)
 }
 
 func (app *App) CloseTerminal(taskID, terminalID string) error {
-	if err := app.terminals.Close(taskID, terminalID); err != nil {
-		return err
-	}
-	app.realtime.RemoveTerminal(taskID, terminalID)
-	return nil
+	return app.closeTerminalAs(localClientID, taskID, terminalID)
 }
 
 func (app *App) ReportTerminalTitleActivity(taskID, terminalID string) bool {
-	return app.realtime.ReportTitleActivity(taskID, terminalID)
+	return app.reportTerminalTitleActivityAs(localClientID, taskID, terminalID)
 }
 
 func (app *App) ReportTerminalVisualActivity(taskID, terminalID string) bool {
-	return app.realtime.ReportOutputActivity(taskID, terminalID)
+	return app.reportTerminalVisualActivityAs(localClientID, taskID, terminalID)
 }
 
 func (app *App) SelectTerminal(taskID, terminalID string) {
-	app.realtime.SelectTerminal(taskID, terminalID)
+	_ = app.selectTerminalAs(localClientID, taskID, terminalID)
 }
 
 func (app *App) ClearSelectedTerminal() {
-	app.realtime.ClearSelection()
+	app.clearSelectedTerminalAs(localClientID)
 }
 
 func (app *App) HasRunningTasks() bool {
@@ -1903,39 +1861,37 @@ func (app *App) publishTerminalEvent(event terminal.Event) {
 			app.realtime.RemoveTerminal(event.TaskID, event.TerminalID)
 		}
 	}
-	app.mu.RLock()
-	ctx := app.ctx
-	app.mu.RUnlock()
-	if ctx != nil {
-		app.publishEvent("task-terminal:event", event)
+	owner, found := app.sessionOwner("terminal", event.TaskID, event.TerminalID)
+	if !found {
+		owner = localClientID
+	}
+	app.publishOwnedEvent(owner, "task-terminal:event", event)
+	if event.Type == "exited" {
+		app.deleteSessionOwner("terminal", event.TaskID, event.TerminalID)
+		app.publishSessionCatalogEvent()
 	}
 }
 
 func (app *App) publishAgentEvent(event agent.Event) {
-	app.mu.RLock()
-	ctx := app.ctx
-	app.mu.RUnlock()
-	if ctx != nil {
-		app.publishEvent("task-agent:event", event)
+	owner, found := app.sessionOwner("agent", event.TaskID, event.SessionID)
+	if !found {
+		owner = localClientID
+	}
+	app.publishOwnedEvent(owner, "task-agent:event", event)
+	if agentCatalogEvent(event.Type) {
+		app.publishSessionCatalogEvent()
+	}
+	if event.Type == agent.EventExited {
+		app.deleteSessionOwner("agent", event.TaskID, event.SessionID)
 	}
 }
 
 func (app *App) publishRealtimeStatusEvent(event realtime.Event) {
-	app.mu.RLock()
-	ctx := app.ctx
-	app.mu.RUnlock()
-	if ctx != nil {
-		app.publishEvent("task-realtime-status:event", event)
-	}
+	app.broadcastEvent("task-realtime-status:event", event)
 }
 
 func (app *App) publishRealtimeStatusError(message string) {
-	app.mu.RLock()
-	ctx := app.ctx
-	app.mu.RUnlock()
-	if ctx != nil {
-		app.publishEvent("task-realtime-status:error", message)
-	}
+	app.broadcastEvent("task-realtime-status:error", message)
 }
 
 func (app *App) applyStatusSettings(current settings.Settings) error {
@@ -2140,12 +2096,7 @@ func (app *App) registerRunningRealtimeTasks() {
 }
 
 func (app *App) publishTaskScriptError(_ string, message string) {
-	app.mu.RLock()
-	ctx := app.ctx
-	app.mu.RUnlock()
-	if ctx != nil {
-		app.publishEvent("task-script:error", message)
-	}
+	app.broadcastEvent("task-script:error", message)
 }
 
 func openDirectory(directory string) error {

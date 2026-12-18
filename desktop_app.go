@@ -45,6 +45,7 @@ func newApp(dataDirectory string) *App {
 		PrepareStartup: func() {
 			waitForUserCommandPath(userShellPathWaitTimeout)
 		},
+		StaticAssets: newFrontendAssetsHandler(assets),
 	})
 	return app
 }

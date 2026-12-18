@@ -140,6 +140,15 @@ func normalizeData(data Data, recoverInterruptedLifecycle bool) (Data, bool, err
 		data.Settings.GitScanDepth = settings.DefaultGitScanDepth
 		changed = true
 	}
+	normalizedRemoteAccessPort := settings.NormalizeRemoteAccessPort(data.Settings.RemoteAccessPort)
+	if data.Settings.RemoteAccessPort != normalizedRemoteAccessPort {
+		data.Settings.RemoteAccessPort = normalizedRemoteAccessPort
+		changed = true
+	}
+	if normalizedOrigin, originErr := settings.NormalizeRemoteAccessPublicOrigin(data.Settings.RemoteAccessPublicOrigin); originErr == nil && normalizedOrigin != data.Settings.RemoteAccessPublicOrigin {
+		data.Settings.RemoteAccessPublicOrigin = normalizedOrigin
+		changed = true
+	}
 	normalizedTerminalFontSize := settings.NormalizeTerminalFontSize(data.Settings.TerminalFontSize)
 	if data.Settings.TerminalFontSize != normalizedTerminalFontSize {
 		data.Settings.TerminalFontSize = normalizedTerminalFontSize

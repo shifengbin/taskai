@@ -38,6 +38,70 @@ func TestDefaultUsesApplicationDataWorkspaces(t *testing.T) {
 	if settings.GitScanDepth != 3 {
 		t.Errorf("Default() GitScanDepth = %d，期望覆盖 workspaces/<项目> 的第 3 层", settings.GitScanDepth)
 	}
+	if settings.RemoteAccessEnabled {
+		t.Error("Default() RemoteAccessEnabled = true，期望 false")
+	}
+	if settings.RemoteAccessPort != DefaultRemoteAccessPort {
+		t.Errorf("Default() RemoteAccessPort = %d，期望 %d", settings.RemoteAccessPort, DefaultRemoteAccessPort)
+	}
+	if settings.RemoteAccessPublicOrigin != "" {
+		t.Errorf("Default() RemoteAccessPublicOrigin = %q，期望空", settings.RemoteAccessPublicOrigin)
+	}
+}
+
+func TestValidateRemoteAccessSettings(t *testing.T) {
+	current := Default(t.TempDir())
+
+	current.RemoteAccessPort = 0
+	validated, err := Validate(current)
+	if err != nil {
+		t.Fatalf("旧数据缺少远程访问端口时应补默认端口: %v", err)
+	}
+	if validated.RemoteAccessPort != DefaultRemoteAccessPort {
+		t.Fatalf("RemoteAccessPort = %d，期望 %d", validated.RemoteAccessPort, DefaultRemoteAccessPort)
+	}
+
+	current.RemoteAccessPublicOrigin = " https://taskai.example.com/ "
+	validated, err = Validate(current)
+	if err != nil {
+		t.Fatalf("合法的对外地址校验失败: %v", err)
+	}
+	if validated.RemoteAccessPublicOrigin != "https://taskai.example.com" {
+		t.Fatalf("RemoteAccessPublicOrigin = %q", validated.RemoteAccessPublicOrigin)
+	}
+
+	current.RemoteAccessPublicOrigin = " https://*.CPOLAR.CN/ "
+	validated, err = Validate(current)
+	if err != nil {
+		t.Fatalf("合法的通配符对外地址校验失败: %v", err)
+	}
+	if validated.RemoteAccessPublicOrigin != "https://*.cpolar.cn" {
+		t.Fatalf("通配符 RemoteAccessPublicOrigin = %q", validated.RemoteAccessPublicOrigin)
+	}
+
+	current.RemoteAccessPublicOrigin = " https://*.cpolar.* "
+	validated, err = Validate(current)
+	if err != nil {
+		t.Fatalf("合法的前后通配符对外地址校验失败: %v", err)
+	}
+	if validated.RemoteAccessPublicOrigin != "https://*.cpolar.*" {
+		t.Fatalf("前后通配符 RemoteAccessPublicOrigin = %q", validated.RemoteAccessPublicOrigin)
+	}
+
+	for _, invalid := range []string{"http://taskai.example.com", "https://taskai.example.com/path", "https://user:pass@taskai.example.com", "https://taskai.example.com?a=1", "https://*.cn", "https://*.*"} {
+		current.RemoteAccessPublicOrigin = invalid
+		if _, err := Validate(current); err == nil {
+			t.Fatalf("非法对外地址 %q 未返回错误", invalid)
+		}
+	}
+
+	for _, port := range []int{-1, 65536} {
+		current.RemoteAccessPublicOrigin = "https://taskai.example.com"
+		current.RemoteAccessPort = port
+		if _, err := Validate(current); err == nil {
+			t.Fatalf("非法端口 %d 未返回错误", port)
+		}
+	}
 }
 
 func TestApplyPresetMigrationUpdatesLegacyDefaultGitScanDepthOnce(t *testing.T) {

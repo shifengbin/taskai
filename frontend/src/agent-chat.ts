@@ -115,6 +115,7 @@ export interface AgentInputPart {
   name?: string
   path?: string
   attachmentId?: string
+  messageId?: string
 }
 
 export interface QueuedAgentMessage {
@@ -246,6 +247,7 @@ export interface AgentEvent {
   agent: AgentKind
   type: string
   data?: any
+  seq?: number
 }
 
 export interface AgentSessionReadyData {
@@ -388,6 +390,12 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
     case 'approval.requested':
     case 'question.requested':
       return {...session, status: 'question'}
+    case 'approval.resolved':
+    case 'question.answered':
+      if (session.status !== 'question') {
+        return session
+      }
+      return {...session, status: session.state === 'working' ? 'working' : 'idle'}
     case 'error':
       return {...session, status: 'error'}
     case 'exited':
@@ -458,6 +466,39 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
       const next = upsertItem(state, {id: data.requestId, kind: 'question', questions: data.questions ?? []})
       return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, data.requestId]))}
     }
+    case 'user.message': {
+      const messageId = typeof data.messageId === 'string' && data.messageId ? data.messageId : `user-${state.items.length}`
+      const text = typeof data.text === 'string' ? data.text : ''
+      const attachments: AgentAttachment[] = Array.isArray(data.attachments)
+        ? data.attachments.map((entry: {id?: string; name?: string; kind?: string; size?: number}) => ({
+            id: String(entry?.id ?? ''),
+            name: String(entry?.name ?? ''),
+            path: '',
+            kind: String(entry?.kind ?? ''),
+            size: Number(entry?.size ?? 0),
+            copied: true,
+          }))
+        : []
+      const index = state.items.findIndex((item) => item.id === messageId && item.kind === 'user')
+      if (index >= 0) {
+        const items = state.items.slice()
+        items[index] = {...items[index], text, attachments}
+        return {...state, items}
+      }
+      return appendItem(state, {id: messageId, kind: 'user', text, attachments})
+    }
+    case 'approval.resolved': {
+      if (typeof data.requestId !== 'string') {
+        return state
+      }
+      return resolveAgentApproval(state, data.requestId, typeof data.decision === 'string' ? data.decision : '')
+    }
+    case 'question.answered': {
+      if (typeof data.requestId !== 'string') {
+        return state
+      }
+      return resolveAgentQuestion(state, data.requestId)
+    }
     case 'error': {
       const message = agentErrorMessage(event.agent, data.message ?? '代理发生错误')
       return appendItem(state, {
@@ -476,6 +517,59 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
 
 export function appendUserMessage(state: AgentChatState, id: string, text: string, attachments: AgentAttachment[] = []): AgentChatState {
   return appendItem(state, {id, kind: 'user', text, attachments})
+}
+
+/** 组合会话历史条目与服务端事件回放，避免历史中已存在的消息、思考和工具卡重复出现。 */
+export function applyAgentReplay(items: AgentChatItem[], events: AgentEvent[]): AgentChatState {
+  // 先独立回放事件，让同一回合的流式片段与完成事件在回放状态内正确合并。
+  let replayState: AgentChatState = {items: [], pendingApprovals: []}
+  for (const event of events) {
+    replayState = applyAgentEvent(replayState, event)
+  }
+  if (items.length === 0) {
+    return replayState
+  }
+  const merged = items.map((item) => ({...item}))
+  const matchedHistory = new Set<number>()
+  for (const replayItem of replayState.items) {
+    const index = findMatchingHistoryItem(merged, replayItem, matchedHistory)
+    if (index < 0) {
+      merged.push(replayItem)
+      continue
+    }
+    matchedHistory.add(index)
+    if (replayItem.kind === 'tool') {
+      merged[index] = mergeToolItem(merged[index], replayItem)
+    }
+  }
+  return {...replayState, items: merged}
+}
+
+// findMatchingHistoryItem 找出回放条目对应的历史条目，优先按 ID 匹配，其次按内容匹配。
+function findMatchingHistoryItem(items: AgentChatItem[], replayItem: AgentChatItem, matched: Set<number>): number {
+  const sameKind = (index: number) => !matched.has(index) && items[index].kind === replayItem.kind
+  const byID = items.findIndex((item, index) => sameKind(index) && item.id === replayItem.id)
+  if (byID >= 0) {
+    return byID
+  }
+  if (replayItem.kind === 'user' || replayItem.kind === 'assistant' || replayItem.kind === 'reasoning' || replayItem.kind === 'error') {
+    const text = (replayItem.text ?? '').trim()
+    if (!text) {
+      return -1
+    }
+    return items.findIndex((item, index) => sameKind(index) && (item.text ?? '').trim() === text)
+  }
+  return -1
+}
+
+// mergeToolItem 用回放中的工具状态更新历史工具卡，保留历史中已有的非空输出。
+function mergeToolItem(historyItem: AgentChatItem, replayItem: AgentChatItem): AgentChatItem {
+  return {
+    ...historyItem,
+    ...replayItem,
+    output: replayItem.output || historyItem.output,
+    error: replayItem.error || historyItem.error,
+  }
 }
 
 export function resolveAgentApproval(state: AgentChatState | undefined, requestId: string, decision: string): AgentChatState {

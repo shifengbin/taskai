@@ -20,6 +20,7 @@ import {
 
 import {defaultTaskColor, defaultTaskMenuItems, realtimeStatusLabel, terminalRealtimeStatus, type AgentKind, type RealtimeStatus, type TaskMenuItem, type TaskRecord, type TaskStatus, type TerminalRecord} from '../types'
 import type {AgentSessionRecord, AgentSessionStatus} from '../agent-chat'
+import type {SessionCatalogEntry} from '../remote-types'
 import {canDeleteTaskRecord} from '../state'
 import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
 import {TerminalName} from './TerminalName'
@@ -71,6 +72,7 @@ interface TaskTreeProps {
   tasks: TaskRecord[]
   terminals: TerminalRecord[]
   agentSessions?: AgentSessionRecord[]
+  foreignSessions?: SessionCatalogEntry[]
   menuItems?: TaskMenuItem[]
 	activeStatus: TaskStatus
 	taskDeletionSelectionMode?: boolean
@@ -86,6 +88,7 @@ interface TaskTreeProps {
   onSelectTask(task: TaskRecord): void
   onSelectTerminal(terminal: TerminalRecord): void
   onSelectAgentSession?(session: AgentSessionRecord): void
+  onSelectForeignSession?(entry: SessionCatalogEntry): void
   onCreateTerminal(taskID: string): void
   onEditTask(taskID: string): void
   onOpenTaskFolder(taskID: string): void
@@ -106,6 +109,7 @@ export function TaskTree({
   tasks,
   terminals,
 	agentSessions = [],
+	foreignSessions = [],
 	menuItems = defaultTaskMenuItems,
 	activeStatus,
 	taskDeletionSelectionMode = false,
@@ -121,6 +125,7 @@ export function TaskTree({
   onSelectTask,
   onSelectTerminal,
   onSelectAgentSession,
+  onSelectForeignSession,
   onCreateTerminal,
   onEditTask,
   onOpenTaskFolder,
@@ -164,6 +169,12 @@ export function TaskTree({
       return byTask
     }, {})
   }, [agentSessions])
+  const foreignSessionsByTask = useMemo(() => {
+    return foreignSessions.reduce<Record<string, SessionCatalogEntry[]>>((byTask, entry) => {
+      byTask[entry.taskId] = [...(byTask[entry.taskId] ?? []), entry]
+      return byTask
+    }, {})
+  }, [foreignSessions])
   const visibleTasks = useMemo(() => {
     const matching = tasks.filter((task) => task.status === activeStatus)
     if (activeStatus !== 'running') {
@@ -449,6 +460,7 @@ export function TaskTree({
 			{visibleTasks.map((task) => {
           const childTerminals = terminalsByTask[task.id] ?? []
           const childAgentSessions = agentSessionsByTask[task.id] ?? []
+          const childForeignSessions = foreignSessionsByTask[task.id] ?? []
           const collapsedStatus = taskDisplayStatus(task.realtimeStatus, childTerminals, childAgentSessions)
           const isExpanded = expanded[task.id] ?? true
 				const isSelectedTask = task.id === selectedTaskID
@@ -647,7 +659,7 @@ export function TaskTree({
 						  </div>
 						)}
               </div>
-              {isExpanded && (childTerminals.length > 0 || childAgentSessions.length > 0 || task.status === 'running') && (
+              {isExpanded && (childTerminals.length > 0 || childAgentSessions.length > 0 || childForeignSessions.length > 0 || task.status === 'running') && (
                 <ul className="taskai-task-children snap-no-scrollbar m-0 flex list-none flex-col p-0">
                   {childTerminals.map((terminal) => {
                     const terminalStatus = terminalRealtimeStatus(terminal)
@@ -806,7 +818,41 @@ export function TaskTree({
                     </li>
                     )
                   })}
-                  {task.status === 'running' && childTerminals.length === 0 && childAgentSessions.length === 0 && (
+                  {childForeignSessions.map((entry) => {
+                    const statusLabel = foreignSessionStatusLabel(entry)
+                    const name = entry.name?.trim() || entry.sessionId
+                    return (
+                      <li key={`foreign-${entry.kind}-${entry.sessionId}`}>
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          data-testid={`task-foreign-session-${entry.sessionId}`}
+                          data-status={entry.state}
+                          aria-label={`${entry.kind === 'terminal' ? '终端' : '代理会话'} ${name}，归属 ${entry.ownerLabel}，${statusLabel}，点击转移所有权`}
+                          onClick={() => onSelectForeignSession?.(entry)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault()
+                              onSelectForeignSession?.(entry)
+                            }
+                          }}
+                          className="taskai-foreign-session-row taskai-contextual-container flex min-h-[52px] cursor-default items-center gap-2.5 px-2.5 py-2 text-sm text-snap-ink"
+                        >
+                          <span className="taskai-terminal-icon flex h-10 w-10 shrink-0 items-center justify-center" aria-hidden="true">
+                            {entry.kind === 'terminal' ? <Terminal className="h-5 w-5 text-snap-muted"/> : <Bot className="h-5 w-5 text-snap-muted"/>}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span className="min-w-0 flex-1 truncate text-sm font-bold leading-5 text-snap-ink">{name}</span>
+                              <span className="shrink-0 rounded bg-snap-muted/15 px-1.5 text-xs font-bold leading-5 text-snap-muted">归属 {entry.ownerLabel}</span>
+                            </div>
+                            <span className="block truncate text-xs leading-4 text-snap-muted">{statusLabel} · 点击转移所有权</span>
+                          </div>
+                        </div>
+                      </li>
+                    )
+                  })}
+                  {task.status === 'running' && childTerminals.length === 0 && childAgentSessions.length === 0 && childForeignSessions.length === 0 && (
                     <li className="flex items-center gap-2 px-3 py-2 text-xs text-snap-muted">
                       <Terminal className="h-4 w-4"/>
                       <span>右键任务后可新增终端或代理聊天</span>
@@ -956,6 +1002,17 @@ function TaskDragPreview({task, position}: {task: TaskRecord; position: TaskDrag
       <span className="font-display text-sm font-bold text-snap-ink" style={{overflowWrap: 'anywhere'}}>{task.title}</span>
     </div>
   )
+}
+
+function foreignSessionStatusLabel(entry: SessionCatalogEntry): string {
+  switch (entry.state) {
+    case 'active': return '运行中'
+    case 'working': return '执行中'
+    case 'waiting-approval': return '等待审批'
+    case 'exited': return '已退出'
+    case 'idle': return '空闲'
+    default: return entry.state
+  }
 }
 
 function agentSessionLabel(agent: AgentKind): string {

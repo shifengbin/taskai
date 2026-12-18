@@ -2,7 +2,7 @@ import {type Dispatch, type FormEvent, type ReactNode, type SetStateAction, useE
 
 import {ArrowDown, ArrowUp, CheckCheck, CheckCircle2, FolderOpen, HelpCircle, Maximize, Minimize, Plus, RefreshCw, RotateCcw, Settings as SettingsIcon, Trash2} from 'lucide-react'
 
-import {api} from './api'
+import {api, type SessionTransferredEvent} from './api'
 import taskAiMark from './assets/task-ai-mark.svg'
 import {
   cn,
@@ -59,6 +59,7 @@ import {
 	agentEffortSupported,
 	appendUserMessage,
 	applyAgentEvent,
+	applyAgentReplay,
 	applyAgentSessionEventToSessions,
 	createAgentChatState,
 	createAgentSessionRecord,
@@ -67,6 +68,7 @@ import {
 	queuedMessageWithText,
 	resolveAgentApproval,
 	resolveAgentQuestion,
+	type AgentChatItem,
 	type AgentChatState,
 	type AgentAttachment,
 	type AgentHistoryPage,
@@ -83,6 +85,9 @@ import {usePrefersReducedMotion} from './motion'
 import {loadAgentOpenState, saveAgentOpenState, type AgentOpenState} from './agent-session-state'
 import {agentKindForCommand, isDetectedAgentTaskMenuItemID, moveTaskMenuItemTo} from './task-menu'
 import {UpdateControl} from './components/UpdateControl'
+import {RemoteAccessSettings} from './components/RemoteAccessSettings'
+import {ServerDirectoryPickerDialog} from './components/ServerDirectoryPicker'
+import {SessionTransferDialog} from './components/SessionTransferDialog'
 import {TerminalSessionRegistry} from './terminal-session'
 import {
 	appendTerminalNote,
@@ -101,6 +106,9 @@ import {
 import {uniqueProgramNames} from './terminal-shortcuts'
 import {gitRepositoryPath} from './git-repository'
 import {nativeDirectoryPicker, type DirectoryPicker} from './directory-picker'
+import {serverDirectoryPicker} from './remote-directory-picker'
+import type {SessionCatalogEntry} from './remote-types'
+import {loadOpenTerminalState, saveOpenTerminalState} from './terminal-session-state'
 import {resolveTerminalFontFamily} from './terminal-font'
 import {defaultTerminalFontSize, maximumTerminalFontSize, minimumTerminalFontSize, normalizeTerminalFontSize, terminalFontSizePercent} from './terminal-font-size'
 import {defaultTerminalTheme, normalizeTerminalTheme, type TerminalTheme} from './terminal-theme'
@@ -156,7 +164,8 @@ import {
   type TerminalRecord,
 	type TerminalFontCandidate,
 } from './types'
-import {ClipboardSetText} from '../wailsjs/runtime/runtime'
+import {copyTextToClipboard, pickLocalFiles, setAppBackHandler} from './platform'
+import {uploadLocalFilesAsAttachments} from './remote-attachments'
 import './App.css'
 
 type Notification = {
@@ -221,6 +230,8 @@ const terminalBrightAnsiColorFields: Array<{key: keyof TerminalTheme, label: str
 ]
 
 export default function App({directoryPicker = nativeDirectoryPicker}: {directoryPicker?: DirectoryPicker} = {}) {
+  const remoteClient = api.isRemoteClient()
+  const effectiveDirectoryPicker: DirectoryPicker = remoteClient && directoryPicker === nativeDirectoryPicker ? serverDirectoryPicker : directoryPicker
   const [tasks, setTasks] = useState<TaskRecord[]>([])
 	const [terminals, setTerminals] = useState<TerminalRecord[]>([])
 	const [terminalNotes, setTerminalNotes] = useState<TerminalNotesBySession>({})
@@ -260,6 +271,22 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const autoSteeringSessionIDsRef = useRef<Set<string>>(new Set())
   const agentRestoreStartedRef = useRef(false)
   const agentRestoreCompleteRef = useRef(false)
+  const [sessionCatalog, setSessionCatalog] = useState<SessionCatalogEntry[]>([])
+  const sessionCatalogRef = useRef<SessionCatalogEntry[]>([])
+  const terminalsRef = useRef<TerminalRecord[]>([])
+  const [transferCandidate, setTransferCandidate] = useState<SessionCatalogEntry>()
+  const [transferring, setTransferring] = useState(false)
+  const [transferError, setTransferError] = useState('')
+  const terminalSnapshotSeqRef = useRef(new Map<string, number>())
+  const agentSnapshotSeqRef = useRef(new Map<string, number>())
+  const [mobilePane, setMobilePane] = useState<'list' | 'content'>('list')
+  const [isMobileViewport, setIsMobileViewport] = useState(false)
+  const [terminalRestoreComplete, setTerminalRestoreComplete] = useState(false)
+  const terminalRestoreStartedRef = useRef(false)
+  const sessionTransferredHandlerRef = useRef<(event: SessionTransferredEvent) => void>(() => {})
+  const reconnectedHandlerRef = useRef<() => void>(() => {})
+  const taskCatalogHandlerRef = useRef<() => void>(() => {})
+  const sessionCatalogHandlerRef = useRef<() => void>(() => {})
   const [activeTaskStatus, setActiveTaskStatus] = useState<TaskStatus>('pending')
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({})
   const [taskDialogOpen, setTaskDialogOpen] = useState(false)
@@ -330,7 +357,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 	const terminalThemeDraft = normalizeTerminalTheme(settingsDraft?.terminalTheme)
 	const terminalNoteTemplateDraft = settingsDraft?.terminalNoteTemplate ?? settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate
 	const terminalSelectionOpacity = terminalThemeSelectionOpacity(terminalThemeDraft)
-	const [settingsTab, setSettingsTab] = useState<'workspace' | 'shell' | 'shortcuts' | 'notes' | 'menu' | 'status' | 'lifecycle' | 'templates'>('workspace')
+	const [settingsTab, setSettingsTab] = useState<'workspace' | 'shell' | 'shortcuts' | 'notes' | 'menu' | 'status' | 'lifecycle' | 'templates' | 'remote'>('workspace')
   const [statusHelpOpen, setStatusHelpOpen] = useState(false)
   const [taskMenuItemDraft, setTaskMenuItemDraft] = useState<TaskMenuItem>()
   const [taskMenuItemEditorMode, setTaskMenuItemEditorMode] = useState<'create' | 'edit'>()
@@ -396,8 +423,13 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   useEffect(() => {
     void (async () => {
       try {
-		const [loadedTasks, loadedSettings, loadedShells, loadedExtraInfoTemplates, loadedExtraInfos, loadedQuickInputs] = await Promise.all([api.listTasks(), api.getSettings(), api.detectShells(), api.listExtraInfoTemplates(), api.listExtraInfos(), api.listQuickInputs()])
+		const [loadedTasks, loadedSettings, loadedShells, loadedExtraInfoTemplates, loadedExtraInfos, loadedQuickInputs, loadedSessionCatalog] = await Promise.all([api.listTasks(), api.getSettings(), api.detectShells(), api.listExtraInfoTemplates(), api.listExtraInfos(), api.listQuickInputs(), api.listSessionCatalog()])
         setTasks(loadedTasks)
+        setSessionCatalog(Array.isArray(loadedSessionCatalog) ? loadedSessionCatalog : [])
+        if (!terminalRestoreStartedRef.current) {
+          terminalRestoreStartedRef.current = true
+          void restoreSavedTerminals(Array.isArray(loadedSessionCatalog) ? loadedSessionCatalog : []).finally(() => setTerminalRestoreComplete(true))
+        }
 		const loadedTerminalTheme = normalizeTerminalTheme(loadedSettings.terminalTheme)
 		setSettings({...loadedSettings, terminalTheme: loadedTerminalTheme, terminalNoteTemplate: loadedSettings.terminalNoteTemplate ?? defaultTerminalNoteTemplate})
 		terminalFontFamily.current = loadedSettings.terminalFontFamily ?? ''
@@ -430,6 +462,14 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 		}
       if (finishedTerminalTaskIDs.current.has(event.taskId)) {
         return
+      }
+      const eventKey = terminalEventKey(event.taskId, event.terminalId)
+      if (event.seq !== undefined) {
+        const lastSeq = terminalSnapshotSeqRef.current.get(eventKey)
+        if (lastSeq !== undefined && event.seq <= lastSeq) {
+          return
+        }
+        terminalSnapshotSeqRef.current.set(eventKey, event.seq)
       }
       terminalSessions.current?.handleTerminalEvent(event)
       const title = parseTerminalEventTitle(terminalTitleParserStates.current, event)
@@ -525,6 +565,13 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     const unsubscribe = api.onAgentEvent((event) => {
       if (finishedTerminalTaskIDs.current.has(event.taskId)) {
         return
+      }
+      if (event.seq !== undefined) {
+        const lastSeq = agentSnapshotSeqRef.current.get(event.sessionId)
+        if (lastSeq !== undefined && event.seq <= lastSeq) {
+          return
+        }
+        agentSnapshotSeqRef.current.set(event.sessionId, event.seq)
       }
       setAgentChatStates((current) => ({
         ...current,
@@ -663,6 +710,54 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     void synchronizeSelection.catch((error) => showError(error, setMessage))
   }, [selectedTaskID, selectedTerminalID])
 
+  useEffect(() => {
+    sessionCatalogRef.current = sessionCatalog
+  }, [sessionCatalog])
+
+  useEffect(() => {
+    terminalsRef.current = terminals
+  }, [terminals])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return
+    }
+    const media = window.matchMedia('(max-width: 768px)')
+    const update = () => setIsMobileViewport(media.matches)
+    update()
+    media.addEventListener?.('change', update)
+    return () => media.removeEventListener?.('change', update)
+  }, [])
+
+  useEffect(() => {
+    if (!initialLoadComplete || !terminalRestoreComplete) {
+      return
+    }
+    saveOpenTerminalState({
+      terminals: terminals.map((terminal) => ({taskId: terminal.taskId, terminalId: terminal.id, alias: terminal.alias})),
+      selected: selectedTaskID && selectedTerminalID ? {taskId: selectedTaskID, terminalId: selectedTerminalID} : undefined,
+    })
+  }, [terminals, selectedTaskID, selectedTerminalID, initialLoadComplete, terminalRestoreComplete])
+
+  useEffect(() => api.onTaskCatalogEvent(() => taskCatalogHandlerRef.current()), [])
+
+  useEffect(() => api.onSessionCatalogEvent(() => sessionCatalogHandlerRef.current()), [])
+
+  useEffect(() => api.onSessionTransferredEvent((event) => sessionTransferredHandlerRef.current(event)), [])
+
+  useEffect(() => api.onReconnected(() => reconnectedHandlerRef.current()), [])
+
+  useEffect(() => {
+    setAppBackHandler(() => {
+      if (isMobileViewport && mobilePane === 'content') {
+        setMobilePane('list')
+        return true
+      }
+      return false
+    })
+    return () => setAppBackHandler(undefined)
+  }, [isMobileViewport, mobilePane])
+
   const colorScheme: ColorScheme = settings?.colorScheme === 'dark' ? 'dark' : 'light'
   const reducedMotion = usePrefersReducedMotion()
   const agentBackgroundKind = agentChatBackgroundKind(settings?.agentChatBackground)
@@ -739,7 +834,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
 	const copyLifecycleCommandInput = async (taskID: string) => {
 		const input = await api.getLifecycleCommandInput(taskID)
-		if (!await ClipboardSetText(input)) {
+		if (!await copyTextToClipboard(input)) {
 			throw new Error('无法写入系统剪贴板')
 		}
 		setMessage({text: '已复制当前命令链输入 JSON', severity: 'success'})
@@ -1371,6 +1466,17 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
   }
 
+  /** 把本地用户消息 ID 附带到输入片段，服务端回放事件可据此去重而不是重复追加。 */
+  function withAgentMessageID(parts: AgentInputPart[], messageID: string): AgentInputPart[] {
+    if (parts.some((part) => part.messageId)) {
+      return parts
+    }
+    if (parts.length === 0) {
+      return [{type: 'text', text: '', messageId: messageID}]
+    }
+    return parts.map((part, index) => index === 0 ? {...part, messageId: messageID} : part)
+  }
+
   async function sendAgentMessage(session: AgentSessionRecord, parts: AgentInputPart[], text: string, attachments: AgentAttachment[]) {
     const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
     setAgentChatStates((current) => ({
@@ -1378,7 +1484,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text, attachments),
     }))
     try {
-      await api.sendAgentMessage(session.taskId, session.id, parts)
+      await api.sendAgentMessage(session.taskId, session.id, withAgentMessageID(parts, messageID))
     } catch (error) {
       showError(error, setMessage)
     }
@@ -1418,19 +1524,22 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
   /** 把排队消息立即附加到正在执行的回合，成功后从队列移到时间线。 */
   async function steerAgentMessage(session: AgentSessionRecord, message: QueuedAgentMessage): Promise<boolean> {
+    const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
     try {
-      await api.steerAgentMessage(session.taskId, session.id, message.parts)
+      await api.steerAgentMessage(session.taskId, session.id, withAgentMessageID(message.parts, messageID))
     } catch (error) {
       showError(error, setMessage)
       return false
     }
     removeAgentQueuedMessage(session.id, message.id)
     const text = message.text || '（附件）'
-    const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
-    setAgentChatStates((current) => ({
-      ...current,
-      [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text, message.attachments),
-    }))
+    setAgentChatStates((current) => {
+      const state = current[session.id] ?? createAgentChatState()
+      if (state.items.some((item) => item.id === messageID && item.kind === 'user')) {
+        return current
+      }
+      return {...current, [session.id]: appendUserMessage(state, messageID, text, message.attachments)}
+    })
     return true
   }
 
@@ -1559,6 +1668,251 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
   const upsertAgentHistory = (record: AgentHistoryRecord) => {
     setAgentHistories((current) => [...current.filter((history) => !(history.taskId === record.taskId && history.agent === record.agent && history.sessionRef === record.sessionRef)), record])
+  }
+
+  const refreshSessionCatalog = async (): Promise<SessionCatalogEntry[]> => {
+    try {
+      const catalog = await api.listSessionCatalog()
+      const list = Array.isArray(catalog) ? catalog : []
+      setSessionCatalog(list)
+      sessionCatalogRef.current = list
+      return list
+    } catch {
+      return sessionCatalogRef.current
+    }
+  }
+
+  /** 启动或重连时按本端保存的终端 ID 接回仍属于当前客户端的终端会话。 */
+  async function restoreSavedTerminals(catalog: SessionCatalogEntry[]): Promise<void> {
+    const savedState = loadOpenTerminalState()
+    if (savedState.terminals.length === 0) {
+      return
+    }
+    const restored: TerminalRecord[] = []
+    for (const saved of savedState.terminals) {
+      if (terminalsRef.current.some((terminal) => terminal.taskId === saved.taskId && terminal.id === saved.terminalId)) {
+        continue
+      }
+      const entry = catalog.find((item) => item.kind === 'terminal' && item.taskId === saved.taskId && item.sessionId === saved.terminalId && item.owned)
+      if (!entry || finishedTerminalTaskIDs.current.has(saved.taskId)) {
+        continue
+      }
+      try {
+        const snapshot = await api.getTerminalSnapshot(saved.taskId, saved.terminalId)
+        const key = terminalEventKey(saved.taskId, saved.terminalId)
+        terminalSnapshotSeqRef.current.set(key, snapshot.seq)
+        if (snapshot.output) {
+          terminalSessions.current?.handleTerminalEvent({taskId: saved.taskId, terminalId: saved.terminalId, type: 'output', data: snapshot.output})
+        }
+        const record: TerminalRecord = {
+          id: saved.terminalId,
+          taskId: saved.taskId,
+          state: snapshot.info.state === 'exited' ? 'exited' : 'active',
+          command: snapshot.info.command,
+          alias: saved.alias,
+          title: entry.name,
+        }
+        registerTerminal(registeredTerminalKeys.current, record)
+        terminalTitleValues.current.set(key, record.title ?? '')
+        restored.push(record)
+      } catch {
+        // 终端已结束或不再属于当前客户端时跳过。
+      }
+    }
+    if (restored.length === 0) {
+      return
+    }
+    const restoredIDs = new Set(restored.map((terminal) => terminal.id))
+    setTerminals((current) => [...current.filter((terminal) => !restoredIDs.has(terminal.id)), ...restored])
+    if (savedState.selected) {
+      const selected = restored.find((terminal) => terminal.taskId === savedState.selected?.taskId && terminal.id === savedState.selected?.terminalId)
+      if (selected) {
+        setSelectedTaskID(selected.taskId)
+        setSelectedTerminalID(selected.id)
+        setSelectedAgentSessionID(undefined)
+        setMobilePane('content')
+      }
+    }
+  }
+
+  /** 所有权转移成功后接回终端输出或代理会话历史与当前回合状态。 */
+  const attachTransferredSession = async (entry: SessionCatalogEntry): Promise<void> => {
+    if (entry.kind === 'terminal') {
+      const snapshot = await api.getTerminalSnapshot(entry.taskId, entry.sessionId)
+      const key = terminalEventKey(entry.taskId, entry.sessionId)
+      terminalSnapshotSeqRef.current.set(key, snapshot.seq)
+      terminalSessions.current?.replayTransferredSnapshot(entry.taskId, entry.sessionId, snapshot.output ?? '')
+      const record: TerminalRecord = {
+        id: entry.sessionId,
+        taskId: entry.taskId,
+        state: snapshot.info.state === 'exited' ? 'exited' : 'active',
+        command: snapshot.info.command,
+        title: entry.name,
+      }
+      registerTerminal(registeredTerminalKeys.current, record)
+      terminalTitleValues.current.set(key, record.title ?? '')
+      setTerminals((current) => current.some((terminal) => terminal.id === record.id)
+        ? current.map((terminal) => terminal.id === record.id ? {...terminal, ...record} : terminal)
+        : [...current, record])
+      setSelectedTaskID(entry.taskId)
+      setSelectedTerminalID(record.id)
+      setSelectedAgentSessionID(undefined)
+      setMobilePane('content')
+      return
+    }
+    const snapshot = await api.getAgentSessionSnapshot(entry.taskId, entry.sessionId)
+    let historyItems: AgentChatItem[] = []
+    let historyCursor = ''
+    let historyHasMore = false
+    if (snapshot.info.sessionRef) {
+      try {
+        const page = await api.readAgentSessionHistory(entry.taskId, snapshot.info.agent, snapshot.info.sessionRef)
+        historyItems = page.items ?? []
+        historyCursor = page.nextCursor ?? ''
+        historyHasMore = Boolean(page.hasMore)
+      } catch {
+        // 历史记录不可用时仍使用当前回合回放。
+      }
+    }
+    const chatState = applyAgentReplay(historyItems, snapshot.events ?? [])
+    const hasPending = chatState.pendingApprovals.length > 0
+    const status: AgentSessionRecord['status'] = snapshot.info.state === 'exited'
+      ? 'error'
+      : snapshot.info.state === 'working'
+        ? (hasPending ? 'question' : 'working')
+        : (hasPending ? 'question' : 'idle')
+    const record: AgentSessionRecord = {
+      ...createAgentSessionRecord(snapshot.info),
+      title: snapshot.info.title?.trim() || entry.name || '',
+      status,
+    }
+    agentSnapshotSeqRef.current.set(entry.sessionId, snapshot.seq)
+    setAgentSessions((current) => [...current.filter((session) => session.id !== record.id), record])
+    setAgentChatStates((current) => ({...current, [record.id]: chatState}))
+    setAgentHistoryPages((current) => ({...current, [record.id]: {cursor: historyCursor, hasMore: historyHasMore, loading: false}}))
+    if (snapshot.info.sessionRef) {
+      saveAgentHistory({
+        taskId: entry.taskId, agent: snapshot.info.agent, sessionRef: snapshot.info.sessionRef,
+        command: snapshot.info.command, title: snapshot.info.title, mode: snapshot.info.mode, updatedAt: Date.now(),
+      })
+    }
+    setSelectedTaskID(entry.taskId)
+    setSelectedTerminalID(undefined)
+    setSelectedAgentSessionID(record.id)
+    setMobilePane('content')
+  }
+
+  const requestTransferSession = (entry: SessionCatalogEntry) => {
+    setTransferError('')
+    setTransferCandidate(entry)
+  }
+
+  const confirmTransferSession = async () => {
+    if (!transferCandidate || transferring) {
+      return
+    }
+    setTransferring(true)
+    setTransferError('')
+    try {
+      await api.transferSessionOwnership(transferCandidate.kind, transferCandidate.taskId, transferCandidate.sessionId, transferCandidate.ownerId)
+      const target = transferCandidate
+      setTransferCandidate(undefined)
+      await attachTransferredSession(target)
+      await refreshSessionCatalog()
+    } catch (error) {
+      setTransferError(errorMessage(error))
+      void refreshSessionCatalog()
+    } finally {
+      setTransferring(false)
+    }
+  }
+
+  /** 处理所有权被转移到其它设备：关闭本端已打开的视图并提示。 */
+  const handleSessionTransferred = (event: SessionTransferredEvent) => {
+    void refreshSessionCatalog()
+    setMessage({
+      text: `${event.kind === 'terminal' ? '终端' : '代理会话'}已转移到${event.ownerLabel}`,
+      severity: 'success',
+    })
+    if (event.kind === 'terminal') {
+      const key = terminalEventKey(event.taskId, event.sessionId)
+      terminalSnapshotSeqRef.current.delete(key)
+      terminalSessions.current?.dispose(event.taskId, event.sessionId)
+      setTerminals((current) => current.filter((terminal) => !(terminal.taskId === event.taskId && terminal.id === event.sessionId)))
+      setSelectedTerminalID((current) => current === event.sessionId ? undefined : current)
+      setTerminalNotes((current) => clearTerminalNotes(current, key))
+      setTerminalNoteClearPreferences((current) => clearTerminalNoteClearPreferences(current, key))
+      return
+    }
+    agentSnapshotSeqRef.current.delete(event.sessionId)
+    const session = agentSessionsRef.current.find((item) => item.id === event.sessionId && item.taskId === event.taskId)
+    if (session) {
+      removeAgentSession(session, false)
+    }
+    setSelectedAgentSessionID((current) => current === event.sessionId ? undefined : current)
+  }
+
+  /** 断线重连后刷新共享数据并接回自己拥有的会话。 */
+  const refreshAfterReconnect = async () => {
+    try {
+      const [reloadedTasks, catalog] = await Promise.all([api.listTasks(), api.listSessionCatalog()])
+      setTasks(reloadedTasks)
+      const list = Array.isArray(catalog) ? catalog : []
+      setSessionCatalog(list)
+      sessionCatalogRef.current = list
+      await restoreSavedTerminals(list)
+      for (const session of agentSessionsRef.current) {
+        const entry = list.find((item) => item.kind === 'agent' && item.sessionId === session.id && item.owned)
+        if (!entry) {
+          continue
+        }
+        try {
+          const snapshot = await api.getAgentSessionSnapshot(session.taskId, session.id)
+          const lastSeq = agentSnapshotSeqRef.current.get(session.id) ?? 0
+          const missed = (snapshot.events ?? []).filter((event) => (event.seq ?? 0) > lastSeq)
+          if (missed.length > 0) {
+            setAgentChatStates((current) => {
+              let state = current[session.id] ?? createAgentChatState()
+              for (const event of missed) {
+                state = applyAgentEvent(state, event)
+              }
+              return {...current, [session.id]: state}
+            })
+          }
+          agentSnapshotSeqRef.current.set(session.id, Math.max(lastSeq, snapshot.seq))
+        } catch {
+          // 会话已结束时保留本地已有内容。
+        }
+      }
+      for (const terminal of terminalsRef.current) {
+        const entry = list.find((item) => item.kind === 'terminal' && item.taskId === terminal.taskId && item.sessionId === terminal.id && item.owned)
+        if (!entry) {
+          continue
+        }
+        try {
+          const snapshot = await api.getTerminalSnapshot(terminal.taskId, terminal.id)
+          const key = terminalEventKey(terminal.taskId, terminal.id)
+          const lastSeq = terminalSnapshotSeqRef.current.get(key) ?? 0
+          if (snapshot.seq > lastSeq) {
+            terminalSessions.current?.replaySnapshot(terminal.taskId, terminal.id, snapshot.output ?? '')
+            terminalSnapshotSeqRef.current.set(key, snapshot.seq)
+          }
+        } catch {
+          // 终端已结束时保留本地已有画面。
+        }
+      }
+    } catch {
+      // 重连刷新失败时保留本地状态，等待下一次重连。
+    }
+  }
+
+  sessionTransferredHandlerRef.current = handleSessionTransferred
+  reconnectedHandlerRef.current = () => { void refreshAfterReconnect() }
+  taskCatalogHandlerRef.current = () => {
+    void api.listTasks().then(setTasks).catch(() => {})
+  }
+  sessionCatalogHandlerRef.current = () => {
+    void refreshSessionCatalog()
   }
 
   const removeAgentSession = (session: AgentSessionRecord, persistHistory = true) => {
@@ -1873,8 +2227,16 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     await startAgentChat(session.taskId, session.agent, session.command)
   }
 
-  const selectAgentAttachments = async (session: AgentSessionRecord) => {
-    return api.selectAgentAttachments(session.taskId, session.id)
+  const selectAgentAttachments = async (session: AgentSessionRecord): Promise<AgentAttachment[]> => {
+    if (!remoteClient) {
+      return api.selectAgentAttachments(session.taskId, session.id)
+    }
+    const files = await pickLocalFiles(true)
+    return uploadLocalFilesAsAttachments(
+      files,
+      (name, mediaType, data) => api.addAgentAttachmentData(session.taskId, session.id, name, mediaType, data),
+      (error) => showError(error, setMessage),
+    )
   }
 
   const addAgentAttachmentPaths = async (session: AgentSessionRecord, paths: string[]) => {
@@ -2178,6 +2540,9 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 		statusManagementMode: current?.statusManagementMode ?? settings?.statusManagementMode ?? 'title-change',
 		statusManagementHTTPPort: current?.statusManagementHTTPPort ?? settings?.statusManagementHTTPPort ?? 0,
 		httpServiceEnabled: current?.httpServiceEnabled ?? settings?.httpServiceEnabled ?? false,
+		remoteAccessEnabled: current?.remoteAccessEnabled ?? settings?.remoteAccessEnabled ?? false,
+		remoteAccessPort: current?.remoteAccessPort ?? settings?.remoteAccessPort ?? 18766,
+		remoteAccessPublicOrigin: current?.remoteAccessPublicOrigin ?? settings?.remoteAccessPublicOrigin ?? '',
 		taskTemplates: current?.taskTemplates ?? settings?.taskTemplates,
 		activeTaskTemplateId: current?.activeTaskTemplateId ?? settings?.activeTaskTemplateId,
       ...update,
@@ -2256,6 +2621,19 @@ const closeTerminal = async (terminal: TerminalRecord) => {
     }
   }
 
+  const handleRemoteLogout = async () => {
+    try {
+      await api.logoutRemote()
+      window.location.reload()
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  const displayedTaskMenuItems = remoteClient
+    ? taskMenuItems.filter((item) => item.id !== 'system.open-folder')
+    : taskMenuItems
+
   const statusManagementMode = settingsDraft?.statusManagementMode ?? 'title-change'
   const httpServiceEnabled = settingsDraft?.httpServiceEnabled ?? false
   const httpServiceActive = statusManagementMode === 'http' || httpServiceEnabled
@@ -2273,12 +2651,20 @@ const closeTerminal = async (terminal: TerminalRecord) => {
   return (
     <SnapToastProvider duration={5000}>
       <SnapTooltipProvider delayDuration={300}>
-      <div className="taskai-app" data-color-scheme={colorScheme} style={{height: '100vh', minWidth: 720, display: 'grid', gridTemplateRows: '52px minmax(0, 1fr)', overflow: 'hidden'}}>
+      <div className="taskai-app" data-color-scheme={colorScheme} style={{height: '100vh', minWidth: isMobileViewport ? 0 : 720, display: 'grid', gridTemplateRows: '52px minmax(0, 1fr)', overflow: 'hidden'}}>
         <header className="flex h-[52px] items-center gap-2 border-b-2 border-snap-outline bg-snap-surface px-3">
           <img className="taskai-brand-mark" src={taskAiMark} alt="任务 AI 图标"/>
           <span className="font-display text-base font-extrabold tracking-[0.3px] text-snap-ink">任务工作台</span>
-          <UpdateControl onError={showErrorMessage}/>
+          {!remoteClient && <UpdateControl onError={showErrorMessage}/>}
+          {isMobileViewport && (
+            <SnapButton variant="ghost" size="sm" aria-label={mobilePane === 'list' ? '进入任务内容' : '返回任务列表'} onClick={() => setMobilePane((current) => current === 'list' ? 'content' : 'list')}>
+              {mobilePane === 'list' ? '查看内容' : '任务列表'}
+            </SnapButton>
+          )}
           <span className="flex-1"/>
+          {remoteClient && (
+            <SnapButton variant="secondary" size="sm" onClick={() => void handleRemoteLogout()}>退出登录</SnapButton>
+          )}
             <SnapTooltip>
               <SnapTooltipTrigger asChild>
 				<SnapIconButton aria-label="信息管理" onClick={() => void openExtraInfoManager()}>
@@ -2307,6 +2693,9 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 						statusManagementMode: settings.statusManagementMode ?? 'title-change',
 						statusManagementHTTPPort: settings.statusManagementHTTPPort ?? 0,
 						httpServiceEnabled: settings.httpServiceEnabled ?? false,
+						remoteAccessEnabled: settings.remoteAccessEnabled ?? false,
+						remoteAccessPort: settings.remoteAccessPort ?? 18766,
+						remoteAccessPublicOrigin: settings.remoteAccessPublicOrigin ?? '',
 	                  } : undefined)
                   setTaskMenuItemDraft(undefined)
                   setTaskMenuItemEditorMode(undefined)
@@ -2326,8 +2715,8 @@ const closeTerminal = async (terminal: TerminalRecord) => {
             </SnapTooltip>
           </header>
 
-        <div style={{display: 'grid', gridTemplateColumns: `${treeWidth}px 6px minmax(0, 1fr)`, minHeight: 0}}>
-          <div className="taskai-sidebar-shell" style={{minWidth: 0, minHeight: 0, display: 'grid', gridTemplateRows: '40px minmax(0, 1fr)'}}>
+        <div className="taskai-main-layout" style={{display: 'grid', gridTemplateColumns: isMobileViewport ? 'minmax(0, 1fr)' : `${treeWidth}px 6px minmax(0, 1fr)`, minHeight: 0}}>
+          <div className="taskai-sidebar-shell" style={{minWidth: 0, minHeight: 0, display: isMobileViewport && mobilePane === 'content' ? 'none' : 'grid', gridTemplateRows: '40px minmax(0, 1fr)'}}>
             <div className="taskai-sidebar-header flex h-[40px] items-center gap-2 border-b-2 border-snap-outline px-[10px]">
               <span className="font-display text-xs font-extrabold uppercase tracking-wide text-snap-muted">任务与终端</span>
               <span className="flex-1"/>
@@ -2357,7 +2746,8 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                 tasks={tasks}
                 terminals={terminals}
                 agentSessions={agentSessions}
-                menuItems={taskMenuItems}
+                foreignSessions={sessionCatalog.filter((entry) => !entry.owned)}
+                menuItems={displayedTaskMenuItems}
                 activeStatus={activeTaskStatus}
 					taskDeletionSelectionMode={taskDeletionSelectionMode}
 					selectedTaskIDs={selectedDeletableTaskIDs}
@@ -2373,13 +2763,19 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                   setSelectedTaskID(task.id)
                   setSelectedTerminalID(undefined)
                   setSelectedAgentSessionID(undefined)
+                  setMobilePane('content')
                 }}
                 onSelectTerminal={(terminal) => {
                   setSelectedTaskID(terminal.taskId)
                   setSelectedTerminalID(terminal.id)
                   setSelectedAgentSessionID(undefined)
+                  setMobilePane('content')
                 }}
-                onSelectAgentSession={selectAgentSession}
+                onSelectAgentSession={(session) => {
+                  selectAgentSession(session)
+                  setMobilePane('content')
+                }}
+                onSelectForeignSession={requestTransferSession}
                 onCreateTerminal={(taskID) => void createTerminal(taskID)}
                 onEditTask={(taskID) => {
                   const task = tasks.find((current) => current.id === taskID)
@@ -2422,9 +2818,9 @@ const closeTerminal = async (terminal: TerminalRecord) => {
               event.currentTarget.releasePointerCapture(event.pointerId)
               void persistPanelWidth()
             }}
-            className="taskai-panel-resizer w-[6px] cursor-col-resize bg-snap-outline/25 transition-colors hover:bg-snap-cobalt"
+            className="taskai-panel-resizer w-[6px] cursor-col-resize bg-snap-outline/25 transition-colors hover:bg-snap-cobalt" style={{display: isMobileViewport ? 'none' : undefined}}
           />
-          <div className="taskai-content-pane" data-has-background={agentBackgroundKind ? 'true' : undefined} style={{minWidth: 0, minHeight: 0}}>
+          <div className="taskai-content-pane" data-has-background={agentBackgroundKind ? 'true' : undefined} style={{minWidth: 0, minHeight: 0, display: isMobileViewport && mobilePane === 'list' ? 'none' : undefined}}>
             <ContentPaneBackground
               backgroundImage={agentBackgroundKind === 'image' ? agentBackgroundURL : undefined}
               backgroundVideo={agentBackgroundKind === 'video' ? agentBackgroundVideoURL : undefined}
@@ -2555,7 +2951,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 				template={dialogTaskTemplate}
 				values={taskTemplateFieldsDraft}
 				editing={Boolean(editingTask)}
-				directoryPicker={directoryPicker}
+				directoryPicker={effectiveDirectoryPicker}
 				onChange={setTaskTemplateFieldsDraft}
 				onError={(error) => showError(error, setMessage)}
 			/>
@@ -2925,9 +3321,9 @@ const closeTerminal = async (terminal: TerminalRecord) => {
           <SnapDialogHeader>
             <SnapDialogTitle>设置</SnapDialogTitle>
           </SnapDialogHeader>
-          <SnapScrollArea className="max-h-[62vh] min-w-0">
+          <div data-testid="settings-scroll" className="max-h-[62vh] min-w-0 overflow-auto overscroll-contain snap-no-scrollbar" style={{WebkitOverflowScrolling: 'touch'}}>
             <div className="grid min-w-0 gap-4 px-1">
-              <SnapTabs value={settingsTab} onValueChange={(value) => setSettingsTab(value as 'workspace' | 'shell' | 'shortcuts' | 'notes' | 'menu' | 'status' | 'lifecycle' | 'templates')}>
+              <SnapTabs value={settingsTab} onValueChange={(value) => setSettingsTab(value as 'workspace' | 'shell' | 'shortcuts' | 'notes' | 'menu' | 'status' | 'lifecycle' | 'templates' | 'remote')}>
                 <SnapTabsList className="overflow-x-auto snap-no-scrollbar" aria-label="设置分类">
                   <SnapTabsTrigger className="flex-none min-w-max" value="workspace">工作区与外观</SnapTabsTrigger>
                   <SnapTabsTrigger className="flex-none min-w-max" value="shell">终端 Shell</SnapTabsTrigger>
@@ -2937,6 +3333,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                   <SnapTabsTrigger className="flex-none min-w-max" value="status">实时状态</SnapTabsTrigger>
                   <SnapTabsTrigger className="flex-none min-w-max" value="lifecycle">生命周期编排</SnapTabsTrigger>
                   <SnapTabsTrigger className="flex-none min-w-max" value="templates">任务模板</SnapTabsTrigger>
+                  {!remoteClient && <SnapTabsTrigger className="flex-none min-w-max" value="remote">远程访问</SnapTabsTrigger>}
                 </SnapTabsList>
               </SnapTabs>
 
@@ -2949,7 +3346,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <option value="dark">暗色</option>
                   </select>
                 </Field>
-                <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景。">
+                {!remoteClient && <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景。">
                   <div className="grid gap-2">
                     {settingsDraft?.agentChatBackground?.trim() ? (
                       <div className="relative h-28 overflow-hidden rounded-snap border-2 border-snap-outline">
@@ -2994,7 +3391,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     {agentChatBackgroundError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundError}</span>}
                     {agentChatBackgroundPreviewError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundPreviewError}</span>}
                   </div>
-                </Field>
+                </Field>}
 				<Field label="会话界面样式" hint="选择“详细”保留完整卡片信息，选择“精简”使用类似聊天的轻量界面；点击保存后生效。">
 					<AgentChatStyleCards
 						value={settingsDraft?.agentChatDisplayStyle}
@@ -3292,8 +3689,15 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 				hasLegacyActiveTaskTemplateFields={hasLegacyActiveTaskTemplateFields}
 				onChange={(taskTemplates, activeTaskTemplateId) => updateSettingsDraft({taskTemplates, activeTaskTemplateId})}
 			/>}
+
+			{settingsTab === 'remote' && !remoteClient && <RemoteAccessSettings
+				enabled={Boolean(settingsDraft?.remoteAccessEnabled)}
+				port={settingsDraft?.remoteAccessPort ?? 18766}
+				publicOrigin={settingsDraft?.remoteAccessPublicOrigin ?? ''}
+				onChange={(patch) => updateSettingsDraft(patch)}
+			/>}
             </div>
-          </SnapScrollArea>
+          </div>
           <SnapDialogFooter>
             <SnapButton variant="secondary" onClick={closeSettingsDialog}>取消</SnapButton>
             <SnapButton variant="primary" onClick={() => void saveSettings()}>保存</SnapButton>
@@ -3523,7 +3927,16 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         </SnapToast>
       )}
       <SnapToastViewport/>
-    </SnapTooltipProvider>
+
+      <SessionTransferDialog
+        candidate={transferCandidate}
+        transferring={transferring}
+        error={transferError}
+        onCancel={() => { setTransferCandidate(undefined); setTransferError('') }}
+        onConfirm={() => void confirmTransferSession()}
+      />
+      <ServerDirectoryPickerDialog/>
+</SnapTooltipProvider>
     </SnapToastProvider>
   )
 }

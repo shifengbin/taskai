@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -647,4 +648,164 @@ func containsEnvironment(environment []string, value string) bool {
 		}
 	}
 	return false
+}
+
+func TestManagerSnapshotOwnerResizeAndOwnedClose(t *testing.T) {
+	t.Parallel()
+	backend := &fakeBackend{}
+	events := make(chan Event, 8)
+	manager := NewManager(backend, func(event Event) { events <- event })
+	created, err := manager.CreateWithEnvironmentBuilderForOwner("device-a", "task-a", t.TempDir(), "", nil, 100, 30)
+	if err != nil {
+		t.Fatalf("创建终端: %v", err)
+	}
+	if created.Columns != 100 || created.Rows != 30 {
+		t.Fatalf("终端行列数 = %dx%d", created.Columns, created.Rows)
+	}
+	backend.session(created.ID).emit("hello")
+	outputEvent := receiveEvent(t, events)
+	if outputEvent.Type != "output" || outputEvent.Seq == 0 {
+		t.Fatalf("输出事件异常: %+v", outputEvent)
+	}
+	snapshot, found := manager.Snapshot("task-a", created.ID)
+	if !found || snapshot.Output != "hello" || snapshot.Seq != outputEvent.Seq || snapshot.Truncated {
+		t.Fatalf("快照异常: %+v", snapshot)
+	}
+	if owner, ok := manager.Owner("task-a", created.ID); !ok || owner != "device-a" {
+		t.Fatalf("所有者 = %q, %v", owner, ok)
+	}
+	if err := manager.Resize("task-a", created.ID, 120, 40); err != nil {
+		t.Fatalf("调整尺寸失败: %v", err)
+	}
+	snapshot, _ = manager.Snapshot("task-a", created.ID)
+	if snapshot.Info.Columns != 120 || snapshot.Info.Rows != 40 {
+		t.Fatalf("调整后的行列数未记录: %+v", snapshot.Info)
+	}
+	if err := manager.SetOwner("task-a", created.ID, "device-b"); err != nil {
+		t.Fatalf("转移所有者失败: %v", err)
+	}
+	if owner, _ := manager.Owner("task-a", created.ID); owner != "device-b" {
+		t.Fatalf("转移后所有者 = %q", owner)
+	}
+	list := manager.List()
+	if len(list) != 1 || list[0].ID != created.ID {
+		t.Fatalf("活动终端列表 = %+v", list)
+	}
+	if err := manager.CloseOwnedBy("device-b"); err != nil {
+		t.Fatalf("关闭设备终端失败: %v", err)
+	}
+	if _, found := manager.Snapshot("task-a", created.ID); found {
+		t.Fatal("关闭后不应再有快照")
+	}
+}
+
+func TestManagerOutputBufferIsBounded(t *testing.T) {
+	t.Parallel()
+	backend := &fakeBackend{}
+	manager := NewManager(backend, func(Event) {})
+	created, err := manager.Create("task-a", t.TempDir(), "", 80, 24)
+	if err != nil {
+		t.Fatalf("创建终端: %v", err)
+	}
+	chunk := strings.Repeat("a", 100*1024)
+	for range 7 {
+		backend.session(created.ID).emit(chunk)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		snapshot, _ := manager.Snapshot("task-a", created.ID)
+		if len(snapshot.Output) > 0 {
+			if !snapshot.Truncated || len(snapshot.Output) > maxOutputBufferBytes {
+				t.Fatalf("输出缓冲未按上限裁剪: len=%d truncated=%v", len(snapshot.Output), snapshot.Truncated)
+			}
+			if len(snapshot.Output) < maxOutputBufferBytes-100*1024 {
+				t.Fatalf("输出缓冲过早截断: len=%d", len(snapshot.Output))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("等待输出缓冲超时")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestManagerRetainsAbnormalExitSnapshot(t *testing.T) {
+	t.Parallel()
+	backend := &fakeBackend{}
+	events := make(chan Event, 8)
+	manager := NewManager(backend, func(event Event) { events <- event })
+	created, err := manager.CreateWithEnvironmentBuilderForOwner("device-a", "task-a", t.TempDir(), "", nil, 80, 24)
+	if err != nil {
+		t.Fatalf("创建终端: %v", err)
+	}
+	session := backend.session(created.ID)
+	session.emit("before exit")
+	_ = receiveEvent(t, events)
+	session.setWaitResult(exitResultFromCode(1), nil)
+	_ = session.Close()
+	var exitEvent Event
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event.Type == "exited" {
+				exitEvent = event
+				goto exited
+			}
+		case <-deadline:
+			t.Fatal("等待异常退出事件超时")
+		}
+	}
+exited:
+	if exitEvent.ExitReason != ExitReasonUnexpected {
+		t.Fatalf("退出原因 = %q", exitEvent.ExitReason)
+	}
+	snapshot, found := manager.Snapshot("task-a", created.ID)
+	if !found || snapshot.Info.State != StateExited || snapshot.Output != "before exit" {
+		t.Fatalf("异常退出快照 = %+v, %v", snapshot, found)
+	}
+	if owner, ok := manager.Owner("task-a", created.ID); !ok || owner != "device-a" {
+		t.Fatalf("异常快照所有者 = %q, %v", owner, ok)
+	}
+	if err := manager.SetOwner("task-a", created.ID, "device-b"); err == nil {
+		t.Fatal("已结束终端不应允许转移")
+	}
+	if err := manager.Close("task-a", created.ID); err != nil {
+		t.Fatalf("关闭异常快照失败: %v", err)
+	}
+	if _, found := manager.Snapshot("task-a", created.ID); found {
+		t.Fatal("关闭异常快照后应释放")
+	}
+}
+
+func TestManagerNormalExitReleasesSnapshot(t *testing.T) {
+	t.Parallel()
+	backend := &fakeBackend{}
+	events := make(chan Event, 8)
+	manager := NewManager(backend, func(event Event) { events <- event })
+	created, err := manager.Create("task-a", t.TempDir(), "", 80, 24)
+	if err != nil {
+		t.Fatalf("创建终端: %v", err)
+	}
+	session := backend.session(created.ID)
+	session.setWaitResult(exitResultFromCode(0), nil)
+	_ = session.Close()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event.Type == "exited" {
+				if event.ExitReason != ExitReasonNormal {
+					t.Fatalf("正常退出原因 = %q", event.ExitReason)
+				}
+				if _, found := manager.Snapshot("task-a", created.ID); found {
+					t.Fatal("正常退出后不应保留快照")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("等待正常退出事件超时")
+		}
+	}
 }

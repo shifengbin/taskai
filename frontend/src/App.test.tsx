@@ -105,6 +105,19 @@ const bindings = vi.hoisted(() => ({
   LaunchDownloadedUpdate: vi.fn(),
 	StartUpdateDownload: vi.fn(),
 	SelectDirectory: vi.fn(),
+  GetRemoteAccessState: vi.fn(),
+  SetRemoteAccessPassword: vi.fn(),
+  BeginRemoteAccessTOTPBinding: vi.fn(),
+  ConfirmRemoteAccessTOTPBinding: vi.fn(),
+  DeleteRemoteAccessTOTPBinding: vi.fn(),
+  RevokeRemoteAccessDevice: vi.fn(),
+  RevokeAllRemoteAccessDevices: vi.fn(),
+  TestRemoteAccessOrigin: vi.fn(),
+  ListSessionCatalog: vi.fn(),
+  TransferSessionOwnership: vi.fn(),
+  GetTerminalSnapshot: vi.fn(),
+  GetAgentSessionSnapshot: vi.fn(),
+  ListServerDirectories: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   ClipboardSetText: vi.fn(),
@@ -118,6 +131,8 @@ const runtime = vi.hoisted(() => ({
 }))
 const terminalSessionRegistry = vi.hoisted(() => ({
   handleTerminalEvent: vi.fn(),
+  replaySnapshot: vi.fn(),
+  replayTransferredSnapshot: vi.fn(),
   disposeAll: vi.fn(),
   disposeTask: vi.fn(),
   dispose: vi.fn(),
@@ -131,6 +146,8 @@ vi.mock('../wailsjs/runtime/runtime', () => runtime)
 vi.mock('./terminal-session', () => ({
   TerminalSessionRegistry: class {
     handleTerminalEvent = terminalSessionRegistry.handleTerminalEvent
+    replaySnapshot = terminalSessionRegistry.replaySnapshot
+    replayTransferredSnapshot = terminalSessionRegistry.replayTransferredSnapshot
     disposeAll = terminalSessionRegistry.disposeAll
     disposeTask = terminalSessionRegistry.disposeTask
     dispose = terminalSessionRegistry.dispose
@@ -299,6 +316,7 @@ describe('App confirmation flows', () => {
 		bindings.ListLifecyclePresets.mockResolvedValue([])
 	bindings.ListTerminalFonts.mockResolvedValue([{family: '', spacing: 'mono'}])
 		bindings.HasTaskGitWorkspace.mockResolvedValue(false)
+		bindings.ListSessionCatalog.mockResolvedValue([])
 		bindings.ListTaskGitRepositories.mockResolvedValue([])
 		bindings.CommitTaskGitRepository.mockResolvedValue(undefined)
 		bindings.PublishTaskGitRepository.mockResolvedValue(undefined)
@@ -1629,11 +1647,43 @@ describe('App confirmation flows', () => {
 		statusManagementMode: 'title-change',
 		statusManagementHTTPPort: 0,
 		httpServiceEnabled: false,
+		remoteAccessEnabled: false,
+		remoteAccessPort: 18766,
+		remoteAccessPublicOrigin: '',
     })
 
     await waitFor(() => expect(screen.queryByRole('dialog', {name: '设置'})).not.toBeInTheDocument())
     await user.click(await screen.findByRole('button', {name: '设置'}))
     expect(screen.getByLabelText('颜色模式')).toHaveTextContent('暗色')
+  })
+
+  it('远程访问开关在编辑对外访问地址时保持勾选', async () => {
+    const user = userEvent.setup()
+    bindings.SaveSettings.mockImplementation(async (next) => next)
+    bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'detailed',
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+      remoteAccessEnabled: false, remoteAccessPort: 18766, remoteAccessPublicOrigin: '',
+    })
+    bindings.GetRemoteAccessState.mockResolvedValue({
+      enabled: false, port: 18766, publicOrigin: '', passwordConfigured: false, totpBound: false, devices: [], audit: [],
+    })
+    render(<App/>)
+
+    await user.click(await screen.findByRole('button', {name: '设置'}))
+    await user.click(screen.getByRole('tab', {name: '远程访问'}))
+    const toggle = await screen.findByLabelText('启用远程访问')
+    await user.click(toggle)
+    expect(toggle).toBeChecked()
+    const origin = screen.getByLabelText('对外访问地址')
+    await user.type(origin, 'https://*.cpolar.*')
+    expect(toggle).toBeChecked()
+    expect(origin).toHaveValue('https://*.cpolar.*')
+    await user.click(screen.getByRole('button', {name: '保存'}))
+    await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      remoteAccessEnabled: true,
+      remoteAccessPublicOrigin: 'https://*.cpolar.*',
+    })))
   })
 
   it('设置中默认并保存 Git 最大扫描深度', async () => {
@@ -2024,6 +2074,9 @@ describe('App confirmation flows', () => {
 		statusManagementMode: 'title-change',
 		statusManagementHTTPPort: 0,
 		httpServiceEnabled: false,
+		remoteAccessEnabled: false,
+		remoteAccessPort: 18766,
+		remoteAccessPublicOrigin: '',
     })
   })
 
@@ -2058,6 +2111,9 @@ describe('App confirmation flows', () => {
 		statusManagementMode: 'title-change',
 		statusManagementHTTPPort: 0,
 		httpServiceEnabled: false,
+		remoteAccessEnabled: false,
+		remoteAccessPort: 18766,
+		remoteAccessPublicOrigin: '',
     })
   })
 
@@ -2360,6 +2416,7 @@ describe('App confirmation flows', () => {
     const dialog = screen.getByRole('dialog', {name: '设置'})
     const tabList = within(dialog).getByRole('tablist', {name: '设置分类'})
     expect(dialog).toHaveClass('max-w-6xl')
+    expect(within(dialog).getByTestId('settings-scroll')).toHaveClass('overflow-auto')
     expect(tabList).toHaveClass('w-full', 'overflow-x-auto')
     expect(within(tabList).getByRole('tab', {name: '任务模板'})).toHaveClass('flex-none')
   })
@@ -5655,4 +5712,53 @@ describe('App confirmation flows', () => {
     })
   })
 
+
+	it('点击他端会话需确认后转移所有权并接回终端快照，收到转移事件关闭本端视图', async () => {
+		const user = userEvent.setup()
+		let transferredListener: ((event: Record<string, unknown>) => void) | undefined
+		runtime.EventsOn.mockImplementation((eventName, listener) => {
+			if (eventName === 'session-transferred:event') {
+				transferredListener = listener as (event: Record<string, unknown>) => void
+			}
+		})
+		const foreignEntry = {
+			kind: 'terminal', taskId: 'task-1', sessionId: 'remote-terminal', name: 'zsh',
+			ownerId: 'device-1', ownerLabel: 'Android 手机', owned: false, state: 'active',
+		}
+		bindings.ListSessionCatalog.mockResolvedValue([foreignEntry])
+		bindings.GetSettings.mockResolvedValue({
+			agentChatDisplayStyle: 'detailed', activeTaskStatus: 'running',
+			workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+		})
+		bindings.TransferSessionOwnership.mockRejectedValueOnce(new Error('会话所有权已变更，请刷新列表')).mockResolvedValue(undefined)
+		bindings.GetTerminalSnapshot.mockResolvedValue({
+			info: {id: 'remote-terminal', taskId: 'task-1', state: 'active', command: 'zsh', columns: 100, rows: 30},
+			output: 'hello', seq: 3,
+		})
+		render(<App/>)
+		const foreignRow = await screen.findByTestId('task-foreign-session-remote-terminal')
+
+		await user.click(foreignRow)
+		let dialog = await screen.findByRole('dialog')
+		expect(within(dialog).getByText(/当前归属于 Android 手机/)).toBeInTheDocument()
+		await user.click(within(dialog).getByRole('button', {name: '取消'}))
+		expect(bindings.TransferSessionOwnership).not.toHaveBeenCalled()
+
+		await user.click(foreignRow)
+		dialog = await screen.findByRole('dialog')
+		await user.click(within(dialog).getByRole('button', {name: '确认转移'}))
+		expect(await within(dialog).findByText('会话所有权已变更，请刷新列表')).toBeInTheDocument()
+		await user.click(within(dialog).getByRole('button', {name: '取消'}))
+
+		await user.click(foreignRow)
+		dialog = await screen.findByRole('dialog')
+		await user.click(within(dialog).getByRole('button', {name: '确认转移'}))
+		await waitFor(() => expect(bindings.TransferSessionOwnership).toHaveBeenLastCalledWith('terminal', 'task-1', 'remote-terminal', 'device-1'))
+		await waitFor(() => expect(terminalSessionRegistry.replayTransferredSnapshot).toHaveBeenCalledWith('task-1', 'remote-terminal', 'hello'))
+
+		act(() => {
+			transferredListener?.({kind: 'terminal', taskId: 'task-1', sessionId: 'remote-terminal', previousOwner: 'local', ownerId: 'device-1', ownerLabel: 'Android 手机'})
+		})
+		expect(await screen.findByText('终端已转移到Android 手机')).toBeInTheDocument()
+	})
 })

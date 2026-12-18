@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,8 @@ const (
 	maxBadLines      = 100
 	maxBadLineStreak = 10
 	maxStderrLines   = 50
+	maxReplayEvents  = 1000
+	maxReplayBytes   = 4 * 1024 * 1024
 )
 
 var (
@@ -49,19 +52,34 @@ func NewManager(publish func(Event)) *Manager {
 }
 
 func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, command string) (SessionInfo, error) {
-	return manager.startSession(taskID, directory, agentKind, mode, model, effort, "", command, "")
+	return manager.StartWithOwner("", taskID, directory, agentKind, mode, model, effort, command)
+}
+
+// StartWithOwner 创建归属于指定客户端的代理会话。
+func (manager *Manager) StartWithOwner(owner, taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, command string) (SessionInfo, error) {
+	return manager.startSession(owner, taskID, directory, agentKind, mode, model, effort, "", command, "")
 }
 
 func (manager *Manager) Resume(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef, command string) (SessionInfo, error) {
+	return manager.ResumeWithOwner("", taskID, directory, agentKind, mode, sessionRef, command)
+}
+
+// ResumeWithOwner 恢复会话并登记指定客户端为所有者。
+func (manager *Manager) ResumeWithOwner(owner, taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, sessionRef, command string) (SessionInfo, error) {
 	sessionRef = strings.TrimSpace(sessionRef)
 	if sessionRef == "" {
 		return SessionInfo{}, errors.New("恢复会话的 ID 不能为空")
 	}
-	return manager.startSession(taskID, directory, agentKind, mode, "", "", sessionRef, command, "")
+	return manager.startSession(owner, taskID, directory, agentKind, mode, "", "", sessionRef, command, "")
 }
 
 // Fork 把当前会话复制成一个新的后台会话，原会话保持不变。
 func (manager *Manager) Fork(taskID, sessionID string) (SessionInfo, error) {
+	return manager.ForkWithOwner("", taskID, sessionID)
+}
+
+// ForkWithOwner 把当前会话复制为指定客户端拥有的新会话。
+func (manager *Manager) ForkWithOwner(owner, taskID, sessionID string) (SessionInfo, error) {
 	source := manager.session(taskID, sessionID)
 	if source == nil {
 		return SessionInfo{}, errors.New("代理会话不存在")
@@ -80,7 +98,7 @@ func (manager *Manager) Fork(taskID, sessionID string) (SessionInfo, error) {
 		return SessionInfo{}, errors.New("当前会话还没有可复制的内容，请先发送一条消息")
 	}
 	// Codex 由新会话进程自己执行 thread/fork，避免原进程持有的线程写入锁阻塞新进程恢复。
-	return manager.startSession(taskID, directory, agentKind, mode, model, effort, "", command, sourceRef)
+	return manager.startSession(owner, taskID, directory, agentKind, mode, model, effort, "", command, sourceRef)
 }
 
 // AskSideQuestion 在当前会话上发起旁问，不写入主会话记录。
@@ -106,7 +124,7 @@ func sessionHasConversation(agentKind, directory, sessionRef string) bool {
 	return len(page.Items) > 0
 }
 
-func (manager *Manager) startSession(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, resumeRef, command, forkRef string) (SessionInfo, error) {
+func (manager *Manager) startSession(owner, taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, resumeRef, command, forkRef string) (SessionInfo, error) {
 	if strings.TrimSpace(taskID) == "" {
 		return SessionInfo{}, errors.New("任务 ID 不能为空")
 	}
@@ -126,6 +144,7 @@ func (manager *Manager) startSession(taskID, directory, agentKind string, mode s
 	session := &Session{
 		ID:                  newSessionID(),
 		TaskID:              taskID,
+		owner:               owner,
 		Agent:               agentKind,
 		Directory:           directory,
 		Command:             strings.TrimSpace(command),
@@ -171,6 +190,125 @@ func (manager *Manager) Get(taskID, sessionID string) (SessionInfo, bool) {
 		return SessionInfo{}, false
 	}
 	return session.Info(), true
+}
+
+// List 返回所有活动代理会话的信息，按任务和会话标识排序。
+func (manager *Manager) List() []SessionInfo {
+	manager.mu.Lock()
+	sessions := make([]*Session, 0, len(manager.sessions))
+	for _, session := range manager.sessions {
+		sessions = append(sessions, session)
+	}
+	manager.mu.Unlock()
+	items := make([]SessionInfo, 0, len(sessions))
+	for _, session := range sessions {
+		items = append(items, session.Info())
+	}
+	sort.Slice(items, func(left, right int) bool {
+		if items[left].TaskID != items[right].TaskID {
+			return items[left].TaskID < items[right].TaskID
+		}
+		return items[left].ID < items[right].ID
+	})
+	return items
+}
+
+// Owner 返回指定活动会话的所有者客户端。
+func (manager *Manager) Owner(taskID, sessionID string) (string, bool) {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	session := manager.sessions[sessionID]
+	if session == nil || session.TaskID != taskID {
+		return "", false
+	}
+	return session.owner, true
+}
+
+// SetOwner 修改活动代理会话的所有者。
+func (manager *Manager) SetOwner(taskID, sessionID, owner string) error {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	session := manager.sessions[sessionID]
+	if session == nil || session.TaskID != taskID {
+		return errors.New("代理会话不存在")
+	}
+	session.owner = owner
+	return nil
+}
+
+// HasPendingApprovals 返回会话是否正在等待审批或回答提问。
+func (manager *Manager) HasPendingApprovals(taskID, sessionID string) bool {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return false
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return len(session.pendingApprovals) > 0
+}
+
+// FindBySessionRef 查找任务下正在运行的原生会话记录对应的活动会话。
+func (manager *Manager) FindBySessionRef(taskID, sessionRef string) (SessionInfo, bool) {
+	sessionRef = strings.TrimSpace(sessionRef)
+	if sessionRef == "" {
+		return SessionInfo{}, false
+	}
+	manager.mu.Lock()
+	candidates := make([]*Session, 0, len(manager.sessions))
+	for _, session := range manager.sessions {
+		if session.TaskID == taskID {
+			candidates = append(candidates, session)
+		}
+	}
+	manager.mu.Unlock()
+	for _, session := range candidates {
+		session.mu.Lock()
+		matches := session.sessionRef == sessionRef
+		session.mu.Unlock()
+		if matches {
+			return session.Info(), true
+		}
+	}
+	return SessionInfo{}, false
+}
+
+// Snapshot 返回活动会话的事件回放快照与当前序号。
+func (manager *Manager) Snapshot(taskID, sessionID string) (SessionSnapshot, bool) {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return SessionSnapshot{}, false
+	}
+	session.replayMu.Lock()
+	events := make([]Event, len(session.replayEvents))
+	copy(events, session.replayEvents)
+	seq := session.replaySeq
+	truncated := session.replayTruncated
+	session.replayMu.Unlock()
+	return SessionSnapshot{
+		Info:      session.Info(),
+		Events:    events,
+		Seq:       seq,
+		Truncated: truncated,
+	}, true
+}
+
+// CloseOwnedBy 关闭指定客户端拥有的全部代理会话。
+func (manager *Manager) CloseOwnedBy(owner string) error {
+	manager.mu.Lock()
+	keys := make([][2]string, 0)
+	for _, session := range manager.sessions {
+		if session.owner == owner {
+			keys = append(keys, [2]string{session.TaskID, session.ID})
+		}
+	}
+	manager.mu.Unlock()
+	var result error
+	for _, key := range keys {
+		if err := manager.Close(key[0], key[1]); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
 }
 
 func (manager *Manager) Send(taskID, sessionID string, parts []InputPart) error {
@@ -354,6 +492,7 @@ func (manager *Manager) remove(sessionID string) {
 type Session struct {
 	ID        string
 	TaskID    string
+	owner     string
 	Agent     string
 	Directory string
 	Command   string
@@ -361,6 +500,11 @@ type Session struct {
 	publish   func(Event)
 	resumeRef string
 	forkRef   string
+	replayMu        sync.Mutex
+	replayEvents    []Event
+	replayBytes     int
+	replaySeq       uint64
+	replayTruncated bool
 
 	mu                   sync.Mutex
 	state                State
@@ -619,6 +763,7 @@ func (session *Session) Send(parts []InputPart) error {
 		session.finishTurn(StateIdle, "", err)
 		return err
 	}
+	session.emitUserMessage(parts)
 	return nil
 }
 
@@ -635,10 +780,55 @@ func (session *Session) Steer(parts []InputPart) error {
 	if !working {
 		return session.Send(parts)
 	}
+	var err error
 	if agent == AgentCodex {
-		return session.steerCodex(parts)
+		err = session.steerCodex(parts)
+	} else {
+		err = session.steerClaude(parts)
 	}
-	return session.steerClaude(parts)
+	if err == nil {
+		session.emitUserMessage(parts)
+	}
+	return err
+}
+
+// emitUserMessage 在用户消息发送成功后发出规范化事件，供重连与所有权转移回放。
+func (session *Session) emitUserMessage(parts []InputPart) {
+	messageID := ""
+	texts := make([]string, 0)
+	attachmentIDs := make([]string, 0)
+	for _, part := range parts {
+		if messageID == "" && strings.TrimSpace(part.MessageID) != "" {
+			messageID = strings.TrimSpace(part.MessageID)
+		}
+		switch part.Type {
+		case "text":
+			if part.Text != "" {
+				texts = append(texts, part.Text)
+			}
+		case "attachment":
+			if part.AttachmentID != "" {
+				attachmentIDs = append(attachmentIDs, part.AttachmentID)
+			}
+		}
+	}
+	if messageID == "" {
+		messageID = "user-" + randomHex(8)
+	}
+	var attachments []UserMessageAttachment
+	if len(attachmentIDs) > 0 {
+		session.mu.Lock()
+		for _, attachmentID := range attachmentIDs {
+			if attachment, found := session.attachments[attachmentID]; found {
+				attachments = append(attachments, UserMessageAttachment{
+					ID: attachment.ID, Name: attachment.Name, Kind: attachment.Kind, Size: attachment.Size,
+				})
+			}
+		}
+		session.mu.Unlock()
+	}
+	payload := UserMessageData{MessageID: messageID, Text: strings.Join(texts, "\n"), Attachments: attachments}
+	session.emit(EventUserMessage, payload)
 }
 
 func (session *Session) Interrupt() error {
@@ -837,10 +1027,16 @@ func (session *Session) RespondApproval(requestID string, decision ApprovalDecis
 	}
 	session.mu.Unlock()
 
+	var err error
 	if pending.Agent == AgentClaude {
-		return session.respondClaudeApproval(requestID, pending, decision)
+		err = session.respondClaudeApproval(requestID, pending, decision)
+	} else {
+		err = session.respondCodexApproval(requestID, pending, decision)
 	}
-	return session.respondCodexApproval(requestID, pending, decision)
+	if err == nil {
+		session.emit(EventApprovalResolved, ResolutionEventData{RequestID: requestID, Decision: string(decision)})
+	}
+	return err
 }
 
 func (session *Session) AnswerQuestion(requestID string, answers []QuestionAnswer) error {
@@ -852,10 +1048,16 @@ func (session *Session) AnswerQuestion(requestID string, answers []QuestionAnswe
 	}
 	delete(session.pendingApprovals, requestID)
 	session.mu.Unlock()
+	var err error
 	if pending.Agent == AgentClaude {
-		return session.respondClaudeQuestion(pending, answers)
+		err = session.respondClaudeQuestion(pending, answers)
+	} else {
+		err = session.respondCodexQuestion(requestID, pending, answers)
 	}
-	return session.respondCodexQuestion(requestID, pending, answers)
+	if err == nil {
+		session.emit(EventQuestionAnswered, ResolutionEventData{RequestID: requestID})
+	}
+	return err
 }
 
 func (session *Session) Compact() error {
@@ -973,13 +1175,39 @@ func (session *Session) emit(eventType string, payload any) {
 	if err != nil {
 		return
 	}
-	session.publish(Event{
+	event := Event{
 		TaskID:    session.TaskID,
 		SessionID: session.ID,
 		Agent:     session.Agent,
 		Type:      eventType,
 		Data:      data,
-	})
+	}
+	session.recordReplay(&event)
+	session.publish(event)
+}
+
+// recordReplay 为事件分配序号并写入有上限的回放缓冲。
+func (session *Session) recordReplay(event *Event) {
+	session.replayMu.Lock()
+	defer session.replayMu.Unlock()
+	session.replaySeq++
+	event.Seq = session.replaySeq
+	if len(event.Data) > maxReplayBytes {
+		session.replayEvents = nil
+		session.replayBytes = 0
+		session.replayTruncated = true
+		return
+	}
+	session.replayEvents = append(session.replayEvents, *event)
+	session.replayBytes += len(event.Data) + 64
+	for len(session.replayEvents) > maxReplayEvents || session.replayBytes > maxReplayBytes {
+		if len(session.replayEvents) <= 1 {
+			break
+		}
+		session.replayBytes -= len(session.replayEvents[0].Data) + 64
+		session.replayEvents = session.replayEvents[1:]
+		session.replayTruncated = true
+	}
 }
 
 // suppressesResumedEvent drops conversation events replayed by a resumed CLI

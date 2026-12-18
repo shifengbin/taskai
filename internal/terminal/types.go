@@ -50,6 +50,7 @@ type Event struct {
 	Data       string     `json:"data,omitempty"`
 	ExitCode   *int       `json:"exitCode,omitempty"`
 	ExitReason ExitReason `json:"exitReason,omitempty"`
+	Seq        uint64     `json:"seq,omitempty"`
 }
 
 type ExitReason string
@@ -67,6 +68,16 @@ type Info struct {
 	TaskID  string `json:"taskId"`
 	State   State  `json:"state"`
 	Command string `json:"command,omitempty"`
+	Columns uint16 `json:"columns,omitempty"`
+	Rows    uint16 `json:"rows,omitempty"`
+}
+
+// Snapshot 是终端输出与当前行列数的快照，用于所有权转移或重连接回。
+type Snapshot struct {
+	Info      Info   `json:"info"`
+	Output    string `json:"output"`
+	Seq       uint64 `json:"seq"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type ActiveSession struct {

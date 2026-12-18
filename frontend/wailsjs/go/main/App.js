@@ -18,6 +18,10 @@ export function AskAgentSideQuestion(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['AskAgentSideQuestion'](arg1, arg2, arg3, arg4);
 }
 
+export function BeginRemoteAccessTOTPBinding() {
+  return window['go']['main']['App']['BeginRemoteAccessTOTPBinding']();
+}
+
 export function CheckAgentAttachmentPaths(arg1) {
   return window['go']['main']['App']['CheckAgentAttachmentPaths'](arg1);
 }
@@ -44,6 +48,10 @@ export function CommitTaskGitRepository(arg1, arg2, arg3) {
 
 export function CompactAgentChat(arg1, arg2) {
   return window['go']['main']['App']['CompactAgentChat'](arg1, arg2);
+}
+
+export function ConfirmRemoteAccessTOTPBinding(arg1) {
+  return window['go']['main']['App']['ConfirmRemoteAccessTOTPBinding'](arg1);
 }
 
 export function CopyLifecycleCommandChain(arg1) {
@@ -110,6 +118,10 @@ export function DeleteQuickInput(arg1) {
   return window['go']['main']['App']['DeleteQuickInput'](arg1);
 }
 
+export function DeleteRemoteAccessTOTPBinding() {
+  return window['go']['main']['App']['DeleteRemoteAccessTOTPBinding']();
+}
+
 export function DeleteTasks(arg1) {
   return window['go']['main']['App']['DeleteTasks'](arg1);
 }
@@ -138,6 +150,10 @@ export function GetAgentSession(arg1, arg2) {
   return window['go']['main']['App']['GetAgentSession'](arg1, arg2);
 }
 
+export function GetAgentSessionSnapshot(arg1, arg2) {
+  return window['go']['main']['App']['GetAgentSessionSnapshot'](arg1, arg2);
+}
+
 export function GetGitLabImportDefaults() {
   return window['go']['main']['App']['GetGitLabImportDefaults']();
 }
@@ -146,8 +162,16 @@ export function GetLifecycleCommandInput(arg1) {
   return window['go']['main']['App']['GetLifecycleCommandInput'](arg1);
 }
 
+export function GetRemoteAccessState() {
+  return window['go']['main']['App']['GetRemoteAccessState']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
+}
+
+export function GetTerminalSnapshot(arg1, arg2) {
+  return window['go']['main']['App']['GetTerminalSnapshot'](arg1, arg2);
 }
 
 export function GetUpdateState() {
@@ -208,6 +232,14 @@ export function ListLifecyclePresets() {
 
 export function ListQuickInputs() {
   return window['go']['main']['App']['ListQuickInputs']();
+}
+
+export function ListServerDirectories(arg1) {
+  return window['go']['main']['App']['ListServerDirectories'](arg1);
+}
+
+export function ListSessionCatalog() {
+  return window['go']['main']['App']['ListSessionCatalog']();
 }
 
 export function ListTaskGitRepositories(arg1) {
@@ -276,6 +308,14 @@ export function ResumeAgentChat(arg1, arg2, arg3, arg4) {
 
 export function RetryTaskLifecycleCommandChain(arg1) {
   return window['go']['main']['App']['RetryTaskLifecycleCommandChain'](arg1);
+}
+
+export function RevokeAllRemoteAccessDevices() {
+  return window['go']['main']['App']['RevokeAllRemoteAccessDevices']();
+}
+
+export function RevokeRemoteAccessDevice(arg1) {
+  return window['go']['main']['App']['RevokeRemoteAccessDevice'](arg1);
 }
 
 export function RunTaskCommand(arg1, arg2, arg3) {
@@ -354,6 +394,10 @@ export function SetAgentPermissionMode(arg1, arg2, arg3) {
   return window['go']['main']['App']['SetAgentPermissionMode'](arg1, arg2, arg3);
 }
 
+export function SetRemoteAccessPassword(arg1) {
+  return window['go']['main']['App']['SetRemoteAccessPassword'](arg1);
+}
+
 export function SetTaskShelved(arg1, arg2) {
   return window['go']['main']['App']['SetTaskShelved'](arg1, arg2);
 }
@@ -380,6 +424,14 @@ export function StoreAgentChatBackground(arg1) {
 
 export function SyncTaskGitRepository(arg1, arg2) {
   return window['go']['main']['App']['SyncTaskGitRepository'](arg1, arg2);
+}
+
+export function TestRemoteAccessOrigin(arg1) {
+  return window['go']['main']['App']['TestRemoteAccessOrigin'](arg1);
+}
+
+export function TransferSessionOwnership(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['TransferSessionOwnership'](arg1, arg2, arg3, arg4);
 }
 
 export function UpdateTask(arg1, arg2, arg3, arg4) {

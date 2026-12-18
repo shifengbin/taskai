@@ -277,6 +277,7 @@ export interface TerminalEvent {
   data?: string
   exitCode?: number
   exitReason?: TerminalExitReason
+  seq?: number
 }
 
 export interface RealtimeStatusEvent {
@@ -309,6 +310,9 @@ export interface SettingsRecord {
 	statusManagementMode: StatusManagementMode
 	statusManagementHTTPPort: number
 	httpServiceEnabled: boolean
+	remoteAccessEnabled?: boolean
+	remoteAccessPort?: number
+	remoteAccessPublicOrigin?: string
   lifecycleCommands?: LifecycleCommand[]
   lifecycleChains?: LifecycleCommandChain[]
   lifecyclePresets?: LifecyclePreset[]

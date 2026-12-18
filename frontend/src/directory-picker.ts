@@ -1,8 +1,8 @@
-import {SelectDirectory} from '../wailsjs/go/main/App'
+import {selectNativeDirectory} from './platform'
 
 export type DirectoryPicker = () => Promise<string>
 
 export const nativeDirectoryPicker: DirectoryPicker = async () => {
-	const selected = await SelectDirectory()
+	const selected = await selectNativeDirectory()
 	return typeof selected === 'string' ? selected : ''
 }

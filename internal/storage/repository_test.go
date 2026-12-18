@@ -13,6 +13,29 @@ import (
 	"taskai/internal/task"
 )
 
+func TestNormalizeDataFillsLegacyRemoteAccessDefaults(t *testing.T) {
+	data := defaultData(settings.Default(t.TempDir()))
+	data.Settings.RemoteAccessPort = 0
+	data.Settings.RemoteAccessPublicOrigin = "https://taskai.example.com/"
+
+	normalized, changed, err := normalizeData(data, false)
+	if err != nil {
+		t.Fatalf("normalizeData() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("缺少远程访问字段的旧数据应被标记为已归一化")
+	}
+	if normalized.Settings.RemoteAccessPort != settings.DefaultRemoteAccessPort {
+		t.Fatalf("RemoteAccessPort = %d，期望 %d", normalized.Settings.RemoteAccessPort, settings.DefaultRemoteAccessPort)
+	}
+	if normalized.Settings.RemoteAccessPublicOrigin != "https://taskai.example.com" {
+		t.Fatalf("RemoteAccessPublicOrigin = %q", normalized.Settings.RemoteAccessPublicOrigin)
+	}
+	if normalized.Settings.RemoteAccessEnabled {
+		t.Fatal("旧数据归一化后远程访问应保持关闭")
+	}
+}
+
 func TestRepositorySeedsGitRepositoryForNewInstallation(t *testing.T) {
 	dataPath := filepath.Join(t.TempDir(), "state.json")
 	repository := New(dataPath, settings.Default(t.TempDir()))
@@ -2208,6 +2231,7 @@ func TestRepositoryAtomicallyPersistsTasksAndSettings(t *testing.T) {
 			TerminalFontSize:        settings.DefaultTerminalFontSize,
 			TerminalTheme:           settings.DefaultTerminalTheme(),
 			AgentChatPermissionMode: settings.DefaultAgentChatPermissionMode,
+			RemoteAccessPort:        settings.DefaultRemoteAccessPort,
 		},
 	}
 
@@ -2314,6 +2338,7 @@ func TestRepositorySaveSettingsKeepsTaskWorkspaceSnapshot(t *testing.T) {
 		TerminalFontSize:        settings.DefaultTerminalFontSize,
 		TerminalTheme:           settings.DefaultTerminalTheme(),
 		AgentChatPermissionMode: settings.DefaultAgentChatPermissionMode,
+		RemoteAccessPort:        settings.DefaultRemoteAccessPort,
 	}
 
 	if _, err := repository.SaveSettings(nextSettings); err != nil {

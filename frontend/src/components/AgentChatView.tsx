@@ -2,7 +2,7 @@ import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSPro
 import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Puzzle, Send, Sparkles, Square, TextCursorInput, X} from 'lucide-react'
-import {BrowserOpenURL, ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
+import {copyTextToClipboard, openExternalURL, readTextFromClipboard, subscribeFilePathDrop} from '../platform'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
 import {agentModelEffortLevels} from '../agent-chat'
@@ -376,7 +376,7 @@ function AgentChatViewImpl({
 
   const copyNotes = async () => {
     try {
-      await ClipboardSetText(formatTerminalNotes(notes, noteTemplate))
+      await copyTextToClipboard(formatTerminalNotes(notes, noteTemplate))
     } finally {
       completeNotesAction()
     }
@@ -622,7 +622,7 @@ function AgentChatViewImpl({
           </SnapPopover>
         )}
         {displayStyle === 'detailed' && session.sessionRef && (
-          <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void ClipboardSetText(session.sessionRef ?? '')}>
+          <IconButton title="复制会话 ID" aria-label="复制会话 ID" size="sm" onClick={() => void copyTextToClipboard(session.sessionRef ?? '')}>
             <Copy className="h-4 w-4"/>
           </IconButton>
         )}
@@ -1007,10 +1007,10 @@ function AgentComposer({
   }, [onAddAttachmentPaths])
 
   useEffect(() => {
-    if (!visible || typeof OnFileDrop !== 'function') {
+    if (!visible) {
       return
     }
-    OnFileDrop((_x, _y, paths) => {
+    const unsubscribe = subscribeFilePathDrop((_x, _y, paths) => {
       if (!paths || paths.length === 0) {
         return
       }
@@ -1018,7 +1018,7 @@ function AgentComposer({
         .then((added) => setAttachments((current) => [...current, ...added]))
         .catch(() => {})
     }, true)
-    return () => OnFileDropOff()
+    return () => unsubscribe()
   }, [visible])
 
   useEffect(() => {
@@ -1380,7 +1380,7 @@ function AgentComposer({
     void (async () => {
       let nativeText = ''
       try {
-        nativeText = await ClipboardGetText()
+        nativeText = await readTextFromClipboard()
       } catch {
         // Native clipboard is unavailable in browser development.
       }
@@ -2256,7 +2256,7 @@ const markdownRemarkPlugins = [remarkGfm]
 
 const markdownComponents: Components = {
   a: ({href, children}) => (
-    <a href={href} onClick={(event) => { event.preventDefault(); if (href) BrowserOpenURL(href) }}>{children}</a>
+    <a href={href} onClick={(event) => { event.preventDefault(); if (href) openExternalURL(href) }}>{children}</a>
   ),
   pre: ({children}) => <CodeBlock>{children}</CodeBlock>,
   table: ({children}) => <div className="agent-table-wrap"><table>{children}</table></div>,
@@ -2312,7 +2312,7 @@ function SideQuestionItem({entry, onConfirm, onDelete}: {
                 aria-label="复制旁问答案"
                 title="复制旁问答案"
                 className="flex items-center gap-1 text-xs font-bold text-snap-cobalt"
-                onClick={() => void ClipboardSetText(entry.answer ?? '')}
+                onClick={() => void copyTextToClipboard(entry.answer ?? '')}
               >
                 <ClipboardCopy className="h-3.5 w-3.5"/>复制
               </button>
@@ -2380,7 +2380,7 @@ function CodeBlock({children}: {children: ReactNode}) {
   const ref = useRef<HTMLPreElement | null>(null)
   return (
     <div className="agent-code-block">
-      <button type="button" onClick={() => void ClipboardSetText(ref.current?.innerText ?? '')}>复制</button>
+      <button type="button" onClick={() => void copyTextToClipboard(ref.current?.innerText ?? '')}>复制</button>
       <pre ref={ref}>{children}</pre>
     </div>
   )

@@ -10,7 +10,7 @@ import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} fro
 import {api} from '../api'
 import {defaultTerminalFontSize} from '../terminal-font-size'
 import {type TerminalTheme} from '../terminal-theme'
-import {ClipboardGetText, ClipboardSetText, OnFileDrop, OnFileDropOff} from '../../wailsjs/runtime/runtime'
+import {copyTextToClipboard, readTextFromClipboard, subscribeFilePathDrop} from '../platform'
 import {Button, Checkbox, Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, IconButton, Input, Popover, PopoverContent, PopoverTrigger, Textarea} from './ui'
 import {TerminalName} from './TerminalName'
 
@@ -106,7 +106,7 @@ export function TerminalView({terminal, sessionRegistry, quickInputs = [], termi
 			return
 		}
 		try {
-			if (!await ClipboardSetText(formatTerminalNotes(notes, noteTemplate))) {
+			if (!await copyTextToClipboard(formatTerminalNotes(notes, noteTemplate))) {
 				onErrorRef.current?.(new Error('无法写入系统剪贴板'))
 			}
 		} catch (error) {
@@ -152,7 +152,7 @@ export function TerminalView({terminal, sessionRegistry, quickInputs = [], termi
 	}, [])
 
 	const handleContextMenu = useCallback(() => {
-		void ClipboardGetText().then((clipboard) => {
+		void readTextFromClipboard().then((clipboard) => {
 			if (clipboard) {
 				sessionRegistry.pasteInput(terminal.taskId, terminal.id, clipboard)
 			}
@@ -278,28 +278,20 @@ export function TerminalView({terminal, sessionRegistry, quickInputs = [], termi
 			return
 		}
     let active = true
-    try {
-      OnFileDrop((_x, _y, paths) => {
-        if (!active || paths.length === 0) {
-          return
-        }
-        void api.writeTerminalFilePaths(terminal.taskId, terminal.id, paths).catch((error) => onErrorRef.current?.(error))
-      }, true)
-    } catch {
-      // The browser development server has no Wails drag-and-drop runtime.
-    }
+    const unsubscribe = subscribeFilePathDrop((_x, _y, paths) => {
+      if (!active || paths.length === 0) {
+        return
+      }
+      void api.writeTerminalFilePaths(terminal.taskId, terminal.id, paths).catch((error) => onErrorRef.current?.(error))
+    }, true)
     return () => {
       active = false
-      try {
-        OnFileDropOff()
-      } catch {
-        // The browser development server has no Wails drag-and-drop runtime.
-      }
+      unsubscribe()
     }
   }, [terminal.id, terminal.state, terminal.taskId])
 
   return (
-    <div className="taskai-terminal grid h-full min-w-0" style={{gridTemplateRows: '40px minmax(0, 1fr)'}} onPointerDown={() => setSelectionNote(undefined)}>
+    <div className="taskai-terminal grid h-full min-w-0" style={{gridTemplateRows: '40px minmax(0, 1fr) auto'}} onPointerDown={() => setSelectionNote(undefined)}>
       <div className="taskai-terminal__header flex items-center gap-2 border-b border-snap-outline bg-snap-surface px-2" data-testid="terminal-view-header">
         <TerminalIcon className="h-4 w-4 shrink-0 text-snap-cobalt"/>
         <div data-testid="terminal-view-title-container" style={{flex: 1, minWidth: 0}}>
@@ -451,6 +443,34 @@ export function TerminalView({terminal, sessionRegistry, quickInputs = [], termi
 			>
 				<ArrowDown className="h-4 w-4"/>
 			</IconButton>}
+      </div>
+      <div className="taskai-terminal-mobile-keys flex items-center gap-1 overflow-x-auto border-t border-snap-outline bg-snap-surface px-2 py-1 md:hidden" data-testid="terminal-mobile-keys">
+        {[
+          {label: 'Esc', value: '\x1b'},
+          {label: 'Tab', value: '\t'},
+          {label: 'Ctrl+C', value: '\x03'},
+          {label: '上', value: '\x1b[A'},
+          {label: '下', value: '\x1b[B'},
+          {label: '左', value: '\x1b[D'},
+          {label: '右', value: '\x1b[C'},
+        ].map((item) => (
+          <Button
+            key={item.label}
+            variant="secondary"
+            size="sm"
+            aria-label={`终端快捷键 ${item.label}`}
+            className="h-8 min-w-9 shrink-0 px-2 font-mono text-xs"
+            disabled={terminal.state !== 'active'}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={() => {
+              if (!sessionRegistry.writeInput(terminal.taskId, terminal.id, item.value)) {
+                onErrorRef.current?.(new Error('终端已关闭，无法执行快捷键动作'))
+              }
+            }}
+          >
+            {item.label}
+          </Button>
+        ))}
       </div>
 		<Dialog open={noteInputOpen} onOpenChange={(open) => { if (!open) closeNoteInput() }}>
 			<DialogContent onPointerDown={(event) => event.stopPropagation()}>
