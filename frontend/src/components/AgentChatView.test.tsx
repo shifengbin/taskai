@@ -409,6 +409,17 @@ describe('AgentChatView', () => {
     expect(compactStyles).toContain('.taskai-agent-chat [data-testid^="agent-approval-"]')
   })
 
+  it('gives compact user bubbles a stronger tinted translucent background and border', () => {
+    expect(compactStyles).toContain('--compact-user-bubble-bg: color-mix(in srgb, var(--compact-accent) 20%, rgba(255, 255, 255, 0.55));')
+    expect(compactStyles).toContain('--compact-user-bubble-bg: color-mix(in srgb, var(--compact-accent) 26%, rgba(33, 33, 33, 0.55));')
+    expect(compactStyles).toContain('--compact-user-bubble-border: color-mix(in srgb, var(--compact-accent) 32%, transparent);')
+    expect(compactStyles).toContain('--compact-user-bubble-border: color-mix(in srgb, var(--compact-accent) 45%, transparent);')
+    const userBubbleRule = compactStyles.match(/\.agent-compact-bubble--user \{([^}]*)\}/)?.[1] ?? ''
+    expect(userBubbleRule).toContain('background: var(--compact-user-bubble-bg);')
+    expect(userBubbleRule).toContain('border-color: var(--compact-user-bubble-border);')
+    expect(userBubbleRule).not.toContain('--compact-accent-soft')
+  })
+
   it('does not show the note button when selecting text in compact style', async () => {
     mockTextSelection({left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10})
     renderView({

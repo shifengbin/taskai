@@ -183,6 +183,40 @@ func TestListAndParseCodexHistory(t *testing.T) {
 	}
 }
 
+func TestParseCodexHistorySkipsInjectedContextMessages(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a24f65-6eb1-7450-9997-1a9a79742741"
+	path := filepath.Join(home, "sessions", "2026", "12", "18", "rollout-2026-12-18T10-20-19-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"session_meta","timestamp":"2026-12-18T02:20:19.271Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-18T02:20:19.271Z"}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"ctx-legacy","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>旧版指令</INSTRUCTIONS>"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"ctx-env","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <current_date>2026-12-18</current_date>\n</environment_context>"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"ctx-meta","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>新版指令</INSTRUCTIONS>"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions","environments.environment_context"]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"u1","role":"user","content":[{"type":"input_text","text":"真实问题"}]}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "真实问题" {
+		t.Fatalf("summaries = %#v", summaries)
+	}
+
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].Kind != "user" || page.Items[0].Text != "真实问题" {
+		t.Fatalf("items = %#v", page.Items)
+	}
+}
+
 func TestReadExternalHistoryPagination(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", home)

@@ -19,21 +19,26 @@ type codexHistoryContent struct {
 }
 
 type codexHistoryPayload struct {
-	Type      string                `json:"type"`
-	ID        string                `json:"id"`
-	SessionID string                `json:"session_id"`
-	ThreadID  string                `json:"thread_id"`
-	Cwd       string                `json:"cwd"`
-	Timestamp string                `json:"timestamp"`
-	Role      string                `json:"role"`
-	Message   string                `json:"message"`
-	Content   []codexHistoryContent `json:"content"`
-	Summary   []codexHistoryContent `json:"summary"`
-	Name      string                `json:"name"`
-	Arguments string                `json:"arguments"`
-	Input     string                `json:"input"`
-	CallID    string                `json:"call_id"`
-	Output    string                `json:"output"`
+	Type      string                       `json:"type"`
+	ID        string                       `json:"id"`
+	SessionID string                       `json:"session_id"`
+	ThreadID  string                       `json:"thread_id"`
+	Cwd       string                       `json:"cwd"`
+	Timestamp string                       `json:"timestamp"`
+	Role      string                       `json:"role"`
+	Message   string                       `json:"message"`
+	Content   []codexHistoryContent        `json:"content"`
+	Summary   []codexHistoryContent        `json:"summary"`
+	Name      string                       `json:"name"`
+	Arguments string                       `json:"arguments"`
+	Input     string                       `json:"input"`
+	CallID    string                       `json:"call_id"`
+	Output    string                       `json:"output"`
+	Metadata  *codexHistoryMessageMetadata `json:"internal_chat_message_metadata_passthrough"`
+}
+
+type codexHistoryMessageMetadata struct {
+	ContentItemKinds []string `json:"content_item_kinds"`
 }
 
 type codexHistoryLine struct {
@@ -193,9 +198,14 @@ func readCodexHistoryTitle(paths []string) string {
 				return nil
 			}
 			if entry.Type == "response_item" && entry.Payload.Type == "message" && entry.Payload.Role == "user" {
-				title = historyTitle(codexHistoryContentText(entry.Payload.Content))
+				text := codexHistoryContentText(entry.Payload.Content)
+				if !isCodexInjectedContextMessage(entry.Payload, text) {
+					title = historyTitle(text)
+				}
 			} else if entry.Type == "event_msg" && entry.Payload.Type == "user_message" {
-				title = historyTitle(entry.Payload.Message)
+				if !isCodexInjectedContextMessage(entry.Payload, entry.Payload.Message) {
+					title = historyTitle(entry.Payload.Message)
+				}
 			}
 			if title != "" {
 				return errCodexHistoryTitleFound
@@ -259,7 +269,7 @@ func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 					return nil
 				}
 				text := codexHistoryContentText(payload.Content)
-				if strings.TrimSpace(text) == "" {
+				if strings.TrimSpace(text) == "" || isCodexInjectedContextMessage(payload, text) {
 					return nil
 				}
 				itemID := payload.ID
@@ -344,6 +354,21 @@ func codexHistoryContentText(parts []codexHistoryContent) string {
 		}
 	}
 	return strings.Join(texts, "\n")
+}
+
+// isCodexInjectedContextMessage 判断 Codex 注入的 AGENTS.md 和环境上下文消息。
+// 这些内容以 user 角色写入会话记录，但不是用户输入，恢复历史时不应显示。
+func isCodexInjectedContextMessage(payload codexHistoryPayload, text string) bool {
+	if payload.Metadata != nil {
+		for _, kind := range payload.Metadata.ContentItemKinds {
+			switch kind {
+			case "agents_md.instructions", "environments.environment_context":
+				return true
+			}
+		}
+	}
+	trimmed := strings.TrimSpace(text)
+	return strings.HasPrefix(trimmed, "# AGENTS.md instructions") || strings.HasPrefix(trimmed, "<environment_context>")
 }
 
 func codexHistoryToolTitle(name, raw string) string {
