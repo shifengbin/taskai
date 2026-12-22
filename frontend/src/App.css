@@ -233,6 +233,20 @@ html, body, #root {
   background-color: color-mix(in srgb, var(--snap-cobalt) 10%, var(--snap-surface-2));
 }
 
+/* 选中子项左侧识别色块：固定主色，在任意状态下都可区分当前选中项。 */
+.taskai-terminal-row[aria-pressed="true"]::after,
+.taskai-agent-session-row[aria-pressed="true"]::after {
+  position: absolute;
+  left: 3px;
+  top: 8px;
+  bottom: 8px;
+  width: 4px;
+  border-radius: 999px;
+  background-color: var(--snap-cobalt);
+  content: '';
+  pointer-events: none;
+}
+
 .taskai-contextual-actions {
   transition: opacity 160ms ease;
 }

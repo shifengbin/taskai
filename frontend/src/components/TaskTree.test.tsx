@@ -971,6 +971,17 @@ describe('TaskTree', () => {
     expect(appStyles).toMatch(/prefers-reduced-motion:\s*reduce[\s\S]*\.taskai-terminal-row\[data-status\]::before[\s\S]*animation: none;/)
   })
 
+  it('选中的终端和代理会话子项左侧显示固定主色识别色块', () => {
+    expect(appStyles).toMatch(/\.taskai-terminal-row\[aria-pressed="true"\]::after,\s*\.taskai-agent-session-row\[aria-pressed="true"\]::after\s*\{/)
+    const indicatorRule = appStyles.match(/\.taskai-terminal-row\[aria-pressed="true"\]::after,[\s\S]*?\n\}/)?.[0] ?? ''
+    expect(indicatorRule).toContain('position: absolute;')
+    expect(indicatorRule).toContain('width: 4px;')
+    expect(indicatorRule).toContain('background-color: var(--snap-cobalt);')
+    expect(indicatorRule).toContain('pointer-events: none;')
+    expect(indicatorRule).not.toContain('data-status=')
+    expect(appStyles).toMatch(/prefers-reduced-motion:\s*reduce[\s\S]*\.taskai-terminal-row\[data-status\]::before[\s\S]*animation: none;/)
+  })
+
   it('任务收起时在任务行展示聚合状态和隐藏文本，展开后不重复展示', () => {
     const props = {
       tasks: [{...runningTask, realtimeStatus: 'unread' as const}],
