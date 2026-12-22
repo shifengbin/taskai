@@ -164,7 +164,7 @@ import {
   type TerminalRecord,
 	type TerminalFontCandidate,
 } from './types'
-import {copyTextToClipboard, pickLocalFiles, setAppBackHandler} from './platform'
+import {clearRememberedAdminPassword, copyTextToClipboard, pickLocalFiles, setAppBackHandler} from './platform'
 import {uploadLocalFilesAsAttachments} from './remote-attachments'
 import './App.css'
 
@@ -2624,6 +2624,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
   const handleRemoteLogout = async () => {
     try {
       await api.logoutRemote()
+      clearRememberedAdminPassword()
       window.location.reload()
     } catch (error) {
       showError(error, setMessage)

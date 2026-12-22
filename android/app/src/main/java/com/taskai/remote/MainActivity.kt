@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -53,6 +54,7 @@ class MainActivity : Activity() {
     private lateinit var emailInput: EditText
     private lateinit var passwordInput: EditText
     private lateinit var rememberCheck: CheckBox
+    private lateinit var rememberPasswordCheck: CheckBox
     private lateinit var loginButton: Button
     private lateinit var loginStatus: TextView
     private lateinit var loginError: TextView
@@ -68,7 +70,10 @@ class MainActivity : Activity() {
     private lateinit var errorView: TextView
 
     private var webView: WebView? = null
+    @Volatile
     private var serverOrigin: String = ""
+    @Volatile
+    private var currentPageOrigin: String = ""
     private var pageLoadFailed: Boolean = false
     private var webEntry: WebEntry = WebEntry.CHANNELS
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -79,7 +84,9 @@ class MainActivity : Activity() {
 
     private lateinit var cpolarSessionStore: SharedPreferencesCpolarSessionStore
     private lateinit var cpolarClient: CpolarClient
+    private lateinit var credentialStore: CredentialStore
     private var loadingChannels = false
+    private var autoLoginAttempted = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,6 +95,7 @@ class MainActivity : Activity() {
         setContentView(root)
         cpolarSessionStore = SharedPreferencesCpolarSessionStore(prefs())
         cpolarClient = CpolarClient(sessionStore = cpolarSessionStore)
+        credentialStore = CredentialStore(SharedPreferencesCredentialStorage(prefs()), AndroidKeystoreCipher())
         buildLoginView()
         buildChannelListView()
         buildManualUrlView()
@@ -165,6 +173,10 @@ class MainActivity : Activity() {
             text = "保持 cpolar 登录状态"
             isChecked = true
         }
+        rememberPasswordCheck = CheckBox(this).apply {
+            text = "记住密码（下次自动登录 cpolar）"
+            isChecked = false
+        }
         loginButton = Button(this).apply {
             text = "登录并读取隧道"
             setOnClickListener { submitCpolarLogin() }
@@ -185,6 +197,7 @@ class MainActivity : Activity() {
         content.addView(emailInput, params)
         content.addView(passwordInput, params)
         content.addView(rememberCheck, params)
+        content.addView(rememberPasswordCheck, params)
         content.addView(loginButton, params)
         content.addView(manualButton, params)
         content.addView(loginStatus, params)
@@ -293,6 +306,13 @@ class MainActivity : Activity() {
             loadChannels()
             return
         }
+        val credentials = credentialStore.loadCpolarCredentials()
+        if (shouldAutoLoginCpolar(false, credentials != null, autoLoginAttempted)) {
+            autoLoginAttempted = true
+            showCpolarLogin()
+            submitCpolarLogin()
+            return
+        }
         showCpolarLogin()
     }
 
@@ -301,8 +321,16 @@ class MainActivity : Activity() {
         channelListView.visibility = View.GONE
         manualUrlView.visibility = View.GONE
         webView?.visibility = View.GONE
-        emailInput.setText(prefs().getString(KEY_CPOLAR_EMAIL, "").orEmpty())
-        passwordInput.setText("")
+        val saved = credentialStore.loadCpolarCredentials()
+        if (saved != null) {
+            emailInput.setText(saved.email)
+            passwordInput.setText(saved.password)
+            rememberPasswordCheck.isChecked = true
+        } else {
+            emailInput.setText(prefs().getString(KEY_CPOLAR_EMAIL, "").orEmpty())
+            passwordInput.setText("")
+            rememberPasswordCheck.isChecked = false
+        }
         loginError.text = message.orEmpty()
         loginStatus.text = ""
         setLoginLoading(false)
@@ -313,6 +341,7 @@ class MainActivity : Activity() {
         emailInput.isEnabled = !loading
         passwordInput.isEnabled = !loading
         rememberCheck.isEnabled = !loading
+        rememberPasswordCheck.isEnabled = !loading
         loginButton.text = if (loading) "正在登录…" else "登录并读取隧道"
     }
 
@@ -332,10 +361,16 @@ class MainActivity : Activity() {
         loginStatus.text = "正在登录 cpolar…"
         setLoginLoading(true)
         val remember = rememberCheck.isChecked
+        val rememberPassword = rememberPasswordCheck.isChecked
         ioExecutor.execute {
             try {
                 cpolarClient.login(email, password, persistSession = remember)
                 prefs().edit().putString(KEY_CPOLAR_EMAIL, email).apply()
+                if (rememberPassword) {
+                    credentialStore.saveCpolarCredentials(email, password)
+                } else {
+                    credentialStore.clearCpolarCredentials()
+                }
                 runOnUiThread {
                     setLoginLoading(false)
                     showChannelListView(email, "正在读取 cpolar 穿透隧道…")
@@ -363,6 +398,7 @@ class MainActivity : Activity() {
 
     private fun logoutCpolar() {
         cpolarClient.clearSession()
+        credentialStore.clearCpolarCredentials()
         channelListContainer.removeAllViews()
         showCpolarLogin("已退出 cpolar 登录")
     }
@@ -505,16 +541,15 @@ class MainActivity : Activity() {
         return raw.trimEnd('/')
     }
 
-    private fun originOf(uri: Uri): String {
-        val port = if (uri.port == -1) "" else ":${uri.port}"
-        return "${uri.scheme?.lowercase()}://${uri.host?.lowercase()}$port"
-    }
+    private fun originOf(uri: Uri): String =
+        normalizeWebOrigin(uri.scheme, uri.host, uri.port)
 
     private fun connectTo(url: String) {
         hideKeyboard()
         pageLoadFailed = false
         val uri = Uri.parse(url)
         serverOrigin = originOf(uri)
+        currentPageOrigin = ""
         loginView.visibility = View.GONE
         channelListView.visibility = View.GONE
         manualUrlView.visibility = View.GONE
@@ -536,8 +571,12 @@ class MainActivity : Activity() {
             loadWithOverviewMode = true
             userAgentString = "$userAgentString TaskAIAndroid/1.0"
         }
-        view.addJavascriptInterface(ClipboardBridge(this), "TaskAIAndroid")
+        view.addJavascriptInterface(AndroidBridge(this), "TaskAIAndroid")
         view.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                currentPageOrigin = url?.let { originOf(Uri.parse(it)) }.orEmpty()
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val target = request.url
                 if (originOf(target) == serverOrigin) {
@@ -700,8 +739,33 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 仅暴露文本剪贴板读写的最小原生接口。 */
-    private class ClipboardBridge(private val activity: Activity) {
+    /** 判断当前页面来源是否是可保存管理员密码的受信服务器。 */
+    private fun isTrustedCredentialPage(): Boolean =
+        isTrustedCredentialOrigin(serverOrigin, currentPageOrigin)
+
+    /** 读取已保存的 TaskAI 管理员密码，非受信页面返回空字符串。 */
+    internal fun readSavedAdminPassword(): String =
+        if (isTrustedCredentialPage()) credentialStore.loadAdminPassword().orEmpty() else ""
+
+    /** 保存 TaskAI 管理员密码，非受信页面或空密码时拒绝。 */
+    internal fun storeAdminPassword(password: String): Boolean {
+        if (!isTrustedCredentialPage() || password.isEmpty()) {
+            return false
+        }
+        return credentialStore.saveAdminPassword(password)
+    }
+
+    /** 清除已保存的 TaskAI 管理员密码，非受信页面时拒绝。 */
+    internal fun forgetAdminPassword(): Boolean {
+        if (!isTrustedCredentialPage()) {
+            return false
+        }
+        credentialStore.clearAdminPassword()
+        return true
+    }
+
+    /** 暴露给 WebView 的最小原生接口：文本剪贴板与管理员密码存取。 */
+    private class AndroidBridge(private val activity: MainActivity) {
         @JavascriptInterface
         fun copyText(text: String): Boolean {
             return try {
@@ -723,6 +787,15 @@ class MainActivity : Activity() {
                 ""
             }
         }
+
+        @JavascriptInterface
+        fun getSavedAdminPassword(): String = activity.readSavedAdminPassword()
+
+        @JavascriptInterface
+        fun saveAdminPassword(password: String): Boolean = activity.storeAdminPassword(password)
+
+        @JavascriptInterface
+        fun clearAdminPassword(): Boolean = activity.forgetAdminPassword()
     }
 
     companion object {

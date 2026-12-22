@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it, vi} from 'vitest'
 
-import {copyTextToClipboard, installAndroidBackBridge, openExternalURL, readTextFromClipboard, selectNativeDirectory, setAppBackHandler, subscribeFilePathDrop} from './platform'
+import {clearRememberedAdminPassword, copyTextToClipboard, hasRememberedAdminPasswordBridge, installAndroidBackBridge, openExternalURL, readRememberedAdminPassword, readTextFromClipboard, saveRememberedAdminPassword, selectNativeDirectory, setAppBackHandler, subscribeFilePathDrop} from './platform'
 
 describe('platform adapter in remote mode', () => {
   afterEach(() => {
@@ -42,6 +42,46 @@ describe('platform adapter in remote mode', () => {
     await expect(copyTextToClipboard('复制')).resolves.toBe(true)
     expect(bridge.copyText).toHaveBeenCalledWith('复制')
     await expect(readTextFromClipboard()).resolves.toBe('原生内容')
+    delete (window as unknown as {TaskAIAndroid?: unknown}).TaskAIAndroid
+  })
+
+  it('reads, saves and clears remembered admin password through Android bridge', () => {
+    const bridge = {
+      getSavedAdminPassword: vi.fn().mockReturnValue('saved-pass'),
+      saveAdminPassword: vi.fn().mockReturnValue(true),
+      clearAdminPassword: vi.fn().mockReturnValue(true),
+    }
+    Object.assign(window, {TaskAIAndroid: bridge})
+    expect(hasRememberedAdminPasswordBridge()).toBe(true)
+    expect(readRememberedAdminPassword()).toBe('saved-pass')
+    expect(saveRememberedAdminPassword('new-pass')).toBe(true)
+    expect(bridge.saveAdminPassword).toHaveBeenCalledWith('new-pass')
+    expect(clearRememberedAdminPassword()).toBe(true)
+    expect(bridge.clearAdminPassword).toHaveBeenCalledTimes(1)
+    delete (window as unknown as {TaskAIAndroid?: unknown}).TaskAIAndroid
+    expect(hasRememberedAdminPasswordBridge()).toBe(false)
+    expect(readRememberedAdminPassword()).toBe('')
+    expect(saveRememberedAdminPassword('new-pass')).toBe(false)
+    expect(clearRememberedAdminPassword()).toBe(false)
+  })
+
+  it('treats incomplete or failing Android credential bridge as unavailable', () => {
+    Object.assign(window, {TaskAIAndroid: {copyText: vi.fn(), pasteText: vi.fn()}})
+    expect(hasRememberedAdminPasswordBridge()).toBe(false)
+    expect(readRememberedAdminPassword()).toBe('')
+    expect(saveRememberedAdminPassword('x')).toBe(false)
+    expect(clearRememberedAdminPassword()).toBe(false)
+
+    Object.assign(window, {
+      TaskAIAndroid: {
+        getSavedAdminPassword: vi.fn(() => { throw new Error('boom') }),
+        saveAdminPassword: vi.fn(() => { throw new Error('boom') }),
+        clearAdminPassword: vi.fn(() => { throw new Error('boom') }),
+      },
+    })
+    expect(readRememberedAdminPassword()).toBe('')
+    expect(saveRememberedAdminPassword('x')).toBe(false)
+    expect(clearRememberedAdminPassword()).toBe(false)
     delete (window as unknown as {TaskAIAndroid?: unknown}).TaskAIAndroid
   })
 

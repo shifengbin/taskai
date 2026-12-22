@@ -2,7 +2,13 @@ import {useEffect, useState, type FormEvent, type ReactNode} from 'react'
 
 import {api} from './api'
 import {connectRemoteEvents, disconnectRemoteEvents, remoteAuthStatus} from './transport'
-import {installAndroidBackBridge} from './platform'
+import {
+  clearRememberedAdminPassword,
+  hasRememberedAdminPasswordBridge,
+  installAndroidBackBridge,
+  readRememberedAdminPassword,
+  saveRememberedAdminPassword,
+} from './platform'
 
 type GateStatus = 'checking' | 'unauthenticated' | 'authenticated'
 
@@ -13,10 +19,23 @@ export function RemoteGate({children}: {children: ReactNode}) {
   const [connection, setConnection] = useState(api.remoteConnectionState())
   const [password, setPassword] = useState('')
   const [totp, setTotp] = useState('')
+  const [rememberPassword, setRememberPassword] = useState(false)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const canRememberPassword = hasRememberedAdminPasswordBridge()
 
   useEffect(() => installAndroidBackBridge(), [])
+
+  useEffect(() => {
+    if (!remote || status !== 'unauthenticated' || !canRememberPassword) {
+      return
+    }
+    const savedPassword = readRememberedAdminPassword()
+    if (savedPassword) {
+      setPassword(savedPassword)
+      setRememberPassword(true)
+    }
+  }, [remote, status, canRememberPassword])
 
   useEffect(() => {
     if (!remote) {
@@ -60,6 +79,13 @@ export function RemoteGate({children}: {children: ReactNode}) {
       setSubmitting(true)
       try {
         await api.loginRemote(password, totp)
+        if (canRememberPassword) {
+          if (rememberPassword) {
+            saveRememberedAdminPassword(password)
+          } else {
+            clearRememberedAdminPassword()
+          }
+        }
         setPassword('')
         setTotp('')
         connectRemoteEvents()
@@ -89,6 +115,18 @@ export function RemoteGate({children}: {children: ReactNode}) {
               required
             />
           </label>
+          {canRememberPassword && (
+            <label className="flex items-center gap-2 text-sm font-bold text-snap-ink">
+              <input
+                type="checkbox"
+                aria-label="记住密码"
+                checked={rememberPassword}
+                onChange={(event) => setRememberPassword(event.target.checked)}
+                className="h-4 w-4 accent-snap-cobalt"
+              />
+              记住密码
+            </label>
+          )}
           <label className="grid gap-1.5 text-sm font-bold text-snap-ink">
             TOTP 验证码
             <input

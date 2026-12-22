@@ -9,11 +9,76 @@ interface AndroidClipboardBridge {
   pasteText(): string
 }
 
+interface AndroidAdminPasswordBridge {
+  getSavedAdminPassword(): string
+  saveAdminPassword(password: string): boolean
+  clearAdminPassword(): boolean
+}
+
 function androidClipboardBridge(): AndroidClipboardBridge | undefined {
   if (typeof window === 'undefined') {
     return undefined
   }
   return (window as unknown as {TaskAIAndroid?: AndroidClipboardBridge}).TaskAIAndroid
+}
+
+function androidAdminPasswordBridge(): AndroidAdminPasswordBridge | undefined {
+  if (typeof window === 'undefined') {
+    return undefined
+  }
+  const bridge = (window as unknown as {TaskAIAndroid?: Partial<AndroidAdminPasswordBridge>}).TaskAIAndroid
+  if (
+    typeof bridge?.getSavedAdminPassword !== 'function' ||
+    typeof bridge.saveAdminPassword !== 'function' ||
+    typeof bridge.clearAdminPassword !== 'function'
+  ) {
+    return undefined
+  }
+  return bridge as AndroidAdminPasswordBridge
+}
+
+/** 是否运行在支持记住密码的安卓 App 内。 */
+export function hasRememberedAdminPasswordBridge(): boolean {
+  return androidAdminPasswordBridge() !== undefined
+}
+
+/** 读取安卓原生加密保存的 TaskAI 管理员密码，失败返回空字符串。 */
+export function readRememberedAdminPassword(): string {
+  const bridge = androidAdminPasswordBridge()
+  if (!bridge) {
+    return ''
+  }
+  try {
+    return String(bridge.getSavedAdminPassword() ?? '')
+  } catch {
+    return ''
+  }
+}
+
+/** 把 TaskAI 管理员密码交给安卓原生加密保存。 */
+export function saveRememberedAdminPassword(password: string): boolean {
+  const bridge = androidAdminPasswordBridge()
+  if (!bridge) {
+    return false
+  }
+  try {
+    return Boolean(bridge.saveAdminPassword(password))
+  } catch {
+    return false
+  }
+}
+
+/** 清除安卓原生保存的 TaskAI 管理员密码。 */
+export function clearRememberedAdminPassword(): boolean {
+  const bridge = androidAdminPasswordBridge()
+  if (!bridge) {
+    return false
+  }
+  try {
+    return Boolean(bridge.clearAdminPassword())
+  } catch {
+    return false
+  }
 }
 
 /** 复制文本到剪贴板，按本地与远程环境选择实现。 */

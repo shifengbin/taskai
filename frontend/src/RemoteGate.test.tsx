@@ -27,6 +27,8 @@ describe('RemoteGate', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    transportMock.remoteAuthStatus.mockReset()
+    apiMock.loginRemote.mockReset()
     apiMock.isRemoteClient.mockReturnValue(true)
     apiMock.remoteConnectionState.mockReturnValue('connected')
     apiMock.onRemoteConnectionState.mockImplementation((listener: (state: string) => void) => {
@@ -41,7 +43,10 @@ describe('RemoteGate', () => {
     transportMock.remoteAuthStatus.mockResolvedValue(false)
   })
 
-  afterEach(cleanup)
+  afterEach(() => {
+    cleanup()
+    delete (window as unknown as {TaskAIAndroid?: unknown}).TaskAIAndroid
+  })
 
   it('未登录时显示登录页，登录成功后渲染应用', async () => {
     const user = userEvent.setup()
@@ -81,5 +86,69 @@ describe('RemoteGate', () => {
     })
     expect(await screen.findByRole('heading', {name: '登录 TaskAI'})).toBeInTheDocument()
     expect(transportMock.disconnectRemoteEvents).toHaveBeenCalled()
+  })
+
+  it('安卓环境自动填入已保存密码并在登录成功后保存', async () => {
+    const bridge = {
+      getSavedAdminPassword: vi.fn().mockReturnValue('saved-pass'),
+      saveAdminPassword: vi.fn().mockReturnValue(true),
+      clearAdminPassword: vi.fn().mockReturnValue(true),
+    }
+    Object.assign(window, {TaskAIAndroid: bridge})
+    const user = userEvent.setup()
+    render(<RemoteGate><div>应用内容</div></RemoteGate>)
+    expect(await screen.findByRole('heading', {name: '登录 TaskAI'})).toBeInTheDocument()
+    expect(screen.getByLabelText('管理员密码')).toHaveValue('saved-pass')
+    expect(screen.getByLabelText('记住密码')).toBeChecked()
+    await user.type(screen.getByLabelText('TOTP 验证码'), '123456')
+    await user.click(screen.getByRole('button', {name: '登录'}))
+    await waitFor(() => expect(apiMock.loginRemote).toHaveBeenCalledWith('saved-pass', '123456'))
+    await waitFor(() => expect(bridge.saveAdminPassword).toHaveBeenCalledWith('saved-pass'))
+    expect(bridge.clearAdminPassword).not.toHaveBeenCalled()
+    await screen.findByText('应用内容')
+  })
+
+  it('取消勾选记住密码后登录成功清除已保存密码', async () => {
+    const bridge = {
+      getSavedAdminPassword: vi.fn().mockReturnValue('saved-pass'),
+      saveAdminPassword: vi.fn().mockReturnValue(true),
+      clearAdminPassword: vi.fn().mockReturnValue(true),
+    }
+    Object.assign(window, {TaskAIAndroid: bridge})
+    const user = userEvent.setup()
+    render(<RemoteGate><div>应用内容</div></RemoteGate>)
+    expect(await screen.findByRole('heading', {name: '登录 TaskAI'})).toBeInTheDocument()
+    await user.click(screen.getByLabelText('记住密码'))
+    await user.type(screen.getByLabelText('TOTP 验证码'), '123456')
+    await user.click(screen.getByRole('button', {name: '登录'}))
+    await waitFor(() => expect(bridge.clearAdminPassword).toHaveBeenCalledTimes(1))
+    expect(bridge.saveAdminPassword).not.toHaveBeenCalled()
+  })
+
+  it('无安卓桥接时不显示记住密码勾选', async () => {
+    render(<RemoteGate><div>应用内容</div></RemoteGate>)
+    expect(await screen.findByRole('heading', {name: '登录 TaskAI'})).toBeInTheDocument()
+    expect(screen.queryByLabelText('记住密码')).not.toBeInTheDocument()
+  })
+
+  it('会话失效回到登录页后重新填入已保存密码', async () => {
+    const bridge = {
+      getSavedAdminPassword: vi.fn().mockReturnValue('saved-pass'),
+      saveAdminPassword: vi.fn().mockReturnValue(true),
+      clearAdminPassword: vi.fn().mockReturnValue(true),
+    }
+    Object.assign(window, {TaskAIAndroid: bridge})
+    const user = userEvent.setup()
+    render(<RemoteGate><div>应用内容</div></RemoteGate>)
+    expect(await screen.findByRole('heading', {name: '登录 TaskAI'})).toBeInTheDocument()
+    await user.type(screen.getByLabelText('TOTP 验证码'), '123456')
+    await user.click(screen.getByRole('button', {name: '登录'}))
+    await screen.findByText('应用内容')
+    act(() => {
+      authFailure?.()
+    })
+    expect(await screen.findByRole('heading', {name: '登录 TaskAI'})).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByLabelText('管理员密码')).toHaveValue('saved-pass'))
+    expect(screen.getByLabelText('TOTP 验证码')).toHaveValue('')
   })
 })
