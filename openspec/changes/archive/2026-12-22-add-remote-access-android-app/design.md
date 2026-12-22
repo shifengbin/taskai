@@ -110,7 +110,7 @@
 - 新建独立 Android 工程（建议仓库下 `android/`，Kotlin + 单 Activity + 原生 View，无需 Compose）：首屏输入并保存远程服务器地址（SharedPreferences），然后加载该地址的 HTTPS 页面。
 - WebView 配置：启用 JavaScript 与 DOM Storage（承载 SPA 和 localStorage 本端状态），关闭文件访问/内容访问，禁止混合内容，禁止明文 HTTP（仅允许配置的 `https://` 地址），不禁用系统证书校验，不重写 `onReceivedSslError` 绕过错误。
 - 导航限制：`WebViewClient` 中仅允许配置 origin 内导航；外部 `http(s)` 链接用系统浏览器打开；忽略非 http(s) 等危险 scheme。
-- 登录与会话：登录页由远程前端提供；会话 Cookie 由 WebView CookieManager 保存在应用私有目录，页面脚本因 `HttpOnly` 无法读取；退出登录调用远程登出接口并清空 Cookie；应用不保存密码和 TOTP 验证码。
+- 登录与会话：登录页由远程前端提供；会话 Cookie 由 WebView CookieManager 保存在应用私有目录，页面脚本因 `HttpOnly` 无法读取；退出登录调用远程登出接口并清空 Cookie 与已保存的管理员密码；仅用户主动勾选“记住密码”后使用 Android Keystore 加密保存 cpolar 账号密码和 TaskAI 管理员密码，TOTP 验证码和密钥不保存，取消勾选或退出对应登录时清除。
 - 系统能力：
   - 文件选择：实现 `WebChromeClient.onShowFileChooser`，调用系统文件选择器（支持多选），取消时返回空结果。
   - 剪贴板：WebView 原生输入/选择可用；必要时提供只包含读写文本两个方法的窄 JS 接口，不暴露任意原生能力。
