@@ -252,6 +252,16 @@ func TestRemoteSessionOwnershipCatalogTransferAndCleanup(t *testing.T) {
 	if err := app.SendAgentMessage(started.ID, agentID, []agent.InputPart{{Type: "text", Text: "来自PC"}}); err == nil || !strings.Contains(err.Error(), "转移所有权") {
 		t.Fatalf("PC 向手机代理会话发消息应被拒绝: %v", err)
 	}
+	if _, err := app.PlanAgentTruncate(started.ID, agentID, "msg-1"); err == nil || !strings.Contains(err.Error(), "转移所有权") {
+		t.Fatalf("PC 获取手机代理会话截断计划应被拒绝: %v", err)
+	}
+	if _, err := app.TruncateAgentChat(started.ID, agentID, "msg-1"); err == nil || !strings.Contains(err.Error(), "转移所有权") {
+		t.Fatalf("PC 截断手机代理会话应被拒绝: %v", err)
+	}
+	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "PlanAgentTruncate", []any{started.ID, agentID, "msg-1"})
+	if status == http.StatusForbidden && strings.Contains(string(body), "method_not_allowed") {
+		t.Fatalf("手机端 PlanAgentTruncate 未接入远程 RPC: %d %s", status, body)
+	}
 	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "SendAgentMessage", []any{started.ID, agentID, []map[string]any{{"type": "text", "text": "来自手机", "messageId": "user-phone-1"}}})
 	if status != http.StatusOK {
 		t.Fatalf("手机发送代理消息失败: %d %s", status, body)

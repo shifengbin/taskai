@@ -78,6 +78,7 @@ import {
 	type AgentSessionRecord,
 	type AgentSideQuestionEntry,
 	type AgentSideQuestionHistory,
+	type AgentTruncatePlan,
 	type QueuedAgentMessage,
 } from './agent-chat'
 import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
@@ -1490,6 +1491,98 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
   }
 
+  /** 查询编辑或删除消息的实际截断计划。 */
+  const planAgentTruncate = async (session: AgentSessionRecord, messageID: string): Promise<AgentTruncatePlan | undefined> => {
+    try {
+      return await api.planAgentTruncate(session.taskId, session.id, messageID)
+    } catch (error) {
+      showError(error, setMessage)
+      return undefined
+    }
+  }
+
+  /** 截断指定消息及之后内容，更新本地时间线、分页状态并清理排队消息。 */
+  const truncateAgentMessage = async (session: AgentSessionRecord, messageID: string): Promise<boolean> => {
+    try {
+      const page = await api.truncateAgentChat(session.taskId, session.id, messageID)
+      setAgentChatStates((current) => ({
+        ...current,
+        [session.id]: {...createAgentChatState(), items: page.items ?? []},
+      }))
+      setAgentHistoryPages((current) => ({
+        ...current,
+        [session.id]: {cursor: page.nextCursor ?? '', hasMore: Boolean(page.hasMore), loading: false},
+      }))
+      setAgentSessions((current) => current.map((item) => {
+        if (item.id !== session.id) {
+          return item
+        }
+        const state = item.state === 'working' || item.state === 'starting' ? 'idle' : item.state
+        const status = item.status === 'question' || item.status === 'working' ? 'idle' : item.status
+        return {...item, state, status}
+      }))
+      const queuedCount = (agentMessageQueuesRef.current[session.id] ?? []).length
+      if (queuedCount > 0) {
+        updateAgentMessageQueues((current) => ({...current, [session.id]: []}))
+        setMessage({text: `已清空 ${queuedCount} 条排队消息`, severity: 'success'})
+      }
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  /** 校验编辑消息时保留的附件仍然可用。 */
+  const validateAgentMessageAttachments = async (session: AgentSessionRecord, attachmentIDs: string[]): Promise<boolean> => {
+    if (attachmentIDs.length === 0) {
+      return true
+    }
+    try {
+      await api.validateAgentMessageAttachments(session.taskId, session.id, attachmentIDs)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  /** 截断完成后发送修改后的用户消息；失败时移除乐观消息并允许重试。 */
+  const resendEditedAgentMessage = async (session: AgentSessionRecord, message: AgentChatItem, text: string): Promise<boolean> => {
+    const messageID = `user-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const parts: AgentInputPart[] = []
+    if (text.trim()) {
+      parts.push({type: 'text', text})
+    }
+    for (const attachment of message.attachments ?? []) {
+      if (attachment.id) {
+        parts.push({type: 'attachment', attachmentId: attachment.id})
+      }
+    }
+    if (parts.length === 0) {
+      return false
+    }
+    const attachments = message.attachments ?? []
+    setAgentChatStates((current) => ({
+      ...current,
+      [session.id]: appendUserMessage(current[session.id] ?? createAgentChatState(), messageID, text || '（附件）', attachments),
+    }))
+    try {
+      await api.sendAgentMessage(session.taskId, session.id, withAgentMessageID(parts, messageID))
+      return true
+    } catch (error) {
+      setAgentChatStates((current) => {
+        const state = current[session.id]
+        if (!state) {
+          return current
+        }
+        return {...current, [session.id]: {...state, items: state.items.filter((item) => !(item.id === messageID && item.kind === 'user'))}}
+      })
+      showError(error, setMessage)
+      return false
+    }
+  }
+
   /** 同步更新队列状态和 ref，自动发送逻辑读到的是最新队列。 */
   function updateAgentMessageQueues(update: (current: Record<string, QueuedAgentMessage[]>) => Record<string, QueuedAgentMessage[]>) {
     const next = update(agentMessageQueuesRef.current)
@@ -2868,6 +2961,10 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     onCheckAttachmentPaths={(paths) => api.checkAgentAttachmentPaths(paths)}
                     onClearChat={() => clearAgentChat(session)}
                     onRetryLastMessage={() => void retryLastAgentMessage(session)}
+                    onPlanTruncate={(messageID) => planAgentTruncate(session, messageID)}
+                    onTruncateMessage={(messageID) => truncateAgentMessage(session, messageID)}
+                    onValidateMessageAttachments={(attachmentIDs) => validateAgentMessageAttachments(session, attachmentIDs)}
+                    onResendEditedMessage={(message, text) => resendEditedAgentMessage(session, message, text)}
                     onRespondApproval={(requestID, decision) => void respondAgentApproval(session, requestID, decision)}
                     onAnswerQuestion={(requestID, answers) => void answerAgentQuestion(session, requestID, answers)}
                     onSelectAttachments={() => selectAgentAttachments(session)}

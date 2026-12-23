@@ -1447,6 +1447,21 @@ func (app *App) CloseAgentChat(taskID, sessionID string) error {
 	return app.closeAgentChatAs(localClientID, taskID, sessionID)
 }
 
+// PlanAgentTruncate 返回编辑或删除消息时实际会截断的范围。
+func (app *App) PlanAgentTruncate(taskID, sessionID, messageID string) (agent.TruncatePlan, error) {
+	return app.planAgentTruncateAs(localClientID, taskID, sessionID, messageID)
+}
+
+// TruncateAgentChat 截断指定用户消息及之后的内容，并返回截断后的最新历史页。
+func (app *App) TruncateAgentChat(taskID, sessionID, messageID string) (agent.HistoryPage, error) {
+	return app.truncateAgentChatAs(localClientID, taskID, sessionID, messageID)
+}
+
+// ValidateAgentMessageAttachments 校验编辑消息时保留的附件仍然可用。
+func (app *App) ValidateAgentMessageAttachments(taskID, sessionID string, attachmentIDs []string) error {
+	return app.validateAgentMessageAttachmentsAs(localClientID, taskID, sessionID, attachmentIDs)
+}
+
 func (app *App) SelectAgentAttachments(taskID, sessionID string) ([]agent.Attachment, error) {
 	if err := app.ensureSessionOwner("agent", taskID, sessionID, localClientID); err != nil {
 		return nil, err

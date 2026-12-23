@@ -41,6 +41,7 @@ const (
 	EventError             = "error"
 	EventExited            = "exited"
 	EventCommandsUpdated   = "commands.updated"
+	EventRequestError      = "request.error"
 )
 
 type Event struct {
@@ -116,10 +117,11 @@ type InputPart struct {
 
 // UserMessageAttachment 是回放用户消息时携带的附件摘要。
 type UserMessageAttachment struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Kind string `json:"kind,omitempty"`
-	Size int64  `json:"size,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind,omitempty"`
+	Size           int64  `json:"size,omitempty"`
+	PreviewDataURL string `json:"previewDataUrl,omitempty"`
 }
 
 // UserMessageData 是规范化后的用户消息事件数据。
@@ -127,6 +129,7 @@ type UserMessageData struct {
 	MessageID   string                  `json:"messageId"`
 	Text        string                  `json:"text,omitempty"`
 	Attachments []UserMessageAttachment `json:"attachments,omitempty"`
+	NativeRef   string                  `json:"nativeRef,omitempty"`
 }
 
 // ResolutionEventData 是审批或提问已处理的规范化事件数据。
@@ -248,6 +251,14 @@ type QuestionEventData struct {
 type ErrorEventData struct {
 	Message string `json:"message"`
 	Code    string `json:"code,omitempty"`
+}
+
+// RequestErrorData 是模型请求失败并可能自动重试时的状态信息。
+type RequestErrorData struct {
+	Message    string `json:"message"`
+	Attempt    int    `json:"attempt,omitempty"`
+	MaxRetries int    `json:"maxRetries,omitempty"`
+	Retrying   bool   `json:"retrying,omitempty"`
 }
 
 type ExitedEventData struct {

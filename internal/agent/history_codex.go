@@ -34,7 +34,14 @@ type codexHistoryPayload struct {
 	Input     string                       `json:"input"`
 	CallID    string                       `json:"call_id"`
 	Output    string                       `json:"output"`
+	Item      *codexHistoryCompletedItem   `json:"item,omitempty"`
 	Metadata  *codexHistoryMessageMetadata `json:"internal_chat_message_metadata_passthrough"`
+}
+
+type codexHistoryCompletedItem struct {
+	Type    string                `json:"type"`
+	ID      string                `json:"id"`
+	Content []codexHistoryContent `json:"content"`
 }
 
 type codexHistoryMessageMetadata struct {
@@ -43,16 +50,18 @@ type codexHistoryMessageMetadata struct {
 
 type codexHistoryLine struct {
 	Type      string              `json:"type"`
+	Ordinal   int                 `json:"ordinal"`
 	Timestamp string              `json:"timestamp"`
 	Payload   codexHistoryPayload `json:"payload"`
 }
 
 type codexHistoryFile struct {
-	path       string
-	sessionRef string
-	cwd        string
-	at         time.Time
-	mod        time.Time
+	path          string
+	sessionRef    string
+	cwd           string
+	at            time.Time
+	mod           time.Time
+	cutoffOrdinal int
 }
 
 func codexHistoryHome() string {
@@ -95,7 +104,10 @@ func readCodexSessionMeta(path string) (codexHistoryFile, bool) {
 	if at.IsZero() {
 		at = mod
 	}
-	return codexHistoryFile{path: path, sessionRef: sessionRef, cwd: entry.Payload.Cwd, at: at, mod: mod}, true
+	return codexHistoryFile{
+		path: path, sessionRef: sessionRef, cwd: entry.Payload.Cwd,
+		at: at, mod: mod, cutoffOrdinal: entry.Ordinal,
+	}, true
 }
 
 func codexHistoryFiles(directory string) []codexHistoryFile {
@@ -138,10 +150,8 @@ func listCodexHistorySessions(directory string) ([]ExternalSessionSummary, error
 	summaries := make([]ExternalSessionSummary, 0, len(groups))
 	for sessionRef, group := range groups {
 		sortCodexHistoryFiles(group)
-		paths := make([]string, 0, len(group))
 		updatedAt := time.Time{}
 		for _, file := range group {
-			paths = append(paths, file.path)
 			if file.mod.After(updatedAt) {
 				updatedAt = file.mod
 			}
@@ -151,7 +161,7 @@ func listCodexHistorySessions(directory string) ([]ExternalSessionSummary, error
 		}
 		title := threadNames[sessionRef]
 		if title == "" {
-			title = readCodexHistoryTitle(paths)
+			title = readCodexHistoryTitle(group)
 		}
 		if title == "" {
 			title = "Codex · " + shortSessionRef(sessionRef)
@@ -189,12 +199,21 @@ func readCodexThreadNames() map[string]string {
 
 var errCodexHistoryTitleFound = errors.New("codex history title found")
 
-func readCodexHistoryTitle(paths []string) string {
-	for _, path := range paths {
+func readCodexHistoryTitle(files []codexHistoryFile) string {
+	caps := codexActiveFileCaps(files)
+	for index, file := range files {
+		path := file.path
+		capOrdinal := 0
+		if index < len(caps) {
+			capOrdinal = caps[index]
+		}
 		title := ""
 		err := scanHistoryLines(path, func(line []byte) error {
 			var entry codexHistoryLine
 			if json.Unmarshal(line, &entry) != nil {
+				return nil
+			}
+			if capOrdinal > 0 && entry.Ordinal >= capOrdinal {
 				return nil
 			}
 			if entry.Type == "response_item" && entry.Payload.Type == "message" && entry.Payload.Role == "user" {
@@ -238,7 +257,10 @@ func findCodexHistorySource(directory, sessionRef string) (historySource, error)
 	for _, file := range matching {
 		paths = append(paths, file.path)
 	}
-	return historySource{agent: AgentCodex, sessionRef: sessionRef, files: paths, signature: historySignature(paths)}, nil
+	return historySource{
+		agent: AgentCodex, sessionRef: sessionRef, files: paths,
+		caps: codexActiveFileCaps(matching), signature: historySignature(paths),
+	}, nil
 }
 
 func sortCodexHistoryFiles(files []codexHistoryFile) {
@@ -250,16 +272,87 @@ func sortCodexHistoryFiles(files []codexHistoryFile) {
 	})
 }
 
+// codexActiveFileCaps 根据 Codex thread/revert 生成的分支 rollout 计算每个文件的有效 ordinal 上限。
+// 分支 rollout 的首行 session_meta 带有截断点 ordinal，前一个 rollout 中 ordinal 不小于该值的记录属于旧分支。
+func codexActiveFileCaps(files []codexHistoryFile) []int {
+	caps := make([]int, len(files))
+	for index := 1; index < len(files); index++ {
+		if files[index].cutoffOrdinal > 0 {
+			caps[index-1] = files[index].cutoffOrdinal
+		}
+	}
+	return caps
+}
+
+type codexPendingUserItem struct {
+	index  int
+	text   string
+	mapped bool
+}
+
+// mapCodexCompletedUserItem 把 rollout 里用户消息的展示 ID 对齐到 Codex ThreadItem ID。
+func mapCodexCompletedUserItem(items *[]HistoryItem, pending *[]codexPendingUserItem, payload codexHistoryPayload) {
+	if payload.Type != "item_completed" || payload.Item == nil || payload.Item.ID == "" {
+		return
+	}
+	if !strings.EqualFold(payload.Item.Type, "UserMessage") {
+		return
+	}
+	text := strings.TrimSpace(codexHistoryContentText(payload.Item.Content))
+	matchIndex := -1
+	for index := range *pending {
+		entry := &(*pending)[index]
+		if entry.mapped {
+			continue
+		}
+		if text != "" && entry.text == text {
+			matchIndex = index
+			break
+		}
+	}
+	if matchIndex < 0 {
+		for index := range *pending {
+			if !(*pending)[index].mapped {
+				matchIndex = index
+				break
+			}
+		}
+	}
+	if matchIndex < 0 {
+		return
+	}
+	(*pending)[matchIndex].mapped = true
+	itemIndex := (*pending)[matchIndex].index
+	if itemIndex >= 0 && itemIndex < len(*items) {
+		(*items)[itemIndex].ID = payload.Item.ID
+	}
+}
+
 // parseCodexHistory 把 rollout 解析成聊天条目，并合并同一 thread 的多个文件。
 func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 	items := make([]HistoryItem, 0)
 	toolIndex := make(map[string]int)
 	seenMessages := make(map[string]bool)
 	messageCount := 0
-	for _, path := range source.files {
+	for fileIndex, path := range source.files {
+		capOrdinal := 0
+		if fileIndex < len(source.caps) {
+			capOrdinal = source.caps[fileIndex]
+		}
+		pendingUsers := make([]codexPendingUserItem, 0)
 		err := scanHistoryLines(path, func(line []byte) error {
 			var entry codexHistoryLine
-			if json.Unmarshal(line, &entry) != nil || entry.Type != "response_item" {
+			if json.Unmarshal(line, &entry) != nil {
+				return nil
+			}
+			if capOrdinal > 0 && entry.Ordinal >= capOrdinal {
+				return nil
+			}
+			if entry.Type == "event_msg" {
+				mapCodexCompletedUserItem(&items, &pendingUsers, entry.Payload)
+				return nil
+			}
+			if entry.Type != "response_item" {
 				return nil
 			}
 			payload := entry.Payload
@@ -282,6 +375,11 @@ func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 				}
 				seenMessages[itemID] = true
 				items = append(items, HistoryItem{ID: itemID, Kind: payload.Role, Text: text})
+				if payload.Role == "user" {
+					pendingUsers = append(pendingUsers, codexPendingUserItem{
+						index: len(items) - 1, text: strings.TrimSpace(text), mapped: false,
+					})
+				}
 			case "reasoning":
 				text := codexHistoryContentText(payload.Summary)
 				if strings.TrimSpace(text) == "" {

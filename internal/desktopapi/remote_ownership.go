@@ -594,6 +594,30 @@ func (app *App) sendAgentMessageAs(clientID, taskID, sessionID string, parts []a
 	return app.agents.Send(taskID, sessionID, parts)
 }
 
+// planAgentTruncateAs 校验归属后返回消息截断计划。
+func (app *App) planAgentTruncateAs(clientID, taskID, sessionID, messageID string) (agent.TruncatePlan, error) {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return agent.TruncatePlan{}, err
+	}
+	return app.agents.PlanTruncate(taskID, sessionID, messageID)
+}
+
+// truncateAgentChatAs 校验归属后截断会话消息。
+func (app *App) truncateAgentChatAs(clientID, taskID, sessionID, messageID string) (agent.HistoryPage, error) {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return agent.HistoryPage{}, err
+	}
+	return app.agents.Truncate(taskID, sessionID, messageID)
+}
+
+// validateAgentMessageAttachmentsAs 校验归属后检查附件是否仍可用。
+func (app *App) validateAgentMessageAttachmentsAs(clientID, taskID, sessionID string, attachmentIDs []string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.ValidateAttachments(taskID, sessionID, attachmentIDs)
+}
+
 // steerAgentMessageAs 校验归属后向执行中的回合附加消息。
 func (app *App) steerAgentMessageAs(clientID, taskID, sessionID string, parts []agent.InputPart) error {
 	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {

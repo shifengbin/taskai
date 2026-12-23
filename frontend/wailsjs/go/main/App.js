@@ -262,6 +262,10 @@ export function OpenUpdateReleasePage() {
   return window['go']['main']['App']['OpenUpdateReleasePage']();
 }
 
+export function PlanAgentTruncate(arg1, arg2, arg3) {
+  return window['go']['main']['App']['PlanAgentTruncate'](arg1, arg2, arg3);
+}
+
 export function PrepareQuit() {
   return window['go']['main']['App']['PrepareQuit']();
 }
@@ -434,6 +438,10 @@ export function TransferSessionOwnership(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['TransferSessionOwnership'](arg1, arg2, arg3, arg4);
 }
 
+export function TruncateAgentChat(arg1, arg2, arg3) {
+  return window['go']['main']['App']['TruncateAgentChat'](arg1, arg2, arg3);
+}
+
 export function UpdateTask(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['UpdateTask'](arg1, arg2, arg3, arg4);
 }
@@ -452,6 +460,10 @@ export function UpdateTaskWithExtraInfoAndTemplateFields(arg1, arg2, arg3, arg4,
 
 export function UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
   return window['go']['main']['App']['UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains'](arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+}
+
+export function ValidateAgentMessageAttachments(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ValidateAgentMessageAttachments'](arg1, arg2, arg3);
 }
 
 export function WriteTerminal(arg1, arg2, arg3) {

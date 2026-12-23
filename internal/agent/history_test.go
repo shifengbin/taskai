@@ -183,6 +183,83 @@ func TestListAndParseCodexHistory(t *testing.T) {
 	}
 }
 
+func TestParseCodexHistoryRevertedBranch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a2a0a7-6ed4-79e3-a173-7cef92470178"
+	baseDir := filepath.Join(home, "sessions", "2026", "12", "23")
+	original := filepath.Join(baseDir, "rollout-2026-12-23T10-07-37-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, original,
+		`{"ordinal":0,"type":"session_meta","timestamp":"2026-12-23T02:07:37Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-23T02:07:37Z"}}`,
+		`{"ordinal":1,"type":"response_item","payload":{"type":"message","id":"msg-u1","role":"user","content":[{"type":"input_text","text":"第一句"}]}}`,
+		`{"ordinal":2,"type":"response_item","payload":{"type":"message","id":"msg-a1","role":"assistant","content":[{"type":"output_text","text":"回复一"}]}}`,
+		`{"ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg-u2","role":"user","content":[{"type":"input_text","text":"第二句"}]}}`,
+		`{"ordinal":4,"type":"response_item","payload":{"type":"message","id":"msg-a2","role":"assistant","content":[{"type":"output_text","text":"回复二"}]}}`,
+	)
+	branch := filepath.Join(baseDir, "rollout-2026-12-23T10-08-10-"+sessionRef+"_01a2a0a7-f05a-72c0-b47e-9086008ba0db.jsonl")
+	writeHistoryFixture(t, branch,
+		`{"ordinal":3,"type":"session_meta","timestamp":"2026-12-23T02:08:10Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-23T02:08:10Z"}}`,
+		`{"ordinal":4,"type":"event_msg","payload":{"type":"thread_settings_applied"}}`,
+		`{"ordinal":5,"type":"response_item","payload":{"type":"message","id":"msg-u3","role":"user","content":[{"type":"input_text","text":"第三句"}]}}`,
+		`{"ordinal":6,"type":"response_item","payload":{"type":"message","id":"msg-a3","role":"assistant","content":[{"type":"output_text","text":"回复三"}]}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "第一句" {
+		t.Fatalf("分支会话摘要 = %#v", summaries)
+	}
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("分支历史条目 = %#v", page.Items)
+	}
+	if page.Items[0].Text != "第一句" || page.Items[1].Text != "回复一" || page.Items[2].Text != "第三句" || page.Items[3].Text != "回复三" {
+		t.Fatalf("分支历史内容 = %#v", page.Items)
+	}
+	for _, item := range page.Items {
+		if item.Text == "第二句" || item.Text == "回复二" {
+			t.Fatalf("分支历史不应包含被回退内容: %#v", page.Items)
+		}
+	}
+}
+
+func TestParseCodexHistoryMapsCompletedUserMessageID(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a2a0c1-34b3-75d3-9f79-81c903028f87"
+	path := filepath.Join(home, "sessions", "2026", "12", "23", "rollout-2026-12-23T10-35-46-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"ordinal":0,"type":"session_meta","timestamp":"2026-12-23T02:35:46Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`"}}`,
+		`{"ordinal":1,"type":"response_item","payload":{"type":"message","id":"msg_rollout_u1","role":"user","content":[{"type":"input_text","text":"hello"}]}}`,
+		`{"ordinal":2,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"UserMessage","id":"user-uuid-1","content":[{"type":"text","text":"hello"}]}}}`,
+		`{"ordinal":3,"type":"response_item","payload":{"type":"message","id":"msg-a1","role":"assistant","content":[{"type":"output_text","text":"你好"}]}}`,
+		`{"ordinal":4,"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn-1","item":{"type":"AgentMessage","id":"msg-a1","content":[{"type":"Text","text":"你好"}]}}}`,
+	)
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	if page.Items[0].ID != "user-uuid-1" || page.Items[1].ID != "msg-a1" {
+		t.Fatalf("用户消息应映射到 ThreadItem ID: %#v", page.Items)
+	}
+}
+
 func TestParseCodexHistorySkipsInjectedContextMessages(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)

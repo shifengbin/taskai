@@ -405,6 +405,23 @@ export namespace agent {
 	        this.response = source["response"];
 	    }
 	}
+	
+	export class TruncatePlan {
+	    deleteCount: number;
+	    adjustedForTurnBoundary: boolean;
+	    deleteFromMessageId?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new TruncatePlan(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.deleteCount = source["deleteCount"];
+	        this.adjustedForTurnBoundary = source["adjustedForTurnBoundary"];
+	        this.deleteFromMessageId = source["deleteFromMessageId"];
+	    }
+	}
 
 }
 

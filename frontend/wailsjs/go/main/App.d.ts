@@ -144,6 +144,8 @@ export function OpenTaskFolder(arg1:string):Promise<void>;
 
 export function OpenUpdateReleasePage():Promise<void>;
 
+export function PlanAgentTruncate(arg1:string,arg2:string,arg3:string):Promise<agent.TruncatePlan>;
+
 export function PrepareQuit():Promise<void>;
 
 export function PublishTaskGitRepository(arg1:string,arg2:string):Promise<repositorygit.Repository>;
@@ -230,6 +232,8 @@ export function TestRemoteAccessOrigin(arg1:string):Promise<void>;
 
 export function TransferSessionOwnership(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
+export function TruncateAgentChat(arg1:string,arg2:string,arg3:string):Promise<agent.HistoryPage>;
+
 export function UpdateTask(arg1:string,arg2:string,arg3:string,arg4:string):Promise<task.Task>;
 
 export function UpdateTaskWithExtraInfo(arg1:string,arg2:string,arg3:string,arg4:string,arg5:Array<task.TaskExtraInfo>):Promise<task.Task>;
@@ -239,6 +243,8 @@ export function UpdateTaskWithExtraInfoAndLifecycleChains(arg1:string,arg2:strin
 export function UpdateTaskWithExtraInfoAndTemplateFields(arg1:string,arg2:string,arg3:string,arg4:string,arg5:Array<task.TaskExtraInfo>,arg6:Record<string, any>):Promise<task.Task>;
 
 export function UpdateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(arg1:string,arg2:string,arg3:string,arg4:string,arg5:Array<task.TaskExtraInfo>,arg6:Record<string, any>,arg7:Record<task.LifecycleHook, string>):Promise<task.Task>;
+
+export function ValidateAgentMessageAttachments(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
 
 export function WriteTerminal(arg1:string,arg2:string,arg3:string):Promise<void>;
 

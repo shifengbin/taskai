@@ -98,6 +98,10 @@ function renderView(overrides: {
   onCheckAttachmentPaths?: ReturnType<typeof vi.fn>
   onClearChat?: ReturnType<typeof vi.fn>
   onRetryLastMessage?: ReturnType<typeof vi.fn>
+  onPlanTruncate?: ReturnType<typeof vi.fn>
+  onTruncateMessage?: ReturnType<typeof vi.fn>
+  onValidateMessageAttachments?: ReturnType<typeof vi.fn>
+  onResendEditedMessage?: ReturnType<typeof vi.fn>
   sideQuestions?: AgentSideQuestionEntry[]
   sideQuestionOpen?: boolean
   onOpenSideQuestion?: ReturnType<typeof vi.fn>
@@ -130,6 +134,10 @@ function renderView(overrides: {
   const onCheckAttachmentPaths = overrides.onCheckAttachmentPaths ?? vi.fn().mockImplementation(async (paths: string[]) => paths.map((path) => ({path, kind: 'file', size: 1})) as AgentAttachmentPathCheck[])
   const onClearChat = overrides.onClearChat ?? vi.fn()
   const onRetryLastMessage = overrides.onRetryLastMessage ?? vi.fn()
+  const onPlanTruncate = overrides.onPlanTruncate ?? vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+  const onTruncateMessage = overrides.onTruncateMessage ?? vi.fn().mockResolvedValue(true)
+  const onValidateMessageAttachments = overrides.onValidateMessageAttachments ?? vi.fn().mockResolvedValue(true)
+  const onResendEditedMessage = overrides.onResendEditedMessage ?? vi.fn().mockResolvedValue(true)
   const onOpenSideQuestion = overrides.onOpenSideQuestion ?? vi.fn()
   const onCloseSideQuestion = overrides.onCloseSideQuestion ?? vi.fn()
   const onAskSideQuestion = overrides.onAskSideQuestion ?? vi.fn()
@@ -175,6 +183,10 @@ function renderView(overrides: {
       onCheckAttachmentPaths={onCheckAttachmentPaths}
       onClearChat={onClearChat}
       onRetryLastMessage={onRetryLastMessage}
+      onPlanTruncate={onPlanTruncate}
+      onTruncateMessage={onTruncateMessage}
+      onValidateMessageAttachments={onValidateMessageAttachments}
+      onResendEditedMessage={onResendEditedMessage}
       notes={overrides.notes ?? []}
       sideQuestions={overrides.sideQuestions ?? []}
       sideQuestionOpen={overrides.sideQuestionOpen ?? false}
@@ -189,7 +201,7 @@ function renderView(overrides: {
     />
   )
   const result = render(element)
-  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetEffort, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork}
+  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetEffort, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onPlanTruncate, onTruncateMessage, onValidateMessageAttachments, onResendEditedMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork}
 }
 
 /** 无思考工具组切换测试用的可控聊天视图。 */
@@ -2595,5 +2607,346 @@ describe('聊天窗口保活', () => {
     expect(screen.getByText('保留的消息')).toBeInTheDocument()
     expect(screen.getByLabelText('代理聊天输入框')).toHaveValue('切换样式草稿')
     expect(screen.getByLabelText('移除附件 a.txt')).toBeInTheDocument()
+  })
+})
+
+describe('AgentChatView 用户消息编辑与删除', () => {
+  it('点击用户消息气泡只显示该消息的操作并支持切换与收起', () => {
+    const view = renderView({
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '第一句'},
+        {id: 'a1', kind: 'assistant', text: '回复一'},
+        {id: 'u2', kind: 'user', text: '第二句'},
+      ]),
+    })
+    expect(screen.queryByRole('button', {name: '编辑消息'})).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('第一句'))
+    expect(screen.getByTestId('agent-user-message-actions-u1')).toBeInTheDocument()
+    expect(screen.queryByTestId('agent-user-message-actions-u2')).not.toBeInTheDocument()
+    expect(screen.getAllByRole('button', {name: '编辑消息'})).toHaveLength(1)
+    expect(screen.getAllByRole('button', {name: '删除消息'})).toHaveLength(1)
+
+    fireEvent.click(screen.getByText('第二句'))
+    expect(screen.queryByTestId('agent-user-message-actions-u1')).not.toBeInTheDocument()
+    expect(screen.getByTestId('agent-user-message-actions-u2')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('agent-chat-timeline'))
+    expect(screen.queryByTestId('agent-user-message-actions-u2')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('第一句'))
+    fireEvent.click(screen.getByText('第一句'))
+    expect(screen.queryByTestId('agent-user-message-actions-u1')).not.toBeInTheDocument()
+    expect(view.onPlanTruncate).not.toHaveBeenCalled()
+  })
+
+  it('拖动选择文字不弹出消息操作', () => {
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      toString: () => '第一句',
+    } as unknown as Selection)
+    renderView({chat: chatState([{id: 'u1', kind: 'user', text: '第一句'}])})
+    fireEvent.click(screen.getByText('第一句'))
+    expect(screen.queryByTestId('agent-user-message-actions-u1')).not.toBeInTheDocument()
+  })
+
+  it('精简样式支持点击用户消息显示操作', () => {
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([{id: 'u1', kind: 'user', text: '精简消息'}]),
+    })
+    fireEvent.click(screen.getByText('精简消息'))
+    expect(screen.getByTestId('agent-user-message-actions-u1')).toBeInTheDocument()
+  })
+
+  it('启动中、已退出和只读会话不显示操作按钮', () => {
+    for (const overrides of [
+      {state: 'starting' as const},
+      {state: 'exited' as const},
+      {state: 'idle' as const, readOnly: true},
+    ]) {
+      const view = renderView({
+        session: session(overrides),
+        chat: chatState([{id: 'u1', kind: 'user', text: '不可操作消息'}]),
+      })
+      fireEvent.click(screen.getByText('不可操作消息'))
+      expect(screen.queryByTestId('agent-user-message-actions-u1')).not.toBeInTheDocument()
+      view.unmount()
+    }
+  })
+
+  it('编辑最后一条用户消息原地修改并保存重发，保留原附件', async () => {
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onResendEditedMessage = vi.fn().mockResolvedValue(true)
+    renderView({
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '第一句'},
+        {id: 'a1', kind: 'assistant', text: '回复'},
+        {
+          id: 'u2', kind: 'user', text: '第二句', nativeRef: 'native-u2',
+          attachments: [{id: 'img1', name: '图.png', path: '/tmp/图.png', kind: 'image', size: 10, previewDataUrl: 'data:image/png;base64,abc', copied: true}],
+        },
+      ]),
+      onPlanTruncate,
+      onTruncateMessage,
+      onResendEditedMessage,
+    })
+    fireEvent.click(screen.getByText('第二句'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    const editor = screen.getByLabelText('编辑用户消息') as HTMLTextAreaElement
+    expect(editor).toHaveValue('第二句')
+    expect(screen.getByAltText('图.png')).toBeInTheDocument()
+    fireEvent.change(editor, {target: {value: '第二句修改'}})
+
+    fireEvent.keyDown(editor, {key: 'Enter', code: 'Enter'})
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+    fireEvent.keyDown(editor, {key: 'Enter', code: 'Enter', ctrlKey: true})
+    await waitFor(() => expect(onResendEditedMessage).toHaveBeenCalled())
+    expect(onPlanTruncate).toHaveBeenCalledWith('u2')
+    expect(onTruncateMessage).toHaveBeenCalledWith('u2')
+    expect(onResendEditedMessage).toHaveBeenCalledWith(expect.objectContaining({id: 'u2'}), '第二句修改')
+    await waitFor(() => expect(screen.queryByLabelText('编辑用户消息')).not.toBeInTheDocument())
+  })
+
+  it('取消编辑不修改记录，空文本禁用保存', () => {
+    const onTruncateMessage = vi.fn()
+    renderView({
+      chat: chatState([{id: 'u1', kind: 'user', text: '原始内容'}]),
+      onTruncateMessage,
+    })
+    fireEvent.click(screen.getByText('原始内容'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    let editor = screen.getByLabelText('编辑用户消息') as HTMLTextAreaElement
+    fireEvent.change(editor, {target: {value: ''}})
+    expect(screen.getByRole('button', {name: '保存并重发'})).toBeDisabled()
+    fireEvent.change(editor, {target: {value: '修改后'}})
+    fireEvent.click(screen.getByRole('button', {name: '取消'}))
+    expect(screen.queryByLabelText('编辑用户消息')).not.toBeInTheDocument()
+    expect(screen.getByText('原始内容')).toBeInTheDocument()
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+  })
+
+  it('编辑前面的旧消息先确认并在取消时保留编辑框', async () => {
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 4, adjustedForTurnBoundary: false})
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onResendEditedMessage = vi.fn().mockResolvedValue(true)
+    renderView({
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '第一句'},
+        {id: 'a1', kind: 'assistant', text: '回复一'},
+        {id: 'u2', kind: 'user', text: '第二句'},
+        {id: 'a2', kind: 'assistant', text: '回复二'},
+      ]),
+      onPlanTruncate,
+      onTruncateMessage,
+      onResendEditedMessage,
+    })
+    fireEvent.click(screen.getByText('第一句'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    fireEvent.change(screen.getByLabelText('编辑用户消息'), {target: {value: '第一句修改'}})
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('保存并重新发送？')).toBeInTheDocument()
+    expect(within(dialog).getByText(/这条消息之后的 3 条内容/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/不会还原 Agent 已经改动的文件/)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', {name: '取消'}))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('编辑用户消息')).toHaveValue('第一句修改')
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+    const confirmDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(confirmDialog).getByRole('button', {name: '保存并重发'}))
+    await waitFor(() => expect(onResendEditedMessage).toHaveBeenCalledWith(expect.objectContaining({id: 'u1'}), '第一句修改'))
+    expect(onTruncateMessage).toHaveBeenCalledWith('u1')
+  })
+
+  it('编辑回合中追加的最后一条消息时确认框说明完整回合边界', async () => {
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 5, adjustedForTurnBoundary: true})
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    renderView({
+      chat: chatState([
+        {id: 'u1', kind: 'user', text: '回合开始'},
+        {id: 'u2', kind: 'user', text: '执行中追加', nativeRef: 'turn-1'},
+      ]),
+      onPlanTruncate,
+      onTruncateMessage,
+    })
+    fireEvent.click(screen.getByText('执行中追加'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    fireEvent.change(screen.getByLabelText('编辑用户消息'), {target: {value: '修改追加内容'}})
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText(/回合中间/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/完整回合边界/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/共影响 5 条内容/)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', {name: '取消'}))
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+    expect(onPlanTruncate).toHaveBeenCalledWith('u2')
+  })
+
+  it('删除消息先确认，执行中提示停止回复', async () => {
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 2, adjustedForTurnBoundary: false})
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    renderView({
+      session: session({state: 'working'}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '要删除的消息'}]),
+      onPlanTruncate,
+      onTruncateMessage,
+    })
+    fireEvent.click(screen.getByText('要删除的消息'))
+    fireEvent.click(screen.getByRole('button', {name: '删除消息'}))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('删除这条消息？')).toBeInTheDocument()
+    expect(within(dialog).getByText(/共 2 条内容/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/正在回复的内容也会被停止并删除/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/不会还原 Agent 已经改动的文件/)).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', {name: '取消'}))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', {name: '删除消息'}))
+    const confirmDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(confirmDialog).getByRole('button', {name: '删除'}))
+    await waitFor(() => expect(onTruncateMessage).toHaveBeenCalledWith('u1'))
+    await waitFor(() => expect(screen.queryByTestId('agent-user-message-actions-u1')).not.toBeInTheDocument())
+  })
+
+  it('重新发送失败保留编辑框并显示错误，重试不再截断', async () => {
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onResendEditedMessage = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    renderView({
+      chat: chatState([{id: 'u1', kind: 'user', text: '第二句'}]),
+      onTruncateMessage,
+      onResendEditedMessage,
+    })
+    fireEvent.click(screen.getByText('第二句'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    fireEvent.change(screen.getByLabelText('编辑用户消息'), {target: {value: '第二句修改'}})
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+    expect(await screen.findByText('发送失败，请重试发送')).toBeInTheDocument()
+    expect(onTruncateMessage).toHaveBeenCalledTimes(1)
+    expect(onResendEditedMessage).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', {name: '重试发送'}))
+    await waitFor(() => expect(onResendEditedMessage).toHaveBeenCalledTimes(2))
+    expect(onTruncateMessage).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(screen.queryByLabelText('编辑用户消息')).not.toBeInTheDocument())
+  })
+
+  it('截断后原消息消失时保留独立编辑框并支持重试', async () => {
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onResendEditedMessage = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const view = renderView({
+      chat: chatState([{id: 'u1', kind: 'user', text: '会被截断的消息'}]),
+      onTruncateMessage,
+      onResendEditedMessage,
+    })
+    fireEvent.click(screen.getByText('会被截断的消息'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    fireEvent.change(screen.getByLabelText('编辑用户消息'), {target: {value: '修改后的内容'}})
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+    expect(await screen.findByText('发送失败，请重试发送')).toBeInTheDocument()
+
+    view.rerender(cloneElement(view.element, {chat: chatState([])}))
+    expect(screen.getByTestId('agent-message-editor-standalone')).toBeInTheDocument()
+    expect(screen.getByLabelText('编辑用户消息')).toHaveValue('修改后的内容')
+    fireEvent.click(screen.getByRole('button', {name: '重试发送'}))
+    await waitFor(() => expect(onResendEditedMessage).toHaveBeenCalledTimes(2))
+    expect(onTruncateMessage).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(screen.queryByTestId('agent-message-editor-standalone')).not.toBeInTheDocument())
+  })
+
+  it('已发送图片附件显示缩略图并可放大查看，非图片显示文件名', () => {
+    renderView({
+      chat: chatState([{
+        id: 'u1', kind: 'user', text: '带附件消息',
+        attachments: [
+          {id: 'img1', name: '截图.png', path: '/tmp/截图.png', kind: 'image', size: 10, previewDataUrl: 'data:image/png;base64,abc', copied: true},
+          {id: 'img2', name: '大图.png', path: '/tmp/大图.png', kind: 'image', size: 1000, copied: true},
+          {id: 'file1', name: '说明.txt', path: '/tmp/说明.txt', kind: 'text', size: 10, copied: true},
+        ],
+      }]),
+    })
+    expect(screen.getByAltText('截图.png')).toHaveAttribute('src', 'data:image/png;base64,abc')
+    expect(screen.queryByAltText('大图.png')).not.toBeInTheDocument()
+    expect(screen.getByText('大图.png')).toBeInTheDocument()
+    expect(screen.getByText('说明.txt')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', {name: '放大查看图片 截图.png'}))
+    expect(screen.getByTestId('agent-image-lightbox')).toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-image-lightbox')).getByAltText('截图.png')).toBeInTheDocument()
+    expect(screen.queryByTestId('agent-user-message-actions-u1')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByTestId('agent-image-lightbox'))
+    expect(screen.queryByTestId('agent-image-lightbox')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', {name: '放大查看图片 截图.png'}))
+    fireEvent.keyDown(window, {key: 'Escape'})
+    expect(screen.queryByTestId('agent-image-lightbox')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', {name: '放大查看图片 截图.png'}))
+    fireEvent.click(screen.getByRole('button', {name: '关闭图片预览'}))
+    expect(screen.queryByTestId('agent-image-lightbox')).not.toBeInTheDocument()
+  })
+})
+
+describe('AgentChatView 附件校验', () => {
+  it('附件不可用时保存失败且不截断会话', async () => {
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onValidateMessageAttachments = vi.fn().mockResolvedValue(false)
+    renderView({
+      chat: chatState([{
+        id: 'u1', kind: 'user', text: '带附件消息',
+        attachments: [{id: 'img1', name: '图.png', path: '/tmp/图.png', kind: 'image', size: 10, previewDataUrl: 'data:image/png;base64,abc', copied: true}],
+      }]),
+      onPlanTruncate,
+      onTruncateMessage,
+      onValidateMessageAttachments,
+    })
+    fireEvent.click(screen.getByText('带附件消息'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    fireEvent.change(screen.getByLabelText('编辑用户消息'), {target: {value: '修改后的文字'}})
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+    await waitFor(() => expect(onValidateMessageAttachments).toHaveBeenCalledWith(['img1']))
+    expect(onPlanTruncate).not.toHaveBeenCalled()
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('编辑用户消息')).toHaveValue('修改后的文字')
+  })
+})
+
+describe('AgentChatView 悬浮消息操作', () => {
+  it('消息操作和编辑操作使用悬浮图标', () => {
+    renderView({chat: chatState([{id: 'u1', kind: 'user', text: '悬浮操作消息'}])})
+    fireEvent.click(screen.getByText('悬浮操作消息'))
+    const actions = screen.getByTestId('agent-user-message-actions-u1')
+    expect(actions.className).toContain('absolute')
+    expect(screen.getByRole('button', {name: '编辑消息'}).textContent).toBe('')
+    expect(screen.getByRole('button', {name: '删除消息'}).textContent).toBe('')
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    const editorActions = screen.getByTestId('agent-user-message-editor-actions')
+    expect(editorActions.className).toContain('absolute')
+    expect(screen.getByRole('button', {name: '取消'}).textContent).toBe('')
+    expect(screen.getByRole('button', {name: '保存并重发'}).textContent).toBe('')
+  })
+})
+
+describe('AgentChatView 模型请求重试提示', () => {
+  it('显示模型请求失败和重试次数', () => {
+    const view = renderView({
+      chat: {...chatState([{id: 'u1', kind: 'user', text: '你好'}]), requestError: {message: '502 upstream_error', attempt: 2, maxRetries: 9, retrying: true}},
+    })
+    const banner = screen.getByTestId('agent-request-error')
+    expect(banner).toHaveTextContent('模型请求失败，正在重试（2/9）：502 upstream_error')
+    view.rerender(cloneElement(view.element, {chat: chatState([{id: 'u1', kind: 'user', text: '你好'}])}))
+    expect(screen.queryByTestId('agent-request-error')).not.toBeInTheDocument()
+  })
+
+  it('非重试失败显示模型请求失败提示', () => {
+    renderView({
+      chat: {...chatState(), requestError: {message: '认证失败', retrying: false}},
+    })
+    expect(screen.getByTestId('agent-request-error')).toHaveTextContent('模型请求失败：认证失败')
   })
 })

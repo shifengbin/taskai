@@ -233,3 +233,43 @@ describe('agent message queue', () => {
     expect(queuedMessageToSteer({state: 'working', status: 'working'}, [])).toBeUndefined()
   })
 })
+
+describe('agent chat user message event', () => {
+  it('保留图片附件预览和原生定位标识', () => {
+    const initial = applyAgentEvent(createAgentChatState(), event('user.message', {
+      messageId: 'user-1',
+      text: '看图',
+      nativeRef: 'native-1',
+      attachments: [{id: 'img1', name: '图.png', kind: 'image', size: 10, previewDataUrl: 'data:image/png;base64,abc'}],
+    }))
+    const item = initial.items[0]
+    expect(item.nativeRef).toBe('native-1')
+    expect(item.attachments?.[0]).toMatchObject({id: 'img1', kind: 'image', previewDataUrl: 'data:image/png;base64,abc'})
+
+    const replay = applyAgentEvent(initial, event('user.message', {
+      messageId: 'user-1',
+      text: '看图',
+      attachments: [{id: 'img1', name: '图.png', kind: 'image', size: 10}],
+    }))
+    expect(replay.items[0].nativeRef).toBe('native-1')
+    expect(replay.items[0].attachments?.[0].previewDataUrl).toBe('data:image/png;base64,abc')
+  })
+})
+
+describe('模型请求失败重试状态', () => {
+  it('记录模型请求失败重试状态并在恢复输出后清除', () => {
+    const retrying = applyAgentEvent(createAgentChatState(), event('request.error', {
+      message: '502 upstream_error', attempt: 2, maxRetries: 9, retrying: true,
+    }))
+    expect(retrying.requestError).toEqual({message: '502 upstream_error', attempt: 2, maxRetries: 9, retrying: true})
+
+    const recovered = applyAgentEvent(retrying, event('message.delta', {itemId: 'm1', text: '好的'}))
+    expect(recovered.requestError).toBeUndefined()
+    expect(recovered.items[0].text).toBe('好的')
+
+    const beforeTurnEnd = applyAgentEvent(createAgentChatState(), event('request.error', {message: '失败', retrying: false}))
+    expect(beforeTurnEnd.requestError?.message).toBe('失败')
+    const ended = applyAgentEvent(beforeTurnEnd, event('turn.completed', {status: 'failed'}))
+    expect(ended.requestError).toBeUndefined()
+  })
+})

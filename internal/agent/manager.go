@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -162,6 +163,7 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 		allowedTools:        make(map[string]bool),
 		questionToolUses:    make(map[string]bool),
 		pendingSteerUUIDs:   make(map[string]bool),
+		messageLocators:     make(map[string]messageLocator),
 		attachments:         make(map[string]Attachment),
 	}
 	attachmentDir, err := os.MkdirTemp("", "taskai-agent-"+session.ID+"-")
@@ -490,16 +492,16 @@ func (manager *Manager) remove(sessionID string) {
 }
 
 type Session struct {
-	ID        string
-	TaskID    string
-	owner     string
-	Agent     string
-	Directory string
-	Command   string
-	Mode      settings.AgentChatPermissionMode
-	publish   func(Event)
-	resumeRef string
-	forkRef   string
+	ID              string
+	TaskID          string
+	owner           string
+	Agent           string
+	Directory       string
+	Command         string
+	Mode            settings.AgentChatPermissionMode
+	publish         func(Event)
+	resumeRef       string
+	forkRef         string
 	replayMu        sync.Mutex
 	replayEvents    []Event
 	replayBytes     int
@@ -532,6 +534,7 @@ type Session struct {
 	models               []ModelInfo
 	working              bool
 	closed               bool
+	restarting           bool
 	closeReason          string
 	currentTurnID        string
 	currentMessageID     string
@@ -544,9 +547,11 @@ type Session struct {
 	questionToolUses     map[string]bool
 	pendingSteers        int
 	pendingSteerUUIDs    map[string]bool
+	messageLocators      map[string]messageLocator
 	interruptRequested   bool
 
 	codexSideMu sync.Mutex
+	truncateMu  sync.Mutex
 	writeMu     sync.Mutex
 	process     *process
 	done        chan struct{}
@@ -554,8 +559,9 @@ type Session struct {
 	pendingRPC  map[string]chan rpcResponse
 	nextRPCID   int64
 
-	attachmentDir string
-	attachments   map[string]Attachment
+	attachmentDir  string
+	contextModeDir string
+	attachments    map[string]Attachment
 }
 
 // pendingEffortChange 记录一次等待 Claude 控制响应确认的思考等级调整。
@@ -563,6 +569,12 @@ type pendingEffortChange struct {
 	previous string
 	next     string
 	handled  bool
+}
+
+// messageLocator 记录前端消息标识对应的代理原生定位标识及是否属于执行中追加消息。
+type messageLocator struct {
+	nativeRef string
+	midTurn   bool
 }
 
 type pendingApproval struct {
@@ -712,14 +724,23 @@ func (session *Session) waitProcess() {
 	exitCode := session.process.cmd.ProcessState.ExitCode()
 
 	session.mu.Lock()
-	session.state = StateExited
 	session.working = false
-	session.closed = true
+	restarting := session.restarting
+	if restarting {
+		session.state = StateStarting
+		session.currentTurnID = ""
+	} else {
+		session.state = StateExited
+		session.closed = true
+	}
 	reason := session.closeReason
 	stderr := append([]string(nil), session.stderrLines...)
 	session.mu.Unlock()
 
 	close(session.done)
+	if restarting {
+		return
+	}
 	exit := ExitedEventData{ExitCode: &exitCode, Reason: reason}
 	session.emit(EventExited, exit)
 	if reason == "" && (waitErr != nil || exitCode != 0) {
@@ -816,19 +837,106 @@ func (session *Session) emitUserMessage(parts []InputPart) {
 		messageID = "user-" + randomHex(8)
 	}
 	var attachments []UserMessageAttachment
-	if len(attachmentIDs) > 0 {
-		session.mu.Lock()
-		for _, attachmentID := range attachmentIDs {
-			if attachment, found := session.attachments[attachmentID]; found {
-				attachments = append(attachments, UserMessageAttachment{
-					ID: attachment.ID, Name: attachment.Name, Kind: attachment.Kind, Size: attachment.Size,
-				})
+	nativeRef := ""
+	session.mu.Lock()
+	nativeRef = session.messageLocators[messageID].nativeRef
+	for _, attachmentID := range attachmentIDs {
+		if attachment, found := session.attachments[attachmentID]; found {
+			item := UserMessageAttachment{
+				ID: attachment.ID, Name: attachment.Name, Kind: attachment.Kind, Size: attachment.Size,
 			}
+			if attachment.Kind == AttachmentKindImage && attachment.PreviewDataURL != "" {
+				item.PreviewDataURL = attachment.PreviewDataURL
+			}
+			attachments = append(attachments, item)
 		}
-		session.mu.Unlock()
 	}
-	payload := UserMessageData{MessageID: messageID, Text: strings.Join(texts, "\n"), Attachments: attachments}
+	session.mu.Unlock()
+	payload := UserMessageData{MessageID: messageID, Text: strings.Join(texts, "\n"), Attachments: attachments, NativeRef: nativeRef}
 	session.emit(EventUserMessage, payload)
+}
+
+// ensureContextModeDir 为第三方插件准备会话独立的临时数据目录。
+func (session *Session) ensureContextModeDir() error {
+	if session.attachmentDir == "" {
+		return nil
+	}
+	directory := filepath.Join(session.attachmentDir, "context-mode")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("创建插件临时目录失败: %w", err)
+	}
+	session.mu.Lock()
+	session.contextModeDir = directory
+	session.mu.Unlock()
+	return nil
+}
+
+// resetContextModeDir 在截断会话后清空插件临时数据，避免旧消息被外部索引重新读取。
+func (session *Session) resetContextModeDir() error {
+	session.mu.Lock()
+	directory := session.contextModeDir
+	session.mu.Unlock()
+	if directory == "" && session.attachmentDir != "" {
+		directory = filepath.Join(session.attachmentDir, "context-mode")
+	}
+	if directory == "" {
+		return nil
+	}
+	if err := os.RemoveAll(directory); err != nil {
+		return fmt.Errorf("清理插件临时目录失败: %w", err)
+	}
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("重建插件临时目录失败: %w", err)
+	}
+	session.mu.Lock()
+	session.contextModeDir = directory
+	session.mu.Unlock()
+	return nil
+}
+
+// agentProcessEnvironment 返回代理进程需要的环境变量。
+func (session *Session) agentProcessEnvironment() []string {
+	session.mu.Lock()
+	contextModeDir := session.contextModeDir
+	session.mu.Unlock()
+	environment := []string{"TASKAI_TASK_ID=" + session.TaskID}
+	if contextModeDir != "" {
+		environment = append(environment, "CONTEXT_MODE_DATA_DIR="+contextModeDir)
+	}
+	return environment
+}
+
+// inputMessageID 返回输入片段中携带的前端消息标识。
+func inputMessageID(parts []InputPart) string {
+	for _, part := range parts {
+		if value := strings.TrimSpace(part.MessageID); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// recordMessageLocator 记录前端消息标识到代理原生定位标识的映射。
+func (session *Session) recordMessageLocator(parts []InputPart, nativeRef string, midTurn bool) {
+	messageID := inputMessageID(parts)
+	nativeRef = strings.TrimSpace(nativeRef)
+	if messageID == "" || nativeRef == "" {
+		return
+	}
+	session.mu.Lock()
+	if session.messageLocators == nil {
+		session.messageLocators = make(map[string]messageLocator)
+	}
+	session.messageLocators[messageID] = messageLocator{nativeRef: nativeRef, midTurn: midTurn}
+	session.mu.Unlock()
+}
+
+// messageLocator 返回消息对应的代理原生定位信息。
+func (session *Session) messageLocator(messageID string) (string, bool) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	locator := session.messageLocators[strings.TrimSpace(messageID)]
+	return locator.nativeRef, locator.midTurn
 }
 
 func (session *Session) Interrupt() error {
@@ -1216,7 +1324,7 @@ func suppressesResumedEvent(eventType string) bool {
 	switch eventType {
 	case EventMessageDelta, EventMessageCompleted, EventReasoningDelta, EventReasoningComplete,
 		EventToolStarted, EventToolUpdated, EventToolCompleted, EventTurnStarted, EventTurnCompleted,
-		EventApprovalRequested, EventQuestionRequested, EventError:
+		EventApprovalRequested, EventQuestionRequested, EventError, EventRequestError:
 		return true
 	default:
 		return false

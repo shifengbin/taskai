@@ -1,10 +1,11 @@
 import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
+import {createPortal} from 'react-dom'
 import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, ListPlus, MessageSquarePlus, Paperclip, Puzzle, Send, Sparkles, Square, TextCursorInput, X} from 'lucide-react'
+import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, Image as ImageIcon, ListPlus, MessageSquarePlus, Paperclip, Pencil, Puzzle, RotateCcw, Send, Sparkles, Square, TextCursorInput, Trash2, X} from 'lucide-react'
 import {copyTextToClipboard, openExternalURL, readTextFromClipboard, subscribeFilePathDrop} from '../platform'
 
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, QueuedAgentMessage} from '../agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentRequestError, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, AgentTruncatePlan, QueuedAgentMessage} from '../agent-chat'
 import {agentModelEffortLevels} from '../agent-chat'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {AgentSelectionActions} from './AgentSelectionActions'
@@ -37,6 +38,31 @@ import {
 } from './ui'
 
 const HISTORY_LOAD_THRESHOLD = 80
+
+type UserMessageEditState = {
+  message: AgentChatItem
+  text: string
+  submitting: boolean
+  truncated: boolean
+  error?: string
+}
+
+type UserMessageConfirmAction = {
+  action: 'edit' | 'delete'
+  message: AgentChatItem
+  plan: AgentTruncatePlan
+  editText?: string
+}
+
+type UserMessageHandlers = {
+  onSelect(item: AgentChatItem): void
+  onEdit(item: AgentChatItem): void
+  onDelete(item: AgentChatItem): void
+  onOpenImage(attachment: AgentAttachment): void
+  onEditTextChange(text: string): void
+  onCancelEdit(): void
+  onSubmitEdit(): void
+}
 
 export interface AgentChatViewProps {
   session: AgentSessionRecord
@@ -74,6 +100,10 @@ export interface AgentChatViewProps {
   onCheckAttachmentPaths(paths: string[]): Promise<AgentAttachmentPathCheck[]>
   onClearChat(): void
   onRetryLastMessage(): void
+  onPlanTruncate?(messageID: string): Promise<AgentTruncatePlan | undefined>
+  onTruncateMessage?(messageID: string): Promise<boolean>
+  onValidateMessageAttachments?(attachmentIDs: string[]): Promise<boolean>
+  onResendEditedMessage?(message: AgentChatItem, text: string): Promise<boolean>
   notes?: TerminalNote[]
   noteTemplate?: TerminalNoteTemplate
   clearNotesAfterAction?: boolean
@@ -128,6 +158,10 @@ function AgentChatViewImpl({
   onCheckAttachmentPaths,
   onClearChat,
   onRetryLastMessage,
+  onPlanTruncate = async () => undefined,
+  onTruncateMessage = async () => false,
+  onValidateMessageAttachments = async () => true,
+  onResendEditedMessage = async () => false,
   notes = [],
   noteTemplate = defaultTerminalNoteTemplate,
   clearNotesAfterAction = true,
@@ -159,6 +193,11 @@ function AgentChatViewImpl({
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
   const [quotedSelection, setQuotedSelection] = useState<string>()
+  const [actionMessageID, setActionMessageID] = useState<string>()
+  const [editingMessage, setEditingMessage] = useState<UserMessageEditState>()
+  const [confirmMessageAction, setConfirmMessageAction] = useState<UserMessageConfirmAction>()
+  const [actionLoadingID, setActionLoadingID] = useState<string>()
+  const [zoomedImage, setZoomedImage] = useState<{src: string; name: string}>()
   const [activityDurations, setActivityDurations] = useState<Record<string, number>>({})
   const activityStartsRef = useRef<Map<string, number>>(new Map())
   const pendingTurnStartRef = useRef<number>()
@@ -171,10 +210,26 @@ function AgentChatViewImpl({
   // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
   const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRetryLastMessage})
   chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRetryLastMessage}
+  const userMessageHandlersRef = useRef<UserMessageHandlers>({
+    onSelect: () => {},
+    onEdit: () => {},
+    onDelete: () => {},
+    onOpenImage: () => {},
+    onEditTextChange: () => {},
+    onCancelEdit: () => {},
+    onSubmitEdit: () => {},
+  })
   const chatItemHandlers = useMemo(() => ({
     onRespondApproval: (requestId: string, decision: string) => chatHandlersRef.current.onRespondApproval(requestId, decision),
     onAnswerQuestion: (requestId: string, answers: AgentQuestionAnswer[]) => chatHandlersRef.current.onAnswerQuestion(requestId, answers),
     onRetryLastMessage: () => chatHandlersRef.current.onRetryLastMessage(),
+    onSelectUserMessage: (item: AgentChatItem) => userMessageHandlersRef.current.onSelect(item),
+    onEditUserMessage: (item: AgentChatItem) => userMessageHandlersRef.current.onEdit(item),
+    onDeleteUserMessage: (item: AgentChatItem) => userMessageHandlersRef.current.onDelete(item),
+    onOpenImage: (attachment: AgentAttachment) => userMessageHandlersRef.current.onOpenImage(attachment),
+    onEditTextChange: (text: string) => userMessageHandlersRef.current.onEditTextChange(text),
+    onCancelEdit: () => userMessageHandlersRef.current.onCancelEdit(),
+    onSubmitEdit: () => userMessageHandlersRef.current.onSubmitEdit(),
   }), [])
 
   // 内容变化时在布局阶段同步跟随底部，避免旧滚动位置在高度增长后被误判成“用户向上滚动”。
@@ -476,6 +531,212 @@ function AgentChatViewImpl({
     }
   }, [session.readOnly, session.state])
 
+  useEffect(() => {
+    setActionMessageID(undefined)
+    setEditingMessage(undefined)
+    setConfirmMessageAction(undefined)
+    setActionLoadingID(undefined)
+    setZoomedImage(undefined)
+  }, [session.id])
+
+  useEffect(() => {
+    if (!zoomedImage) {
+      return
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setZoomedImage(undefined)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [zoomedImage])
+
+  const editableSession = !session.readOnly && (session.state === 'idle' || session.state === 'working')
+  const lastUserMessageID = useMemo(() => {
+    for (let index = chat.items.length - 1; index >= 0; index -= 1) {
+      if (chat.items[index].kind === 'user') {
+        return chat.items[index].id
+      }
+    }
+    return undefined
+  }, [chat.items])
+
+  const selectUserMessage = (item: AgentChatItem) => {
+    if (!editableSession || editingMessage) {
+      return
+    }
+    const selection = window.getSelection()
+    if (selection && !selection.isCollapsed && selection.toString().trim()) {
+      return
+    }
+    setActionMessageID((current) => current === item.id ? undefined : item.id)
+  }
+
+  const startEditUserMessage = (item: AgentChatItem) => {
+    if (!editableSession || editingMessage) {
+      return
+    }
+    setActionMessageID(undefined)
+    setEditingMessage({message: item, text: item.text ?? '', submitting: false, truncated: false})
+  }
+
+  const changeEditText = (text: string) => {
+    setEditingMessage((current) => current ? {...current, text, error: undefined} : current)
+  }
+
+  const cancelEditUserMessage = () => {
+    if (!editingMessage || editingMessage.submitting) {
+      return
+    }
+    setEditingMessage(undefined)
+  }
+
+  const resendEditedMessage = async (message: AgentChatItem, text: string) => {
+    setEditingMessage((current) => current && current.message.id === message.id ? {...current, submitting: true, error: undefined} : current)
+    const sent = await onResendEditedMessage(message, text)
+    if (sent) {
+      setEditingMessage((current) => current && current.message.id === message.id ? undefined : current)
+      return
+    }
+    setEditingMessage((current) => current && current.message.id === message.id ? {...current, submitting: false, error: '发送失败，请重试发送'} : current)
+  }
+
+  const truncateAndResendEditedMessage = async (message: AgentChatItem, text: string) => {
+    setEditingMessage((current) => current && current.message.id === message.id ? {...current, text, submitting: true, truncated: false, error: undefined} : current)
+    const truncated = await onTruncateMessage(userMessageTargetID(message))
+    if (!truncated) {
+      setEditingMessage((current) => current && current.message.id === message.id ? {...current, submitting: false} : current)
+      return
+    }
+    setEditingMessage((current) => current && current.message.id === message.id ? {...current, truncated: true, submitting: true, error: undefined} : current)
+    const sent = await onResendEditedMessage(message, text)
+    if (sent) {
+      setEditingMessage((current) => current && current.message.id === message.id ? undefined : current)
+    } else {
+      setEditingMessage((current) => current && current.message.id === message.id ? {...current, submitting: false, error: '发送失败，请重试发送'} : current)
+    }
+  }
+
+  const submitEditUserMessage = () => {
+    if (!editingMessage || editingMessage.submitting) {
+      return
+    }
+    const text = editingMessage.text.trim()
+    if (!text) {
+      return
+    }
+    const current = editingMessage
+    if (current.truncated) {
+      void resendEditedMessage(current.message, text)
+      return
+    }
+    setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: true, error: undefined} : item)
+    void (async () => {
+      const attachmentIDs = (current.message.attachments ?? []).map((attachment) => attachment.id).filter(Boolean)
+      if (attachmentIDs.length > 0) {
+        let valid = false
+        try {
+          valid = await onValidateMessageAttachments(attachmentIDs)
+        } catch {
+          valid = false
+        }
+        if (!valid) {
+          setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: false} : item)
+          return
+        }
+      }
+      let plan: AgentTruncatePlan | undefined
+      try {
+        plan = await onPlanTruncate(userMessageTargetID(current.message))
+      } catch {
+        plan = undefined
+      }
+      if (!plan) {
+        setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: false} : item)
+        return
+      }
+      if (current.message.id !== lastUserMessageID || plan.adjustedForTurnBoundary) {
+        setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: false} : item)
+        setConfirmMessageAction({action: 'edit', message: current.message, plan, editText: text})
+        return
+      }
+      await truncateAndResendEditedMessage(current.message, text)
+    })()
+  }
+
+  const deleteUserMessage = (item: AgentChatItem) => {
+    if (!editableSession || actionLoadingID) {
+      return
+    }
+    setActionLoadingID(item.id)
+    void (async () => {
+      let plan: AgentTruncatePlan | undefined
+      try {
+        plan = await onPlanTruncate(userMessageTargetID(item))
+      } catch {
+        plan = undefined
+      }
+      setActionLoadingID(undefined)
+      if (!plan) {
+        return
+      }
+      setConfirmMessageAction({action: 'delete', message: item, plan})
+    })()
+  }
+
+  const executeDeleteUserMessage = async (item: AgentChatItem) => {
+    setConfirmMessageAction(undefined)
+    setActionLoadingID(item.id)
+    const success = await onTruncateMessage(userMessageTargetID(item))
+    setActionLoadingID(undefined)
+    if (success) {
+      setActionMessageID(undefined)
+      setEditingMessage((current) => current && current.message.id === item.id ? undefined : current)
+    }
+  }
+
+  const confirmUserMessageAction = () => {
+    const pending = confirmMessageAction
+    if (!pending) {
+      return
+    }
+    if (pending.action === 'delete') {
+      void executeDeleteUserMessage(pending.message)
+      return
+    }
+    const text = (pending.editText ?? editingMessage?.text ?? '').trim()
+    setConfirmMessageAction(undefined)
+    if (!text) {
+      return
+    }
+    void truncateAndResendEditedMessage(pending.message, text)
+  }
+
+  const confirmLaterCount = confirmMessageAction
+    ? Math.max(0, chat.items.length - chat.items.findIndex((item) => item.id === confirmMessageAction.message.id) - 1)
+    : 0
+  const confirmBoundaryNote = confirmMessageAction?.plan.adjustedForTurnBoundary
+    ? `这条消息位于执行中的回合中间，实际会从完整回合边界开始删除${confirmMessageAction.plan.deleteCount > 0 ? `（共影响 ${confirmMessageAction.plan.deleteCount} 条内容）` : '，同一回合中更早的内容也会一起删除'}。`
+    : ''
+  const confirmWorkingNote = session.state === 'working' ? '正在回复的内容也会被停止并删除。' : ''
+  const confirmFileNote = '此操作只修改对话记录，不会还原 Agent 已经改动的文件。'
+
+  userMessageHandlersRef.current = {
+    onSelect: selectUserMessage,
+    onEdit: startEditUserMessage,
+    onDelete: deleteUserMessage,
+    onOpenImage: (attachment) => {
+      if (attachment.previewDataUrl) {
+        setZoomedImage({src: attachment.previewDataUrl, name: attachment.name})
+      }
+    },
+    onEditTextChange: changeEditText,
+    onCancelEdit: cancelEditUserMessage,
+    onSubmitEdit: submitEditUserMessage,
+  }
+
   return (
     <div
       className="taskai-agent-chat relative h-full min-h-0 min-w-0 overflow-hidden bg-snap-surface text-snap-ink"
@@ -646,6 +907,7 @@ function AgentChatViewImpl({
         ref={scrollRef}
         onScroll={handleScroll}
         onWheel={handleWheel}
+        onClick={() => setActionMessageID(undefined)}
         onMouseDown={() => {
           if (displayStyle === 'detailed') {
             setSelectionNote(undefined)
@@ -688,6 +950,7 @@ function AgentChatViewImpl({
             if (entry.kind === 'tool-group') {
               return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
             }
+            const isEditingItem = editingMessage?.message.id === entry.item.id
             return <ChatItemView
               key={entry.key}
               item={entry.item}
@@ -695,8 +958,38 @@ function AgentChatViewImpl({
               onRespondApproval={chatItemHandlers.onRespondApproval}
               onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
               onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
+              editableSession={editableSession}
+              selectedUserMessageID={actionMessageID}
+              actionPending={actionLoadingID === entry.item.id}
+              editingText={isEditingItem ? editingMessage?.text : undefined}
+              editSubmitting={isEditingItem ? editingMessage?.submitting : undefined}
+              editTruncated={isEditingItem ? editingMessage?.truncated : undefined}
+              editError={isEditingItem ? editingMessage?.error : undefined}
+              onSelectUserMessage={chatItemHandlers.onSelectUserMessage}
+              onEditUserMessage={chatItemHandlers.onEditUserMessage}
+              onDeleteUserMessage={chatItemHandlers.onDeleteUserMessage}
+              onOpenImage={chatItemHandlers.onOpenImage}
+              onEditTextChange={chatItemHandlers.onEditTextChange}
+              onCancelEdit={chatItemHandlers.onCancelEdit}
+              onSubmitEdit={chatItemHandlers.onSubmitEdit}
             />
           })}
+          {editingMessage && !chat.items.some((item) => item.id === editingMessage.message.id) && (
+            <div className="flex justify-end" data-testid="agent-message-editor-standalone">
+              <UserMessageEditor
+                displayStyle={displayStyle}
+                text={editingMessage.text}
+                attachments={editingMessage.message.attachments ?? []}
+                submitting={editingMessage.submitting}
+                truncated={editingMessage.truncated}
+                error={editingMessage.error}
+                onChange={chatItemHandlers.onEditTextChange}
+                onCancel={chatItemHandlers.onCancelEdit}
+                onSubmit={chatItemHandlers.onSubmitEdit}
+                onOpenImage={chatItemHandlers.onOpenImage}
+              />
+            </div>
+          )}
           {showPendingThinking && <CompactAgentActivity key="pending-thinking" steps={[]} live avatarSeed={agentAvatarSeed}/>}
         </div>
         {showJump && (
@@ -797,6 +1090,18 @@ function AgentChatViewImpl({
         </div>
       )}
 
+      {chat.requestError && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="agent-request-error"
+          className="flex min-w-0 shrink-0 items-start gap-2 border-t border-snap-error/30 bg-snap-error/5 px-4 py-2 text-xs text-snap-error"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0"/>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{agentRequestErrorText(chat.requestError)}</span>
+        </div>
+      )}
+
       <AgentComposer
         apiRef={composerRef}
         visible={visible}
@@ -874,6 +1179,45 @@ function AgentChatViewImpl({
           </SnapDialogFooter>
         </SnapDialogContent>
       </SnapDialog>
+
+      <SnapDialog open={Boolean(confirmMessageAction)} onOpenChange={(open) => { if (!open) setConfirmMessageAction(undefined) }}>
+        <SnapDialogContent className="max-w-md">
+          <SnapDialogHeader>
+            <SnapDialogTitle>{confirmMessageAction?.action === 'delete' ? '删除这条消息？' : '保存并重新发送？'}</SnapDialogTitle>
+            <SnapDialogDescription>
+              {confirmMessageAction?.action === 'delete'
+                ? `将删除这条消息及之后的所有内容${confirmMessageAction?.plan.deleteCount && confirmMessageAction.plan.deleteCount > 0 ? `（共 ${confirmMessageAction.plan.deleteCount} 条内容）` : ''}，此操作无法撤销。`
+                : confirmLaterCount > 0
+                  ? `保存后将删除这条消息之后的 ${confirmLaterCount} 条内容（这条消息会被修改后的内容替换）。`
+                  : '保存后将重新发送修改后的这条消息，并截断之后的内容。'}
+              {' '}{confirmBoundaryNote}{confirmWorkingNote}{confirmFileNote}
+            </SnapDialogDescription>
+          </SnapDialogHeader>
+          <SnapDialogFooter>
+            <SnapButton variant="secondary" onClick={() => setConfirmMessageAction(undefined)}>取消</SnapButton>
+            <SnapButton variant={confirmMessageAction?.action === 'delete' ? 'danger' : 'primary'} onClick={confirmUserMessageAction}>
+              {confirmMessageAction?.action === 'delete' ? '删除' : '保存并重发'}
+            </SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
+
+      {zoomedImage && createPortal(
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片预览"
+          data-testid="agent-image-lightbox"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4"
+          onClick={(event) => { if (event.target === event.currentTarget) setZoomedImage(undefined) }}
+        >
+          <button type="button" aria-label="关闭图片预览" title="关闭" className="absolute right-4 top-4 flex h-9 w-9 items-center justify-center rounded-full bg-snap-surface text-snap-ink shadow-snap" onClick={() => setZoomedImage(undefined)}>
+            <X className="h-4 w-4"/>
+          </button>
+          <img src={zoomedImage.src} alt={zoomedImage.name} className="max-h-[90vh] max-w-[90vw] rounded object-contain shadow-2xl"/>
+        </div>,
+        document.body,
+      )}
       </div>
       </div>
     </div>
@@ -1616,27 +1960,81 @@ function ChatItemViewComponent({
   onRespondApproval,
   onAnswerQuestion,
   onRetryLastMessage,
+  editableSession = false,
+  selectedUserMessageID,
+  actionPending = false,
+  editingText,
+  editSubmitting = false,
+  editTruncated = false,
+  editError,
+  onSelectUserMessage,
+  onEditUserMessage,
+  onDeleteUserMessage,
+  onOpenImage,
+  onEditTextChange,
+  onCancelEdit,
+  onSubmitEdit,
 }: {
   item: AgentChatItem
   displayStyle: AgentChatDisplayStyle
   onRespondApproval(requestId: string, decision: string): void
   onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
   onRetryLastMessage(): void
+  editableSession?: boolean
+  selectedUserMessageID?: string
+  actionPending?: boolean
+  editingText?: string
+  editSubmitting?: boolean
+  editTruncated?: boolean
+  editError?: string
+  onSelectUserMessage?(item: AgentChatItem): void
+  onEditUserMessage?(item: AgentChatItem): void
+  onDeleteUserMessage?(item: AgentChatItem): void
+  onOpenImage?(attachment: AgentAttachment): void
+  onEditTextChange?(text: string): void
+  onCancelEdit?(): void
+  onSubmitEdit?(): void
 }) {
   if (item.kind === 'user') {
     const notification = parseAgentSystemNotification(item.text)
     if (notification) {
       return <SystemNotificationCard notification={notification}/>
     }
+    const editing = editingText !== undefined
+    const selected = item.id === selectedUserMessageID
+    if (editing) {
+      return (
+        <div className="flex justify-end" data-testid={`agent-message-${item.id}`} data-agent-user-message={item.id}>
+          <UserMessageEditor
+            displayStyle={displayStyle}
+            text={editingText ?? ''}
+            attachments={item.attachments ?? []}
+            submitting={editSubmitting}
+            truncated={editTruncated}
+            error={editError}
+            onChange={(text) => onEditTextChange?.(text)}
+            onCancel={() => onCancelEdit?.()}
+            onSubmit={() => onSubmitEdit?.()}
+            onOpenImage={(attachment) => onOpenImage?.(attachment)}
+          />
+        </div>
+      )
+    }
     return (
-      <div className="flex justify-end" data-testid={`agent-message-${item.id}`}>
+      <div className="relative grid justify-items-end" data-testid={`agent-message-${item.id}`} data-agent-user-message={item.id}>
         <div
+          onClick={(event) => {
+            event.stopPropagation()
+            onSelectUserMessage?.(item)
+          }}
           className={cn(
             'min-w-0 max-w-[85%] px-3 py-2 text-sm text-snap-ink',
             displayStyle === 'compact'
               ? 'agent-compact-bubble agent-compact-bubble--user'
               : 'rounded-snap border-2 border-snap-outline bg-snap-surface-2',
+            selected && 'cursor-pointer',
           )}
+          data-agent-user-message-bubble={item.id}
           data-selection-message-id={displayStyle === 'compact' ? item.id : undefined}
         >
           {displayStyle === 'compact' ? (
@@ -1647,13 +2045,42 @@ function ChatItemViewComponent({
             <div className="whitespace-pre-wrap break-words">{item.text}</div>
           )}
           {item.attachments && item.attachments.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1">
-              {item.attachments.map((attachment) => (
-                <span key={attachment.id} className="rounded border border-snap-outline px-1 text-[10px] text-snap-muted">{attachment.name}</span>
-              ))}
-            </div>
+            <UserMessageAttachmentList attachments={item.attachments} displayStyle={displayStyle} onOpenImage={(attachment) => onOpenImage?.(attachment)}/>
           )}
         </div>
+        {selected && editableSession && (
+          <div
+            className="absolute right-1 top-full z-20 mt-1 flex items-center gap-1 rounded-full border border-snap-outline bg-snap-surface/95 p-1 shadow-snap"
+            data-testid={`agent-user-message-actions-${item.id}`}
+          >
+            <button
+              type="button"
+              aria-label="编辑消息"
+              title="编辑消息"
+              disabled={actionPending}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-snap-cobalt hover:bg-snap-surface-2 disabled:opacity-40"
+              onClick={(event) => {
+                event.stopPropagation()
+                onEditUserMessage?.(item)
+              }}
+            >
+              <Pencil className="h-3.5 w-3.5"/>
+            </button>
+            <button
+              type="button"
+              aria-label="删除消息"
+              title="删除消息"
+              disabled={actionPending}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-snap-error hover:bg-snap-surface-2 disabled:opacity-40"
+              onClick={(event) => {
+                event.stopPropagation()
+                onDeleteUserMessage?.(item)
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5"/>
+            </button>
+          </div>
+        )}
       </div>
     )
   }
@@ -1698,6 +2125,144 @@ function ChatItemViewComponent({
 
 // 未变化的消息条目保持原 item 引用，memo 可直接跳过渲染。
 const ChatItemView = memo(ChatItemViewComponent)
+
+/** 拼接模型请求失败/重试中的状态提示。 */
+function agentRequestErrorText(error: AgentRequestError): string {
+  const message = error.message.trim() || '未知错误'
+  if (error.retrying && error.attempt && error.maxRetries) {
+    return `模型请求失败，正在重试（${error.attempt}/${error.maxRetries}）：${message}`
+  }
+  if (error.retrying) {
+    return `模型请求失败，正在重试：${message}`
+  }
+  return `模型请求失败：${message}`
+}
+
+/** 返回调用后端截断接口时使用的时间线消息标识。 */
+function userMessageTargetID(item: AgentChatItem): string {
+  return item.id
+}
+
+/** 用户消息里的附件展示：图片显示缩略图并可点击放大，其它附件显示文件名。 */
+function UserMessageAttachmentList({attachments, onOpenImage}: {
+  attachments: AgentAttachment[]
+  displayStyle: AgentChatDisplayStyle
+  onOpenImage(attachment: AgentAttachment): void
+}) {
+  return (
+    <div className="mt-2 flex flex-wrap gap-2">
+      {attachments.map((attachment) => {
+        const isImage = attachment.kind === 'image' || Boolean(attachment.previewDataUrl?.startsWith('data:image/'))
+        return (
+          <div key={attachment.id} data-testid={`agent-message-attachment-${attachment.id}`} className="flex max-w-full items-center gap-2 rounded border border-snap-outline px-1.5 py-1 text-xs text-snap-muted">
+            {isImage && attachment.previewDataUrl ? (
+              <button
+                type="button"
+                aria-label={`放大查看图片 ${attachment.name}`}
+                title="点击放大查看"
+                className="shrink-0 overflow-hidden rounded border border-snap-outline"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onOpenImage(attachment)
+                }}
+              >
+                <img src={attachment.previewDataUrl} alt={attachment.name} className="h-14 w-14 object-cover"/>
+              </button>
+            ) : isImage ? (
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-snap-outline text-snap-muted" aria-hidden="true">
+                <ImageIcon className="h-4 w-4"/>
+              </span>
+            ) : (
+              <FileText className="h-4 w-4 shrink-0 text-snap-muted"/>
+            )}
+            <span className="max-w-[180px] truncate">{attachment.name}</span>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** 用户消息气泡原地编辑框；回车换行，Ctrl/Cmd+Enter 或按钮提交。 */
+function UserMessageEditor({
+  displayStyle,
+  text,
+  attachments,
+  submitting,
+  truncated,
+  error,
+  onChange,
+  onCancel,
+  onSubmit,
+  onOpenImage,
+}: {
+  displayStyle: AgentChatDisplayStyle
+  text: string
+  attachments: AgentAttachment[]
+  submitting: boolean
+  truncated: boolean
+  error?: string
+  onChange(text: string): void
+  onCancel(): void
+  onSubmit(): void
+  onOpenImage(attachment: AgentAttachment): void
+}) {
+  return (
+    <div
+      className={cn('relative grid min-w-0 gap-2', displayStyle === 'compact' ? 'w-full max-w-[92%]' : 'w-full max-w-[85%]')}
+      data-testid="agent-user-message-editor"
+      onClick={(event) => event.stopPropagation()}
+    >
+      <textarea
+        aria-label="编辑用户消息"
+        autoFocus
+        rows={Math.min(6, Math.max(2, text.split('\n').length))}
+        value={text}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) {
+            return
+          }
+          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+            event.preventDefault()
+            onSubmit()
+          }
+        }}
+        className="min-h-[64px] w-full resize-y rounded-snap border-2 border-snap-outline bg-snap-surface-2 px-3 py-2 pr-20 text-sm text-snap-ink outline-none focus:border-snap-cobalt"
+      />
+      <div
+        className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded-full border border-snap-outline bg-snap-surface/95 p-1 shadow-snap"
+        data-testid="agent-user-message-editor-actions"
+      >
+        <button
+          type="button"
+          aria-label="取消"
+          title="取消"
+          disabled={submitting}
+          className="flex h-7 w-7 items-center justify-center rounded-full text-snap-muted hover:bg-snap-surface-2 disabled:opacity-40"
+          onClick={onCancel}
+        >
+          <X className="h-3.5 w-3.5"/>
+        </button>
+        <button
+          type="button"
+          data-testid="agent-edit-submit"
+          aria-label={truncated ? '重试发送' : '保存并重发'}
+          title={truncated ? '重试发送' : '保存并重发'}
+          disabled={submitting || !text.trim()}
+          className="flex h-7 w-7 items-center justify-center rounded-full bg-snap-cobalt text-white disabled:opacity-40"
+          onClick={onSubmit}
+        >
+          {truncated ? <RotateCcw className="h-3.5 w-3.5"/> : <Send className="h-3.5 w-3.5"/>}
+        </button>
+      </div>
+      {attachments.length > 0 && (
+        <UserMessageAttachmentList attachments={attachments} displayStyle={displayStyle} onOpenImage={onOpenImage}/>
+      )}
+      {error && <div role="alert" data-testid="agent-edit-error" className="text-xs font-bold text-snap-error">{error}</div>}
+    </div>
+  )
+}
 
 /** openbot 风格的流光文字动画层。 */
 function ActivityShine({text}: {text: string}) {

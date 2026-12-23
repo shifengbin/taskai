@@ -93,6 +93,12 @@ export interface AgentHistoryPage {
   hasMore: boolean
 }
 
+export interface AgentTruncatePlan {
+  deleteCount: number
+  adjustedForTurnBoundary: boolean
+  deleteFromMessageId?: string
+}
+
 export interface AgentAttachmentPathCheck {
   path: string
   kind: 'file' | 'dir' | 'missing'
@@ -233,11 +239,20 @@ export interface AgentChatItem {
   decision?: string
   submitted?: boolean
   attachments?: AgentAttachment[]
+  nativeRef?: string
+}
+
+export interface AgentRequestError {
+  message: string
+  attempt?: number
+  maxRetries?: number
+  retrying?: boolean
 }
 
 export interface AgentChatState {
   items: AgentChatItem[]
   pendingApprovals: string[]
+  requestError?: AgentRequestError
   lastError?: string
 }
 
@@ -436,24 +451,37 @@ export function agentStatusDotStatus(status: AgentSessionStatus): RealtimeStatus
 export function applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
   const data = event.data ?? {}
   switch (event.type) {
+    case 'request.error':
+      return {
+        ...state,
+        requestError: {
+          message: typeof data.message === 'string' && data.message ? data.message : '模型请求失败',
+          attempt: typeof data.attempt === 'number' ? data.attempt : undefined,
+          maxRetries: typeof data.maxRetries === 'number' ? data.maxRetries : undefined,
+          retrying: data.retrying === true,
+        },
+      }
     case 'message.delta':
-      return data.text ? appendToItem(state, data.itemId, 'assistant', data.text, {streaming: true}) : state
+      return data.text ? clearRequestError(appendToItem(state, data.itemId, 'assistant', data.text, {streaming: true})) : state
     case 'message.completed':
-      return completeItem(state, data.itemId, 'assistant', data.text ?? '')
+      return clearRequestError(completeItem(state, data.itemId, 'assistant', data.text ?? ''))
     case 'reasoning.delta':
-      return data.text ? appendToItem(state, data.itemId, 'reasoning', data.text, {streaming: true}) : state
+      return data.text ? clearRequestError(appendToItem(state, data.itemId, 'reasoning', data.text, {streaming: true})) : state
     case 'reasoning.completed':
-      return completeItem(state, data.itemId, 'reasoning', data.text ?? '')
+      return clearRequestError(completeItem(state, data.itemId, 'reasoning', data.text ?? ''))
     case 'tool.started':
-      return upsertItem(state, {
+      return clearRequestError(upsertItem(state, {
         id: data.itemId, kind: 'tool', name: data.name, title: data.title,
         status: data.status ?? 'running', input: data.input, output: '',
         filePath: data.filePath, additions: data.additions, deletions: data.deletions, diff: data.diff,
-      })
+      }))
     case 'tool.updated':
-      return updateTool(state, data)
+      return clearRequestError(updateTool(state, data))
     case 'tool.completed':
-      return completeTool(state, data)
+      return clearRequestError(completeTool(state, data))
+    case 'turn.started':
+    case 'turn.completed':
+      return clearRequestError(state)
     case 'approval.requested': {
       const approval: AgentApproval = {
         requestId: data.requestId, kind: data.kind, title: data.title,
@@ -469,23 +497,33 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
     case 'user.message': {
       const messageId = typeof data.messageId === 'string' && data.messageId ? data.messageId : `user-${state.items.length}`
       const text = typeof data.text === 'string' ? data.text : ''
-      const attachments: AgentAttachment[] = Array.isArray(data.attachments)
-        ? data.attachments.map((entry: {id?: string; name?: string; kind?: string; size?: number}) => ({
-            id: String(entry?.id ?? ''),
-            name: String(entry?.name ?? ''),
-            path: '',
-            kind: String(entry?.kind ?? ''),
-            size: Number(entry?.size ?? 0),
-            copied: true,
-          }))
-        : []
       const index = state.items.findIndex((item) => item.id === messageId && item.kind === 'user')
+      const existingAttachments = index >= 0 ? state.items[index].attachments ?? [] : []
+      const attachments: AgentAttachment[] = Array.isArray(data.attachments)
+        ? data.attachments.map((entry: {id?: string; name?: string; kind?: string; size?: number; previewDataUrl?: string}, entryIndex: number) => {
+            const existing = existingAttachments.find((item) => item.id === String(entry?.id ?? '')) ?? existingAttachments[entryIndex]
+            return {
+              id: String(entry?.id ?? ''),
+              name: String(entry?.name ?? ''),
+              path: existing?.path ?? '',
+              kind: String(entry?.kind ?? ''),
+              size: Number(entry?.size ?? 0),
+              previewDataUrl: typeof entry?.previewDataUrl === 'string' && entry.previewDataUrl
+                ? entry.previewDataUrl
+                : existing?.previewDataUrl,
+              copied: existing?.copied ?? true,
+            }
+          })
+        : []
+      const nativeRef = typeof data.nativeRef === 'string' && data.nativeRef
+        ? data.nativeRef
+        : index >= 0 ? state.items[index].nativeRef : undefined
       if (index >= 0) {
         const items = state.items.slice()
-        items[index] = {...items[index], text, attachments}
+        items[index] = {...items[index], text, attachments, nativeRef}
         return {...state, items}
       }
-      return appendItem(state, {id: messageId, kind: 'user', text, attachments})
+      return appendItem(state, {id: messageId, kind: 'user', text, attachments, nativeRef})
     }
     case 'approval.resolved': {
       if (typeof data.requestId !== 'string') {
@@ -501,15 +539,15 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
     }
     case 'error': {
       const message = agentErrorMessage(event.agent, data.message ?? '代理发生错误')
-      return appendItem(state, {
+      return clearRequestError(appendItem(state, {
         id: `error-${state.items.length}`, kind: 'error', text: message,
-      }, {lastError: message})
+      }, {lastError: message}))
     }
     case 'exited':
       if (event.data?.reason === 'closed') {
         return state
       }
-      return {...state}
+      return clearRequestError({...state})
     default:
       return state
   }
@@ -517,6 +555,16 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
 
 export function appendUserMessage(state: AgentChatState, id: string, text: string, attachments: AgentAttachment[] = []): AgentChatState {
   return appendItem(state, {id, kind: 'user', text, attachments})
+}
+
+// clearRequestError 在模型恢复响应或回合结束时清除重试提示。
+function clearRequestError(state: AgentChatState): AgentChatState {
+  if (!state.requestError) {
+    return state
+  }
+  const {...rest} = state
+  delete rest.requestError
+  return rest
 }
 
 /** 组合会话历史条目与服务端事件回放，避免历史中已存在的消息、思考和工具卡重复出现。 */

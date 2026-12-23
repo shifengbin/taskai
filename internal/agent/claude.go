@@ -25,9 +25,16 @@ const (
 var claudeSideQuestionTimeout = 60 * time.Second
 
 func (session *Session) startClaude() error {
+	if err := session.ensureContextModeDir(); err != nil {
+		return err
+	}
 	session.sessionRef = newSessionRef()
 	if session.resumeRef != "" && session.forkRef == "" {
 		session.sessionRef = session.resumeRef
+	}
+	if session.resumeRef != "" {
+		// 旧会话记录可能含有延迟工具附件，恢复前清理，避免 CLI 重新生成工具新增块触发网关 502。
+		_ = sanitizeClaudeTranscriptForResume(session.Directory, session.resumeRef)
 	}
 	if title := readClaudeSessionTitle(session.Directory, session.sessionRef); title != "" {
 		session.mu.Lock()
@@ -46,7 +53,7 @@ func (session *Session) startClaude() error {
 		}
 	}
 	arguments := session.claudeArguments()
-	started, err := startAgentProcess(session.executable(), session.Directory, arguments, []string{"TASKAI_TASK_ID=" + session.TaskID})
+	started, err := startAgentProcess(session.executable(), session.Directory, arguments, session.agentProcessEnvironment())
 	if err != nil {
 		return err
 	}
@@ -94,6 +101,10 @@ func (session *Session) claudeArguments() []string {
 	} else {
 		arguments = append(arguments, "--session-id", session.sessionRef)
 	}
+	// 禁用延迟工具搜索：恢复会话时 context-mode hook 会引导模型先调用 ToolSearch，
+	// CLI 随后在对话中间插入 tool_addition 工具定义块，当前模型网关处理这类块会持续返回 502。
+	// 通过内联 --settings 覆盖用户配置，让工具在会话开始时一次性提供。
+	arguments = append(arguments, "--settings", `{"env":{"ENABLE_TOOL_SEARCH":"false"}}`)
 	return append(arguments, "--add-dir", session.attachmentDir)
 }
 
@@ -143,9 +154,11 @@ func (session *Session) sendClaude(parts []InputPart) error {
 		return err
 	}
 	session.supersedeClaudeTitle()
-	if err := session.writeClaudeUserMessage(content, newSessionRef(), false); err != nil {
+	nativeID := newSessionRef()
+	if err := session.writeClaudeUserMessage(content, nativeID, false); err != nil {
 		return err
 	}
+	session.recordMessageLocator(parts, nativeID, false)
 	// 标题生成基于首条用户消息，不必等待助手回复，避免首回合较慢时标题一直是占位。
 	session.maybeRequestClaudeTitle()
 	return nil
@@ -183,6 +196,7 @@ func (session *Session) steerClaude(parts []InputPart) error {
 		session.mu.Unlock()
 		return err
 	}
+	session.recordMessageLocator(parts, id, true)
 	return nil
 }
 
@@ -552,6 +566,8 @@ func (session *Session) handleClaudeLine(line []byte) {
 	case "system":
 		if envelope.Subtype == "init" {
 			session.handleClaudeInit(line)
+		} else if envelope.Subtype == "api_error" || envelope.Subtype == "api_retry" {
+			session.handleClaudeAPIError(line)
 		}
 	case "stream_event":
 		session.handleClaudeStreamEvent(line)
@@ -568,6 +584,72 @@ func (session *Session) handleClaudeLine(line []byte) {
 	case "command_lifecycle":
 		session.handleClaudeCommandLifecycle(line)
 	}
+}
+
+// handleClaudeAPIError 把模型请求失败/自动重试状态推送给前端。
+func (session *Session) handleClaudeAPIError(line []byte) {
+	var message struct {
+		Attempt          int             `json:"attempt"`
+		MaxRetries       int             `json:"max_retries"`
+		RetryAttempt     int             `json:"retryAttempt"`
+		LegacyMaxRetries int             `json:"maxRetries"`
+		ErrorStatus      *int            `json:"error_status"`
+		Error            json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		session.noteBadLine(err)
+		return
+	}
+	attempt := message.Attempt
+	if attempt == 0 {
+		attempt = message.RetryAttempt
+	}
+	maxRetries := message.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = message.LegacyMaxRetries
+	}
+	session.emit(EventRequestError, RequestErrorData{
+		Message:    claudeAPIErrorDetail(message.ErrorStatus, message.Error),
+		Attempt:    attempt,
+		MaxRetries: maxRetries,
+		Retrying:   maxRetries > 0 && attempt > 0 && attempt <= maxRetries,
+	})
+}
+
+// claudeAPIErrorDetail 从 api_retry 或 api_error 的 error 字段提取可读说明。
+func claudeAPIErrorDetail(errorStatus *int, rawError json.RawMessage) string {
+	status := 0
+	if errorStatus != nil {
+		status = *errorStatus
+	}
+	text := ""
+	if len(rawError) > 0 {
+		var errorText string
+		if json.Unmarshal(rawError, &errorText) == nil {
+			text = strings.TrimSpace(errorText)
+		} else {
+			var errorObject struct {
+				Message string `json:"message"`
+				Status  int    `json:"status"`
+			}
+			if json.Unmarshal(rawError, &errorObject) == nil {
+				text = strings.TrimSpace(errorObject.Message)
+				if status == 0 {
+					status = errorObject.Status
+				}
+			}
+		}
+	}
+	if text != "" && !strings.EqualFold(text, "unknown") {
+		if status > 0 && !strings.Contains(text, fmt.Sprintf("%d", status)) {
+			return fmt.Sprintf("HTTP %d：%s", status, text)
+		}
+		return text
+	}
+	if status > 0 {
+		return fmt.Sprintf("HTTP %d", status)
+	}
+	return "网络连接失败或模型服务暂不可用"
 }
 
 // handleClaudeCommandLifecycle 跟踪执行中附加消息何时真正开始，避免提前把会话标记为空闲。

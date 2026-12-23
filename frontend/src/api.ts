@@ -98,6 +98,9 @@ import {
 	SteerAgentMessage,
 	ReadAgentSessionHistory,
 	ResumeAgentChat,
+	PlanAgentTruncate,
+	TruncateAgentChat,
+	ValidateAgentMessageAttachments,
 	GetRemoteAccessState,
 	SetRemoteAccessPassword,
 	BeginRemoteAccessTOTPBinding,
@@ -119,7 +122,7 @@ import {quickinput as quickInputModel} from '../wailsjs/go/models'
 import {gitlab as gitLabModel} from '../wailsjs/go/models'
 import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo, AgentSideQuestionHistory} from './agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo, AgentSideQuestionHistory, AgentTruncatePlan} from './agent-chat'
 import {normalizeTerminalTheme} from './terminal-theme'
 import {getRemoteConnectionState, isRemoteMode, remoteInvoke, remoteLogin, remoteLogout, setRemoteAuthFailureListener, subscribeRemoteConnection, subscribeRemoteEvent, type RemoteConnectionState} from './transport'
 import type {AgentSessionSnapshot, RemoteAccessState, RemoteTOTPBinding, ServerDirectoryListing, SessionCatalogEntry, TerminalSnapshot} from './remote-types'
@@ -310,6 +313,9 @@ export const api = {
 	respondAgentApproval: (taskID: string, sessionID: string, requestID: string, decision: string) => call('RespondAgentApproval', [taskID, sessionID, requestID, decision], () => RespondAgentApproval(taskID, sessionID, requestID, decision)),
 	answerAgentQuestion: (taskID: string, sessionID: string, requestID: string, answers: AgentQuestionAnswer[]) => call('AnswerAgentQuestion', [taskID, sessionID, requestID, answers], () => AnswerAgentQuestion(taskID, sessionID, requestID, answers.map((answer) => agentModel.QuestionAnswer.createFrom(answer)))),
 	closeAgentChat: (taskID: string, sessionID: string) => call('CloseAgentChat', [taskID, sessionID], () => CloseAgentChat(taskID, sessionID)),
+	planAgentTruncate: (taskID: string, sessionID: string, messageID: string) => call('PlanAgentTruncate', [taskID, sessionID, messageID], () => PlanAgentTruncate(taskID, sessionID, messageID) as Promise<AgentTruncatePlan>),
+	truncateAgentChat: (taskID: string, sessionID: string, messageID: string) => call('TruncateAgentChat', [taskID, sessionID, messageID], () => TruncateAgentChat(taskID, sessionID, messageID) as Promise<AgentHistoryPage>),
+	validateAgentMessageAttachments: (taskID: string, sessionID: string, attachmentIDs: string[]) => call('ValidateAgentMessageAttachments', [taskID, sessionID, attachmentIDs], () => ValidateAgentMessageAttachments(taskID, sessionID, attachmentIDs)),
 	compactAgentChat: (taskID: string, sessionID: string) => call('CompactAgentChat', [taskID, sessionID], () => CompactAgentChat(taskID, sessionID)),
 	selectAgentAttachments: async (taskID: string, sessionID: string) => isRemoteMode() ? rejectRemoteUnsupported<AgentAttachment[]>('远程客户端请使用本地文件上传') : SelectAgentAttachments(taskID, sessionID) as Promise<AgentAttachment[]>,
 	selectAgentChatBackground: () => isRemoteMode() ? rejectRemoteUnsupported<string>('更换聊天背景只能在 PC 上操作') : SelectAgentChatBackground() as Promise<string>,

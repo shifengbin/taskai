@@ -26,7 +26,10 @@ type codexMessage struct {
 }
 
 func (session *Session) startCodex() error {
-	started, err := startAgentProcess(session.executable(), session.Directory, []string{"app-server"}, []string{"TASKAI_TASK_ID=" + session.TaskID})
+	if err := session.ensureContextModeDir(); err != nil {
+		return err
+	}
+	started, err := startAgentProcess(session.executable(), session.Directory, []string{"app-server"}, session.agentProcessEnvironment())
 	if err != nil {
 		return err
 	}
@@ -397,6 +400,13 @@ func (session *Session) sendCodex(parts []InputPart) error {
 		session.currentTurnID = response.Turn.ID
 		session.mu.Unlock()
 	}
+	turnID := response.Turn.ID
+	if turnID == "" {
+		session.mu.Lock()
+		turnID = session.currentTurnID
+		session.mu.Unlock()
+	}
+	session.recordMessageLocator(parts, turnID, false)
 	// 标题由首条用户消息生成，不需要等待主回合完成。
 	session.maybeGenerateCodexTitle()
 	return nil
@@ -600,7 +610,11 @@ func (session *Session) steerCodex(parts []InputPart) error {
 		"expectedTurnId": turnID,
 		"input":          input,
 	}, handshakeTimeout)
-	return err
+	if err != nil {
+		return err
+	}
+	session.recordMessageLocator(parts, turnID, true)
+	return nil
 }
 
 func (session *Session) sendCodexInterrupt(turnID string) error {

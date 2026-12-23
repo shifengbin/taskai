@@ -67,7 +67,9 @@ type historySource struct {
 	agent      string
 	sessionRef string
 	files      []string
-	signature  string
+	// caps 与 files 对齐：大于 0 时表示只保留 top-level ordinal 小于该值的记录。
+	caps      []int
+	signature string
 }
 
 type historyCacheEntry struct {

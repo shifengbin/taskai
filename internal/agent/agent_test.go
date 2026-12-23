@@ -436,6 +436,11 @@ func TestClaudeResumeArguments(t *testing.T) {
 	if !containsSequence(freshArguments, "--session-id", "new-ref") || containsSequence(freshArguments, "--resume", "new-ref") {
 		t.Fatalf("新会话参数 = %#v", freshArguments)
 	}
+	for name, args := range map[string][]string{"恢复": arguments, "新会话": freshArguments} {
+		if !containsSequence(args, "--settings", `{"env":{"ENABLE_TOOL_SEARCH":"false"}}`) {
+			t.Fatalf("%s参数缺少禁用延迟工具搜索设置: %#v", name, args)
+		}
+	}
 }
 
 func containsSequence(values []string, first, second string) bool {

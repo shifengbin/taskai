@@ -90,6 +90,9 @@ const bindings = vi.hoisted(() => ({
   SendAgentMessage: vi.fn(),
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
+  PlanAgentTruncate: vi.fn(),
+  TruncateAgentChat: vi.fn(),
+  ValidateAgentMessageAttachments: vi.fn(),
   CheckAgentAttachmentPaths: vi.fn(),
   SelectAgentChatBackground: vi.fn(),
   GetAgentChatBackgroundBaseURL: vi.fn(),
@@ -5760,5 +5763,104 @@ describe('App confirmation flows', () => {
 			transferredListener?.({kind: 'terminal', taskId: 'task-1', sessionId: 'remote-terminal', previousOwner: 'local', ownerId: 'device-1', ownerLabel: 'Android 手机'})
 		})
 		expect(await screen.findByText('终端已转移到Android 手机')).toBeInTheDocument()
+	})
+
+	it('截断消息后替换时间线、重置历史分页并清空排队消息', async () => {
+		const user = userEvent.setup()
+		keepAlivePropsLog.entries.length = 0
+		saveAgentOpenState({
+			sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-truncate', title: '待编辑会话'}],
+			selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-truncate'},
+		})
+		bindings.ReadAgentSessionHistory.mockResolvedValue({
+			items: [
+				{id: 'u1', kind: 'user', text: '保留的第一句'},
+				{id: 'a1', kind: 'assistant', text: '回复一'},
+				{id: 'u2', kind: 'user', text: '等待截断的第二句'},
+				{id: 'a2', kind: 'assistant', text: '回复二'},
+			],
+			nextCursor: '50',
+			hasMore: true,
+		})
+		bindings.ResumeAgentChat.mockResolvedValue({
+			id: 'truncate-session', taskId: 'task-1', agent: 'claude', state: 'working', mode: 'bypass', sessionRef: 'ref-truncate',
+		})
+		bindings.TruncateAgentChat.mockResolvedValue({
+			items: [
+				{id: 'u1', kind: 'user', text: '保留的第一句'},
+				{id: 'a1', kind: 'assistant', text: '回复一'},
+			],
+			nextCursor: '',
+			hasMore: false,
+		})
+
+		render(<App/>)
+		expect(await screen.findByText('等待截断的第二句')).toBeInTheDocument()
+		const input = visibleChatInput()
+		await user.type(input, '排队消息内容')
+		await user.keyboard('{Enter}')
+		expect(await screen.findByTestId('agent-message-queue')).toBeInTheDocument()
+		const latestProps = () => {
+			for (let index = keepAlivePropsLog.entries.length - 1; index >= 0; index -= 1) {
+				const props = keepAlivePropsLog.entries[index] as Record<string, any>
+				if (props.session?.id === 'truncate-session') {
+					return props
+				}
+			}
+			throw new Error('未找到截断会话的聊天视图 props')
+		}
+		expect(latestProps().historyHasMore).toBe(true)
+		await act(async () => {
+			await latestProps().onTruncateMessage('u2')
+		})
+		expect(bindings.TruncateAgentChat).toHaveBeenCalledWith('task-1', 'truncate-session', 'u2')
+		await waitFor(() => expect(screen.queryByText('等待截断的第二句')).not.toBeInTheDocument())
+		expect(screen.getByText('保留的第一句')).toBeInTheDocument()
+		await waitFor(() => expect(screen.queryByTestId('agent-message-queue')).not.toBeInTheDocument())
+		expect(await screen.findByText('已清空 1 条排队消息')).toBeInTheDocument()
+		await waitFor(() => expect(latestProps().historyHasMore).toBe(false))
+	})
+
+	it('截断后发送修改消息失败时移除乐观消息并支持重试', async () => {
+		keepAlivePropsLog.entries.length = 0
+		saveAgentOpenState({
+			sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-resend', title: '发送重试会话'}],
+			selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-resend'},
+		})
+		bindings.ReadAgentSessionHistory.mockResolvedValue({
+			items: [{id: 'u1', kind: 'user', text: '原始第二句'}],
+			nextCursor: '',
+			hasMore: false,
+		})
+		bindings.ResumeAgentChat.mockResolvedValue({
+			id: 'resend-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-resend',
+		})
+		bindings.SendAgentMessage.mockRejectedValueOnce(new Error('发送失败')).mockResolvedValueOnce(undefined)
+
+		render(<App/>)
+		expect(await screen.findByText('原始第二句')).toBeInTheDocument()
+		const props = () => {
+			for (let index = keepAlivePropsLog.entries.length - 1; index >= 0; index -= 1) {
+				const current = keepAlivePropsLog.entries[index] as Record<string, any>
+				if (current.session?.id === 'resend-session') {
+					return current
+				}
+			}
+			throw new Error('未找到发送会话的聊天视图 props')
+		}
+		let sent = true
+		await act(async () => {
+			sent = await props().onResendEditedMessage({id: 'u1', kind: 'user', text: '原始第二句'}, '修改后的第二句')
+		})
+		expect(sent).toBe(false)
+		expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(1)
+		expect(screen.queryByText('修改后的第二句')).not.toBeInTheDocument()
+
+		await act(async () => {
+			sent = await props().onResendEditedMessage({id: 'u1', kind: 'user', text: '原始第二句'}, '修改后的第二句')
+		})
+		expect(sent).toBe(true)
+		expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(2)
+		expect(await screen.findByText('修改后的第二句')).toBeInTheDocument()
 	})
 })
