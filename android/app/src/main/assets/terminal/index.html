@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>TaskAI Terminal</title>
+  <link rel="stylesheet" href="vendor/xterm.css" />
+  <style>
+    html, body, #terminal {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+    }
+    #terminal {
+      box-sizing: border-box;
+      padding: 4px;
+    }
+    .xterm .xterm-viewport {
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/addon-fit.js"></script>
+  <script src="terminal.js"></script>
+</body>
+</html>

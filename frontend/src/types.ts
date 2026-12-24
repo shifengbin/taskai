@@ -337,6 +337,7 @@ export interface TaskMenuItem {
   agent?: AgentKind
   beforeScript?: TaskScript
   afterScript?: TaskScript
+  showInApp?: boolean
 }
 
 export interface TaskScript {

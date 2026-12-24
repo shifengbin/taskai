@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景层：机器人脸，缩放到 108dp 画布中央的安全区内 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.07843"
+        android:scaleY="0.07843"
+        android:translateX="13.84"
+        android:translateY="11.33">
+        <!-- 眼睛 -->
+        <path
+            android:fillColor="#0E1730"
+            android:pathData="M316,470a62,82 0 1,0 124,0a62,82 0 1,0 -124,0z"/>
+        <path
+            android:fillColor="#0E1730"
+            android:pathData="M584,470a62,82 0 1,0 124,0a62,82 0 1,0 -124,0z"/>
+        <!-- 眼睛高光 -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillAlpha="0.85"
+            android:pathData="M382,436a18,18 0 1,0 36,0a18,18 0 1,0 -36,0z"/>
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillAlpha="0.85"
+            android:pathData="M650,436a18,18 0 1,0 36,0a18,18 0 1,0 -36,0z"/>
+        <!-- 微笑 -->
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M416,650Q512,730 608,650"
+            android:strokeColor="#0E1730"
+            android:strokeLineCap="round"
+            android:strokeWidth="42"/>
+        <!-- 腮红 -->
+        <path
+            android:fillColor="#FF6B8A"
+            android:fillAlpha="0.24"
+            android:pathData="M206,612a64,34 0 1,0 128,0a64,34 0 1,0 -128,0z"/>
+        <path
+            android:fillColor="#FF6B8A"
+            android:fillAlpha="0.24"
+            android:pathData="M690,612a64,34 0 1,0 128,0a64,34 0 1,0 -128,0z"/>
+    </group>
+</vector>

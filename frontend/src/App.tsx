@@ -2579,6 +2579,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         arguments: taskMenuItemDraft.arguments?.filter((argument) => argument.trim()),
         beforeScript: normalizeTaskScript(taskMenuItemDraft.beforeScript),
         afterScript: normalizeTaskScript(taskMenuItemDraft.afterScript),
+        showInApp: taskMenuItemDraft.showInApp !== false,
       }
       : {
         id: taskMenuItemDraft.id,
@@ -2588,6 +2589,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         agent: taskMenuItemDraft.kind === 'agent-chat' ? taskMenuItemDraft.agent : undefined,
         command: taskMenuItemDraft.kind === 'agent-chat' ? taskMenuItemDraft.command?.trim() : undefined,
         showTerminal: false,
+        showInApp: taskMenuItemDraft.showInApp !== false,
       }
     const missingAgentChatCommand = item.kind === 'agent-chat' && !isDetectedAgentTaskMenuItemID(item.id) && !item.command
     if (!item.name || (item.kind === 'command' && !item.command) || (item.kind === 'agent-chat' && !item.agent) || missingAgentChatCommand || (item.kind === 'toggle-shelved' && !item.unshelveName)) {
@@ -2725,7 +2727,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
   }
 
   const displayedTaskMenuItems = remoteClient
-    ? taskMenuItems.filter((item) => item.id !== 'system.open-folder')
+    ? taskMenuItems.filter((item) => item.id !== 'system.open-folder' && item.showInApp !== false)
     : taskMenuItems
 
   const statusManagementMode = settingsDraft?.statusManagementMode ?? 'title-change'
@@ -3689,6 +3691,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                         <span className="block text-xs text-snap-muted truncate">{item.kind === 'command' ? item.command : item.kind === 'agent-chat' ? '代理聊天' : '系统固定操作'}</span>
                       </div>
                       <SnapChip>{item.kind === 'command' ? item.showTerminal ? '显示终端' : '后台启动' : item.kind === 'agent-chat' ? '代理聊天' : '系统固定'}</SnapChip>
+                      {item.showInApp === false && <SnapChip variant="amber">App 不展示</SnapChip>}
                       <SnapButton variant="secondary" size="sm" aria-label={`编辑菜单项 ${item.name}`} onClick={() => openTaskMenuItemEditor(item)}>编辑</SnapButton>
                       <SnapIconButton title={`上移 ${item.name}`} aria-label={`上移 ${item.name}`} size="sm" disabled={index === 0} onClick={() => moveTaskMenuItem(item.id, -1)}><ArrowUp className="h-4 w-4" strokeWidth={2.25}/></SnapIconButton>
                       <SnapIconButton title={`下移 ${item.name}`} aria-label={`下移 ${item.name}`} size="sm" disabled={index === settingsDraft.taskMenuItems.length - 1} onClick={() => moveTaskMenuItem(item.id, 1)}><ArrowDown className="h-4 w-4" strokeWidth={2.25}/></SnapIconButton>
@@ -3911,6 +3914,16 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                   <Field label="取消搁置名称"><Input required value={taskMenuItemDraft.unshelveName ?? ''} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, unshelveName: event.target.value} : current)}/></Field>
                 </> : <Field label="菜单名称"><Input autoFocus required value={taskMenuItemDraft.name} onChange={(event) => setTaskMenuItemDraft((current) => current ? {...current, name: event.target.value} : current)}/></Field>}
               </>}
+
+              {taskMenuItemEditorTab === 'basic' && (
+                <label className="flex items-center gap-2 text-sm text-snap-ink">
+                  <SnapCheckbox
+                    checked={taskMenuItemDraft?.showInApp !== false}
+                    onCheckedChange={(checked) => setTaskMenuItemDraft((current) => current ? {...current, showInApp: checked === true} : current)}
+                  />
+                  <span>在 App 中展示（取消后手机 App 任务菜单不显示此项，默认展示）</span>
+                </label>
+              )}
 
               {taskMenuItemEditorTab === 'scripts' && taskMenuItemIsCommand && <>
                 <div className="flex items-center justify-between">
@@ -5346,6 +5359,7 @@ function createCustomTaskMenuItem(): TaskMenuItem {  const randomID = globalThis
     command: '',
     arguments: [],
     showTerminal: true,
+    showInApp: true,
   }
 }
 

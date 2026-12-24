@@ -968,6 +968,7 @@ export namespace settings {
 	    agent?: string;
 	    beforeScript?: TaskScript;
 	    afterScript?: TaskScript;
+	    showInApp?: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new TaskMenuItem(source);
@@ -985,6 +986,7 @@ export namespace settings {
 	        this.agent = source["agent"];
 	        this.beforeScript = this.convertValues(source["beforeScript"], TaskScript);
 	        this.afterScript = this.convertValues(source["afterScript"], TaskScript);
+	        this.showInApp = source["showInApp"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

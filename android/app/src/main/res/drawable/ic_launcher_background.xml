@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标背景层：全铺蓝青渐变，取自 frontend/src/assets/task-ai-mark.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <path android:pathData="M0,0h1024v1024h-1024z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="150"
+                android:startY="90"
+                android:endX="880"
+                android:endY="940"
+                android:type="linear">
+                <item android:offset="0" android:color="#FF2DE2E6"/>
+                <item android:offset="1" android:color="#FF0B8FD8"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+    <group
+        android:pivotX="338"
+        android:pivotY="266"
+        android:rotation="-18">
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillAlpha="0.18"
+            android:pathData="M96,266a242,138 0 1,0 484,0a242,138 0 1,0 -484,0z"/>
+    </group>
+    <path
+        android:fillColor="#0B2B4A"
+        android:fillAlpha="0.08"
+        android:pathData="M-8,1010a520,258 0 1,0 1040,0a520,258 0 1,0 -1040,0z"/>
+</vector>

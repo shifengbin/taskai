@@ -1,0 +1,2457 @@
+package com.taskai.remote.state
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.taskai.remote.AndroidKeystoreCipher
+import com.taskai.remote.CredentialStore
+import com.taskai.remote.SharedPreferencesCredentialStorage
+import com.taskai.remote.model.AgentChatItem
+import com.taskai.remote.model.AgentChatState
+import com.taskai.remote.model.AgentEvent
+import com.taskai.remote.model.AgentHistoryItem
+import com.taskai.remote.model.AgentHistoryPage
+import com.taskai.remote.model.AgentHistorySummary
+import com.taskai.remote.model.AgentInputPart
+import com.taskai.remote.model.AgentQuestionAnswer
+import com.taskai.remote.model.AgentSessionInfo
+import com.taskai.remote.model.AgentSessionSnapshot
+import com.taskai.remote.model.AgentSideQuestionEntry
+import com.taskai.remote.model.AgentSideQuestionTurn
+import com.taskai.remote.model.AgentTruncatePlan
+import com.taskai.remote.model.AppJson
+import com.taskai.remote.model.ExtraInfo
+import com.taskai.remote.model.ExtraInfoTemplate
+import com.taskai.remote.model.GitLabConnectionDefaults
+import com.taskai.remote.model.GitLabImportResult
+import com.taskai.remote.model.GitLabProjectListResult
+import com.taskai.remote.model.GitRepositoryRecord
+import com.taskai.remote.model.LifecycleCommand
+import com.taskai.remote.model.LifecycleCommandChain
+import com.taskai.remote.model.LifecyclePreset
+import com.taskai.remote.model.QuickInput
+import com.taskai.remote.model.normalizeSettingsRecord
+import com.taskai.remote.model.RealtimeStatusEvent
+import com.taskai.remote.model.ServerDirectoryListing
+import com.taskai.remote.model.SessionCatalogEntry
+import com.taskai.remote.model.SessionTransferredEvent
+import com.taskai.remote.model.SettingsRecord
+import com.taskai.remote.model.TaskExtraInfo
+import com.taskai.remote.model.TaskMenuCommandResult
+import com.taskai.remote.model.TaskRecord
+import com.taskai.remote.model.TaskTemplate
+import com.taskai.remote.model.TerminalEvent
+import com.taskai.remote.model.TerminalFontCandidate
+import com.taskai.remote.model.TerminalInfo
+import com.taskai.remote.model.TerminalSnapshot
+import com.taskai.remote.net.ConnectionState
+import com.taskai.remote.net.call
+import com.taskai.remote.net.RemoteApiClient
+import com.taskai.remote.net.RemoteEventSocket
+import com.taskai.remote.net.RemoteException
+import com.taskai.remote.net.SessionStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlin.math.roundToInt
+import java.util.concurrent.ConcurrentHashMap
+
+enum class SessionGate { CHECKING, UNAUTHENTICATED, AUTHENTICATED }
+
+data class UiMessage(
+    val text: String,
+    val isError: Boolean = false,
+    val id: Long = System.nanoTime(),
+)
+
+private sealed interface TerminalOp {
+    data class Write(val taskId: String, val terminalId: String, val data: String) : TerminalOp
+    data class Resize(val taskId: String, val terminalId: String, val columns: Int, val rows: Int) : TerminalOp
+}
+
+/** 应用级状态容器：远程接口、事件连接、共享数据与本端界面状态。 */
+class TaskAIViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("taskai", 0)
+    private val localStore = LocalUiStore(prefs)
+    private val credentialStorage = SharedPreferencesCredentialStorage(prefs)
+    private val credentialStore = CredentialStore(credentialStorage, AndroidKeystoreCipher())
+    private val sessionStore = SessionStore(credentialStorage, AndroidKeystoreCipher("taskai.session.v1"))
+
+    private val _serverUrl = MutableStateFlow(prefs.getString(KEY_SERVER_URL, "").orEmpty())
+    val serverUrl: StateFlow<String> = _serverUrl
+
+    private val api = RemoteApiClient(baseUrlProvider = { _serverUrl.value }, sessionStore = sessionStore)
+
+    private val _sessionGate = MutableStateFlow(SessionGate.CHECKING)
+    val sessionGate: StateFlow<SessionGate> = _sessionGate
+
+    private val _loginBusy = MutableStateFlow(false)
+    val loginBusy: StateFlow<Boolean> = _loginBusy
+
+    private val _loginError = MutableStateFlow("")
+    val loginError: StateFlow<String> = _loginError
+
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<String> = _connectionState
+
+    private val _initialLoading = MutableStateFlow(false)
+    val initialLoading: StateFlow<Boolean> = _initialLoading
+
+    private val _initialDataLoaded = MutableStateFlow(false)
+    val initialDataLoaded: StateFlow<Boolean> = _initialDataLoaded
+
+    private val _tasks = MutableStateFlow<List<TaskRecord>>(emptyList())
+    val tasks: StateFlow<List<TaskRecord>> = _tasks
+
+    private val _settings = MutableStateFlow<SettingsRecord?>(null)
+    val settings: StateFlow<SettingsRecord?> = _settings
+
+    private val _shells = MutableStateFlow<List<String>>(emptyList())
+    val shells: StateFlow<List<String>> = _shells
+
+    private val _terminalFonts = MutableStateFlow<List<TerminalFontCandidate>>(emptyList())
+    val terminalFonts: StateFlow<List<TerminalFontCandidate>> = _terminalFonts
+
+    private val _extraInfoTemplates = MutableStateFlow<List<ExtraInfoTemplate>>(emptyList())
+    val extraInfoTemplates: StateFlow<List<ExtraInfoTemplate>> = _extraInfoTemplates
+
+    private val _extraInfos = MutableStateFlow<List<ExtraInfo>>(emptyList())
+    val extraInfos: StateFlow<List<ExtraInfo>> = _extraInfos
+
+    private val _quickInputs = MutableStateFlow<List<QuickInput>>(emptyList())
+    val quickInputs: StateFlow<List<QuickInput>> = _quickInputs
+
+    private val _lifecycleCommands = MutableStateFlow<List<LifecycleCommand>>(emptyList())
+    val lifecycleCommands: StateFlow<List<LifecycleCommand>> = _lifecycleCommands
+
+    private val _lifecycleChains = MutableStateFlow<List<LifecycleCommandChain>>(emptyList())
+    val lifecycleChains: StateFlow<List<LifecycleCommandChain>> = _lifecycleChains
+
+    private val _lifecyclePresets = MutableStateFlow<List<LifecyclePreset>>(emptyList())
+    val lifecyclePresets: StateFlow<List<LifecyclePreset>> = _lifecyclePresets
+
+    private val _sessionCatalog = MutableStateFlow<List<SessionCatalogEntry>>(emptyList())
+    val sessionCatalog: StateFlow<List<SessionCatalogEntry>> = _sessionCatalog
+
+    private val _terminals = MutableStateFlow<List<TerminalRecord>>(emptyList())
+    val terminals: StateFlow<List<TerminalRecord>> = _terminals
+
+    private val _agentSessions = MutableStateFlow<List<AgentSessionRecord>>(emptyList())
+    val agentSessions: StateFlow<List<AgentSessionRecord>> = _agentSessions
+
+    private val _agentChatStates = MutableStateFlow<Map<String, AgentChatState>>(emptyMap())
+    val agentChatStates: StateFlow<Map<String, AgentChatState>> = _agentChatStates
+
+    private val _agentQueues = MutableStateFlow<Map<String, List<QueuedAgentMessage>>>(emptyMap())
+    val agentQueues: StateFlow<Map<String, List<QueuedAgentMessage>>> = _agentQueues
+
+    private val _agentSideQuestions = MutableStateFlow<Map<String, List<AgentSideQuestionEntry>>>(emptyMap())
+    val agentSideQuestions: StateFlow<Map<String, List<AgentSideQuestionEntry>>> = _agentSideQuestions
+
+    private val _startFeedbackEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val startFeedbackEvents = _startFeedbackEvents.asSharedFlow()
+
+    private val _startFeedback = MutableStateFlow<TaskStartFeedback?>(null)
+    val startFeedback: StateFlow<TaskStartFeedback?> = _startFeedback
+    private var startFeedbackSequence = 0L
+
+    private val _localUi = MutableStateFlow(localStore.load())
+    val localUi: StateFlow<LocalUiState> = _localUi
+
+    private val _messages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 32)
+    val messages = _messages.asSharedFlow()
+
+    private val _terminalEvents = MutableSharedFlow<TerminalEvent>(extraBufferCapacity = 1024)
+    val terminalEvents = _terminalEvents.asSharedFlow()
+
+    private val _transferEvents = MutableSharedFlow<SessionTransferredEvent>(extraBufferCapacity = 8)
+    val transferEvents = _transferEvents.asSharedFlow()
+
+    private val _openTerminalRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val openTerminalRequests = _openTerminalRequests.asSharedFlow()
+
+    private val _reconnectGeneration = MutableStateFlow(0)
+    val reconnectGeneration: StateFlow<Int> = _reconnectGeneration
+
+    private val titleParsers = ConcurrentHashMap<String, TerminalTitleParser>()
+    private val reportedTitles = ConcurrentHashMap<String, String>()
+    private val agentSnapshotSeq = ConcurrentHashMap<String, Long>()
+    private val hydratedAgentSessions = ConcurrentHashMap.newKeySet<String>()
+    private val hydratingAgentSessions = ConcurrentHashMap.newKeySet<String>()
+    private val pendingAgentEvents = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedQueue<AgentEvent>>()
+    private var firstConnectionHandled = false
+    private val historyCursors = ConcurrentHashMap<String, String>()
+    private val historyHasMore = ConcurrentHashMap<String, Boolean>()
+    private val historyLoading = ConcurrentHashMap<String, Boolean>()
+    private val refreshMutex = Mutex()
+    private val terminalOps = Channel<TerminalOp>(Channel.UNLIMITED)
+    private val autoSteeringSessions = ConcurrentHashMap.newKeySet<String>()
+    private val lastVisualReportAt = ConcurrentHashMap<String, Long>()
+    private val pendingStartFeedback = ConcurrentHashMap.newKeySet<String>()
+
+    /** 触发开始任务反馈：StateFlow 保证离开详情返回列表时仍能收到最新一次反馈令牌。 */
+    private fun requestStartFeedback(taskId: String) {
+        startFeedbackSequence += 1
+        _startFeedback.value = TaskStartFeedback(taskId, startFeedbackSequence)
+        _startFeedbackEvents.tryEmit(taskId)
+    }
+
+    /** 列表消费完一次开始反馈后清除令牌，避免再次进入列表时重复定位与闪烁。 */
+    fun consumeStartFeedback(sequence: Long) {
+        _startFeedback.update { current -> if (current?.sequence == sequence) null else current }
+    }
+
+    private val eventSocket = RemoteEventSocket(
+        api = api,
+        client = RemoteApiClient.defaultClient(),
+        scope = viewModelScope,
+        onEvent = { event, data -> handleSocketEvent(event, data) },
+        onConnectionState = { state -> _connectionState.value = state },
+        onAuthFailure = { onAuthFailure() },
+        onReconnected = { onSocketReconnected() },
+    )
+
+    private var lastTaskRefreshAt = 0L
+
+    init {
+        api.onAuthFailure = { onAuthFailure() }
+        launchTerminalOpProcessor()
+        checkSession()
+    }
+
+    private fun launchTerminalOpProcessor() {
+        viewModelScope.launch {
+            for (op in terminalOps) {
+                try {
+                    when (op) {
+                        is TerminalOp.Write -> api.callVoid("WriteTerminal", s(op.taskId), s(op.terminalId), s(op.data))
+                        is TerminalOp.Resize -> api.callVoid("ResizeTerminal", s(op.taskId), s(op.terminalId), JsonPrimitive(op.columns), JsonPrimitive(op.rows))
+                    }
+                } catch (error: Exception) {
+                    if ((error as? RemoteException)?.status != 401) showError(error)
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        eventSocket.disconnect()
+        super.onCleared()
+    }
+
+    // ------------------------- 服务器地址与登录 -------------------------
+
+    fun connectToServer(url: String) {
+        val normalized = url.trim().trimEnd('/')
+        if (!normalized.startsWith("https://", ignoreCase = true)) {
+            _loginError.value = "请输入以 https:// 开头的服务器地址"
+            return
+        }
+        prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
+        _serverUrl.value = normalized
+        resetRemoteState()
+        checkSession()
+    }
+
+    fun clearServer() {
+        eventSocket.disconnect()
+        prefs.edit().remove(KEY_SERVER_URL).apply()
+        _serverUrl.value = ""
+        resetRemoteState()
+        _sessionGate.value = SessionGate.CHECKING
+        _loginError.value = ""
+    }
+
+    fun savedAdminPassword(): String = credentialStore.loadAdminPassword().orEmpty()
+
+    fun hasSavedCpolarCredentials(): Boolean = credentialStore.loadCpolarCredentials() != null
+
+    private fun resetRemoteState() {
+        _tasks.value = emptyList()
+        _settings.value = null
+        _sessionCatalog.value = emptyList()
+        _terminals.value = emptyList()
+        _agentSessions.value = emptyList()
+        _agentChatStates.value = emptyMap()
+        _agentQueues.value = emptyMap()
+        _extraInfoTemplates.value = emptyList()
+        _extraInfos.value = emptyList()
+        _quickInputs.value = emptyList()
+        _lifecycleCommands.value = emptyList()
+        _lifecycleChains.value = emptyList()
+        _lifecyclePresets.value = emptyList()
+        _shells.value = emptyList()
+        titleParsers.clear()
+        reportedTitles.clear()
+        agentSnapshotSeq.clear()
+        hydratedAgentSessions.clear()
+        hydratingAgentSessions.clear()
+        pendingAgentEvents.clear()
+        autoSteeringSessions.clear()
+        lastVisualReportAt.clear()
+        pendingStartFeedback.clear()
+        _startFeedback.value = null
+        _initialDataLoaded.value = false
+        firstConnectionHandled = false
+        historyCursors.clear()
+        historyHasMore.clear()
+        historyLoading.clear()
+    }
+
+    private fun checkSession() {
+        if (_serverUrl.value.isBlank()) {
+            _sessionGate.value = SessionGate.UNAUTHENTICATED
+            return
+        }
+        viewModelScope.launch {
+            _sessionGate.value = SessionGate.CHECKING
+            _loginError.value = ""
+            try {
+                if (api.authStatus()) {
+                    _sessionGate.value = SessionGate.AUTHENTICATED
+                    connectEvents()
+                    loadInitialData()
+                } else {
+                    _sessionGate.value = SessionGate.UNAUTHENTICATED
+                }
+            } catch (error: Exception) {
+                _sessionGate.value = SessionGate.UNAUTHENTICATED
+                _loginError.value = errorMessage(error)
+            }
+        }
+    }
+
+    fun login(password: String, totp: String, rememberPassword: Boolean) {
+        if (_loginBusy.value) return
+        viewModelScope.launch {
+            _loginBusy.value = true
+            _loginError.value = ""
+            try {
+                val deviceName = listOf(Build.MANUFACTURER, Build.MODEL)
+                    .map { it?.trim().orEmpty() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ")
+                    .ifEmpty { "Android 手机" }
+                api.login(password, totp, deviceName)
+                if (rememberPassword) {
+                    credentialStore.saveAdminPassword(password)
+                } else {
+                    credentialStore.clearAdminPassword()
+                }
+                _sessionGate.value = SessionGate.AUTHENTICATED
+                connectEvents()
+                loadInitialData()
+            } catch (error: Exception) {
+                _loginError.value = errorMessage(error)
+            } finally {
+                _loginBusy.value = false
+            }
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch {
+            try {
+                api.logout()
+            } catch (error: Exception) {
+                showError(error)
+                return@launch
+            }
+            credentialStore.clearAdminPassword()
+            sessionStore.clear()
+            eventSocket.disconnect()
+            resetRemoteState()
+            _sessionGate.value = SessionGate.UNAUTHENTICATED
+            showMessage("已退出登录")
+        }
+    }
+
+    private fun onAuthFailure() {
+        sessionStore.clear()
+        eventSocket.disconnect()
+        _sessionGate.value = SessionGate.UNAUTHENTICATED
+        _loginError.value = "登录已失效，请重新登录"
+        resetRemoteState()
+        showError(RemoteException(401, "unauthorized", "登录已失效，请重新登录"))
+    }
+
+    private fun connectEvents() {
+        firstConnectionHandled = false
+        eventSocket.connect()
+    }
+
+    private fun onSocketReconnected() {
+        if (!firstConnectionHandled) {
+            firstConnectionHandled = true
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                refreshSharedData()
+                refreshSessionCatalog()
+            }
+            _reconnectGeneration.value += 1
+            val openSessions = _agentSessions.value
+            for (session in openSessions) {
+                hydratedAgentSessions.remove(session.id)
+                launch { hydrateAgentSession(session) }
+            }
+        }
+    }
+
+    private fun onLifecycleStart() {
+        if (_sessionGate.value == SessionGate.AUTHENTICATED) {
+            eventSocket.connect()
+        }
+    }
+
+    private fun onLifecycleStop() {
+        eventSocket.disconnect()
+    }
+
+    private var appInForeground = true
+
+    /** 由 Activity 生命周期调用，控制前后台断开和恢复连接。 */
+    fun setAppForeground(foreground: Boolean) {
+        if (appInForeground == foreground) return
+        appInForeground = foreground
+        if (foreground) onLifecycleStart() else onLifecycleStop()
+    }
+
+    // ------------------------- 初始数据与刷新 -------------------------
+
+    private fun loadInitialData() {
+        viewModelScope.launch {
+            _initialLoading.value = true
+            try {
+                supervisorScope {
+                    val tasksDeferred = async { runCatching { api.call<List<TaskRecord>>("ListTasks") } }
+                    val settingsDeferred = async { runCatching { api.call<SettingsRecord>("GetSettings") } }
+                    val shellsDeferred = async { runCatching { api.call<List<String>>("DetectShells") } }
+                    val fontsDeferred = async { runCatching { api.call<List<TerminalFontCandidate>>("ListTerminalFonts") } }
+                    val templatesDeferred = async { runCatching { api.call<List<ExtraInfoTemplate>>("ListExtraInfoTemplates") } }
+                    val infosDeferred = async { runCatching { api.call<List<ExtraInfo>>("ListExtraInfos") } }
+                    val quickDeferred = async { runCatching { api.call<List<QuickInput>>("ListQuickInputs") } }
+                    val catalogDeferred = async { runCatching { api.call<List<SessionCatalogEntry>>("ListSessionCatalog") } }
+                    val commandsDeferred = async { runCatching { api.call<List<LifecycleCommand>>("ListLifecycleCommands") } }
+                    val chainsDeferred = async { runCatching { api.call<List<LifecycleCommandChain>>("ListLifecycleCommandChains") } }
+                    val presetsDeferred = async { runCatching { api.call<List<LifecyclePreset>>("ListLifecyclePresets") } }
+                    val tasksResult = tasksDeferred.await()
+                    val settingsResult = settingsDeferred.await()
+                    val shellsResult = shellsDeferred.await()
+                    val fontsResult = fontsDeferred.await()
+                    val templatesResult = templatesDeferred.await()
+                    val infosResult = infosDeferred.await()
+                    val quickResult = quickDeferred.await()
+                    val catalogResult = catalogDeferred.await()
+                    val commandsResult = commandsDeferred.await()
+                    val chainsResult = chainsDeferred.await()
+                    val presetsResult = presetsDeferred.await()
+                    tasksResult.getOrNull()?.let { _tasks.value = it }
+                    settingsResult.getOrNull()?.let { _settings.value = normalizeSettingsRecord(it) }
+                    shellsResult.getOrNull()?.let { _shells.value = it }
+                    fontsResult.getOrNull()?.let { _terminalFonts.value = it }
+                    templatesResult.getOrNull()?.let { _extraInfoTemplates.value = it }
+                    infosResult.getOrNull()?.let { _extraInfos.value = it }
+                    quickResult.getOrNull()?.let { _quickInputs.value = it }
+                    catalogResult.getOrNull()?.let { _sessionCatalog.value = it }
+                    commandsResult.getOrNull()?.let { _lifecycleCommands.value = it }
+                    chainsResult.getOrNull()?.let { _lifecycleChains.value = it }
+                    presetsResult.getOrNull()?.let { _lifecyclePresets.value = it }
+                    val errors = listOf(
+                        tasksResult, settingsResult, shellsResult, fontsResult, templatesResult, infosResult,
+                        quickResult, catalogResult, commandsResult, chainsResult, presetsResult,
+                    ).mapNotNull { it.exceptionOrNull() }
+                        .filter { (it as? RemoteException)?.status != 401 }
+                    errors.firstOrNull()?.let { showError(it) }
+                }
+                restoreOpenSessions()
+            } catch (error: Exception) {
+                showError(error)
+            } finally {
+                _initialLoading.value = false
+                _initialDataLoaded.value = true
+            }
+        }
+    }
+
+    private suspend fun refreshSharedData() {
+        refreshMutex.withLock {
+            runCatching { api.call<List<TaskRecord>>("ListTasks") }.onSuccess { _tasks.value = it }
+            runCatching { api.call<SettingsRecord>("GetSettings") }.onSuccess { _settings.value = normalizeSettingsRecord(it) }
+            runCatching { api.call<List<SessionCatalogEntry>>("ListSessionCatalog") }.onSuccess { _sessionCatalog.value = it }
+        }
+    }
+
+    private suspend fun refreshTasks() {
+        try {
+            _tasks.value = api.call<List<TaskRecord>>("ListTasks")
+        } catch (error: Exception) {
+            if ((error as? RemoteException)?.status == 401) return else showError(error)
+        }
+    }
+
+    private suspend fun refreshSessionCatalog(): List<SessionCatalogEntry> {
+        return try {
+            val catalog = api.call<List<SessionCatalogEntry>>("ListSessionCatalog")
+            _sessionCatalog.value = catalog
+            catalog
+        } catch (error: Exception) {
+            if ((error as? RemoteException)?.status != 401) showError(error)
+            _sessionCatalog.value.ifEmpty { emptyList() }
+        }
+    }
+
+    private fun restoreOpenSessions() {
+        val local = _localUi.value
+        val catalog = _sessionCatalog.value
+        val restoredTerminals = mutableListOf<TerminalRecord>()
+        for (open in local.openTerminals) {
+            val entry = catalog.firstOrNull {
+                it.kind == "terminal" && it.taskId == open.taskId && it.sessionId == open.terminalId && it.owned
+            } ?: continue
+            val key = terminalEventKey(open.taskId, open.terminalId)
+            restoredTerminals += TerminalRecord(
+                id = open.terminalId,
+                taskId = open.taskId,
+                state = "active",
+                title = entry.name,
+                alias = local.terminalAliases[key] ?: open.alias,
+                command = entry.command,
+            )
+        }
+        if (restoredTerminals.isNotEmpty()) {
+            _terminals.update { current ->
+                val restoredIds = restoredTerminals.map { it.id }.toSet()
+                current.filterNot { it.id in restoredIds } + restoredTerminals
+            }
+        }
+        val taskStatuses = _tasks.value.associate { it.id to it.status }
+        for (open in local.openAgents) {
+            if (taskStatuses[open.taskId] == "completed") continue
+            val live = _agentSessions.value.firstOrNull {
+                it.taskId == open.taskId && it.info.agent == open.agent &&
+                    (!open.sessionRef.isNullOrBlank() && it.info.sessionRef == open.sessionRef)
+            }
+            if (live != null) continue
+            val savedAlias = local.agentAliases[open.sessionId] ?: open.alias
+            viewModelScope.launch {
+                val ref = open.sessionRef
+                if (ref.isNullOrBlank()) {
+                    try {
+                        val info = api.call<AgentSessionInfo>("GetAgentSession", s(open.taskId), s(open.sessionId))
+                        val record = registerAgentSession(info).copy(alias = savedAlias)
+                        hydrateAgentSession(record)
+                    } catch (_: Exception) {
+                        restoreReadOnlyFromHistory(open, null, savedAlias)
+                    }
+                    return@launch
+                }
+                val page = try {
+                    api.call<AgentHistoryPage>("ReadAgentSessionHistory", s(open.taskId), s(open.agent), s(ref), s(""))
+                } catch (_: Exception) {
+                    null
+                }
+                try {
+                    val info = api.call<AgentSessionInfo>(
+                        "ResumeAgentChat",
+                        s(open.taskId), s(open.agent), s(ref), s(open.command.orEmpty()),
+                    )
+                    val record = registerAgentSession(info).copy(alias = savedAlias)
+                    if (page != null) {
+                        _agentChatStates.update { it + (record.id to AgentChatState(items = page.items.map { item -> item.toChatItem() })) }
+                        historyCursors[record.id] = page.nextCursor
+                        historyHasMore[record.id] = page.hasMore
+                    }
+                    hydrateAgentSession(record)
+                } catch (error: Exception) {
+                    restoreReadOnlyFromHistory(open, page, savedAlias, errorMessage(error))
+                }
+            }
+        }
+    }
+
+    private fun restoreReadOnlyFromHistory(
+        open: OpenAgentState,
+        page: AgentHistoryPage?,
+        alias: String?,
+        errorText: String = "无法恢复实时会话",
+    ) {
+        val record = AgentSessionRecord(
+            info = AgentSessionInfo(
+                id = "history-${open.agent}-${open.sessionRef.orEmpty()}",
+                taskId = open.taskId,
+                agent = open.agent,
+                command = open.command,
+                state = "exited",
+                mode = _settings.value?.agentChatPermissionMode ?: "bypass",
+                sessionRef = open.sessionRef,
+                effort = "",
+            ),
+            status = "error",
+            alias = alias,
+            readOnly = true,
+            error = errorText,
+        )
+        _agentSessions.update { current -> if (current.any { it.id == record.id }) current else current + record }
+        if (page != null) {
+            _agentChatStates.update { it + (record.id to AgentChatState(items = page.items.map { item -> item.toChatItem() })) }
+            historyCursors[record.id] = page.nextCursor
+            historyHasMore[record.id] = page.hasMore
+        }
+        hydratedAgentSessions.add(record.id)
+    }
+
+    // ------------------------- 事件分发 -------------------------
+
+    private fun handleSocketEvent(event: String, data: JsonElement?) {
+        when (event) {
+            "task-catalog:event" -> {
+                val now = System.currentTimeMillis()
+                if (now - lastTaskRefreshAt < 100) return
+                lastTaskRefreshAt = now
+                viewModelScope.launch { refreshTasks() }
+            }
+            "session-catalog:event" -> viewModelScope.launch { refreshSessionCatalog() }
+            "task-lifecycle:event" -> decodeEvent<TaskRecord>(data)?.let { incoming ->
+                _tasks.update { current -> mergeLifecycleTask(current, incoming) }
+                if (incoming.status == "running" && pendingStartFeedback.remove(incoming.id)) {
+                    requestStartFeedback(incoming.id)
+                }
+            }
+            "task-realtime-status:event" -> decodeEvent<RealtimeStatusEvent>(data)?.let { status ->
+                _tasks.update { applyRealtimeStatusToTasks(it, status) }
+                _terminals.update { applyRealtimeStatusToTerminals(it, status) }
+            }
+            "task-terminal:event" -> decodeEvent<TerminalEvent>(data)?.let { handleTerminalEvent(it) }
+            "task-agent:event" -> decodeEvent<AgentEvent>(data)?.let { handleAgentEvent(it) }
+            "session-transferred:event" -> decodeEvent<SessionTransferredEvent>(data)?.let { handleSessionTransferred(it) }
+            "task-script:error" -> data?.let { showErrorText(it.toString().trim('"')) }
+        }
+    }
+
+    private inline fun <reified T> decodeEvent(data: JsonElement?): T? {
+        if (data == null || data is JsonNull) return null
+        return try {
+            AppJson.decodeFromJsonElement<T>(data)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun mergeLifecycleTask(tasks: List<TaskRecord>, incoming: TaskRecord): List<TaskRecord> {
+        return tasks.map { current ->
+            if (current.id != incoming.id) current
+            else {
+                val currentExec = current.lifecycleExecution
+                val incomingExec = incoming.lifecycleExecution
+                if (currentExec?.runId != null && incomingExec?.runId == currentExec.runId &&
+                    incomingExec.revision < currentExec.revision) {
+                    current
+                } else {
+                    incoming.copy(realtimeStatus = current.realtimeStatus)
+                }
+            }
+        }
+    }
+
+    private fun handleSessionTransferred(event: SessionTransferredEvent) {
+        if (event.kind == "terminal") {
+            _terminals.update { current ->
+                current.filterNot { it.taskId == event.taskId && it.id == event.sessionId }
+            }
+        } else if (event.kind == "agent") {
+            _agentSessions.update { current -> current.filterNot { it.id == event.sessionId } }
+            _agentChatStates.update { it - event.sessionId }
+            _agentQueues.update { it - event.sessionId }
+            hydratedAgentSessions.remove(event.sessionId)
+        }
+        removeOpenSession(event.kind, event.taskId, event.sessionId)
+        showMessage("会话所有权已转移给 ${event.ownerLabel.ifBlank { "其他设备" }}")
+        _transferEvents.tryEmit(event)
+    }
+
+    private fun handleTerminalEvent(event: TerminalEvent) {
+        val key = terminalEventKey(event.taskId, event.terminalId)
+        val title = when (event.type) {
+            "output" -> {
+                val parser = titleParsers.getOrPut(key) { TerminalTitleParser() }
+                parser.feed(event.data.orEmpty())
+            }
+            "exited" -> {
+                titleParsers.remove(key)
+                null
+            }
+            else -> null
+        }
+        _terminals.update { applyTerminalEvent(it, event, title) }
+        val statusMode = _settings.value?.statusManagementMode ?: "title-change"
+        if (statusMode == "title-change" && title != null && reportedTitles[key] != title) {
+            reportedTitles[key] = title
+            viewModelScope.launch {
+                try {
+                    api.callVoid("ReportTerminalTitleActivity", s(event.taskId), s(event.terminalId))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (statusMode == "output-change" && event.type == "output" && !event.data.isNullOrEmpty()) {
+            val now = System.currentTimeMillis()
+            val last = lastVisualReportAt[key] ?: 0L
+            if (now - last >= 800L) {
+                lastVisualReportAt[key] = now
+                viewModelScope.launch {
+                    try {
+                        api.callVoid("ReportTerminalVisualActivity", s(event.taskId), s(event.terminalId))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        if (event.type == "error" && !event.data.isNullOrBlank()) {
+            showErrorText(event.data)
+        }
+        if (event.type == "exited") {
+            reportedTitles.remove(key)
+            lastVisualReportAt.remove(key)
+            if (terminalExitRemovesRecord(event.exitReason)) {
+                removeOpenSession("terminal", event.taskId, event.terminalId)
+                clearTerminalNotes(key)
+            }
+        }
+        _terminalEvents.tryEmit(event)
+    }
+
+    private fun handleAgentEvent(event: AgentEvent) {
+        val snapshotSeq = agentSnapshotSeq[event.sessionId]
+        if (snapshotSeq != null && event.seq > 0 && event.seq <= snapshotSeq) {
+            return
+        }
+        _agentSessions.update { applyAgentSessionEventToSessions(it, event, selectedAgentSessionId) }
+        if (event.sessionId in hydratingAgentSessions) {
+            pendingAgentEvents.getOrPut(event.sessionId) { java.util.concurrent.ConcurrentLinkedQueue() }.add(event)
+            return
+        }
+        _agentChatStates.update { current ->
+            val state = current[event.sessionId] ?: AgentChatState()
+            current + (event.sessionId to applyAgentEvent(state, event))
+        }
+        if (event.type == "turn.completed") {
+            val data = decodeEvent<com.taskai.remote.model.AgentTurnData>(event.data)
+            if (data?.queued != true) {
+                drainQueuedMessage(event.sessionId)
+            }
+        } else if (event.type == "tool.completed") {
+            drainQueuedMessage(event.sessionId)
+        }
+        if (event.type == "exited") {
+            // 会话退出后保留在列表里，由用户关闭。
+        }
+    }
+
+    @Volatile
+    var selectedAgentSessionId: String? = null
+
+    // ------------------------- 任务操作 -------------------------
+
+    fun refreshAll() {
+        loadInitialData()
+    }
+
+    /** 转移会话所有权，成功后会刷新会话目录。 */
+    suspend fun transferSessionOwnership(entry: SessionCatalogEntry): Boolean {
+        return try {
+            api.callVoid(
+                "TransferSessionOwnership",
+                s(entry.kind), s(entry.taskId), s(entry.sessionId), s(entry.ownerId),
+            )
+            refreshSessionCatalog()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            refreshSessionCatalog()
+            false
+        }
+    }
+
+    /** 终端所有权转移后接回快照并加入本地终端列表。 */
+    suspend fun attachTransferredTerminal(entry: SessionCatalogEntry): TerminalRecord? {
+        return try {
+            val snapshot = api.call<TerminalSnapshot>("GetTerminalSnapshot", s(entry.taskId), s(entry.sessionId))
+            val record = TerminalRecord(
+                id = entry.sessionId,
+                taskId = entry.taskId,
+                state = if (snapshot.info.state == "exited") "exited" else "active",
+                title = entry.name,
+                alias = _localUi.value.terminalAliases[terminalEventKey(entry.taskId, entry.sessionId)],
+                command = snapshot.info.command ?: entry.command,
+            )
+            _terminals.update { current ->
+                current.filterNot { it.taskId == entry.taskId && it.id == entry.sessionId } + record
+            }
+            _localUi.update { local ->
+                val next = local.copy(
+                    openTerminals = local.openTerminals.filterNot { it.taskId == entry.taskId && it.terminalId == entry.sessionId } +
+                        OpenTerminalState(taskId = entry.taskId, terminalId = entry.sessionId, alias = record.alias),
+                )
+                localStore.save(next)
+                next
+            }
+            record
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    /** 代理会话所有权转移后获取会话信息并接回历史与回放。 */
+    suspend fun attachTransferredAgent(entry: SessionCatalogEntry): AgentSessionRecord? {
+        return try {
+            val info = api.call<AgentSessionInfo>("GetAgentSession", s(entry.taskId), s(entry.sessionId))
+            val record = registerAgentSession(info)
+            hydrateAgentSession(record)
+            record
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    private fun upsertTask(task: TaskRecord) {
+        _tasks.update { current ->
+            if (current.any { it.id == task.id }) current.map { if (it.id == task.id) task else it }
+            else current + task
+        }
+    }
+
+    suspend fun createTask(
+        title: String,
+        description: String,
+        color: String,
+        extraInfo: List<TaskExtraInfo>,
+        templateFields: Map<String, JsonElement>,
+        lifecycleChains: Map<String, String>,
+    ): TaskRecord? {
+        return try {
+            val rpc = TaskRpcPayloads.createTask(title, description, color, extraInfo, templateFields, lifecycleChains)
+            val task = api.call<TaskRecord>(rpc.method, *rpc.args.toTypedArray())
+            upsertTask(task)
+            task
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun updateTask(
+        taskId: String,
+        title: String,
+        description: String,
+        color: String,
+        extraInfo: List<TaskExtraInfo>,
+        templateFields: Map<String, JsonElement>,
+        lifecycleChains: Map<String, String>,
+    ): TaskRecord? {
+        return try {
+            val rpc = TaskRpcPayloads.updateTask(taskId, title, description, color, extraInfo, templateFields, lifecycleChains)
+            val task = api.call<TaskRecord>(rpc.method, *rpc.args.toTypedArray())
+            upsertTask(task)
+            task
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    fun deleteTasks(taskIds: List<String>) {
+        if (taskIds.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val deleted = api.call<List<TaskRecord>>("DeleteTasks", encodeStrings(taskIds))
+                _tasks.value = deleted
+                val idSet = taskIds.toSet()
+                val removedAgentIds = _agentSessions.value.filter { it.taskId in idSet }.map { it.id }.toSet()
+                _terminals.update { current -> current.filterNot { it.taskId in idSet } }
+                _agentSessions.update { current -> current.filterNot { it.taskId in idSet } }
+                _agentChatStates.update { states -> states - removedAgentIds }
+                _agentQueues.update { queues -> queues - removedAgentIds }
+                _localUi.update { local ->
+                    val notes = local.terminalNotes.filterKeys { key -> key.substringBefore('\u0000') !in idSet }
+                    val next = local.copy(
+                        openTerminals = local.openTerminals.filterNot { it.taskId in idSet },
+                        openAgents = local.openAgents.filterNot { it.taskId in idSet },
+                        terminalNotes = notes,
+                        lastPage = local.lastPage?.takeIf { it.taskId !in idSet },
+                    )
+                    localStore.save(next)
+                    next
+                }
+                titleParsers.keys.removeAll { key -> key.substringBefore('\u0000') in idSet }
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun reorderTasks(status: String, taskIds: List<String>) {
+        viewModelScope.launch {
+            try {
+                _tasks.value = api.call<List<TaskRecord>>("ReorderTasks", s(status), encodeStrings(taskIds))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun setTaskShelved(taskId: String, shelved: Boolean) {
+        viewModelScope.launch {
+            try {
+                _tasks.value = api.call<List<TaskRecord>>("SetTaskShelved", s(taskId), JsonPrimitive(shelved))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun startTask(taskId: String, onResult: ((Boolean) -> Unit)? = null) {
+        pendingStartFeedback.add(taskId)
+        viewModelScope.launch {
+            try {
+                val task = api.call<TaskRecord>("StartTask", s(taskId))
+                upsertTask(task)
+                if (task.status == "running" && pendingStartFeedback.remove(taskId)) {
+                    requestStartFeedback(taskId)
+                }
+                onResult?.invoke(true)
+            } catch (error: Exception) {
+                pendingStartFeedback.remove(taskId)
+                showError(error)
+                onResult?.invoke(false)
+            }
+        }
+    }
+
+    fun finishTask(taskId: String) {
+        viewModelScope.launch {
+            try {
+                upsertTask(api.call<TaskRecord>("FinishTask", s(taskId)))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun retryLifecycle(taskId: String) {
+        viewModelScope.launch {
+            try {
+                upsertTask(api.call<TaskRecord>("RetryTaskLifecycleCommandChain", s(taskId)))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    suspend fun getLifecycleCommandInput(taskId: String): String? {
+        return try {
+            api.call<String>("GetLifecycleCommandInput", s(taskId))
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    fun runTaskCommand(taskId: String, command: String, arguments: List<String>) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("RunTaskCommand", s(taskId), s(command), encodeStrings(arguments))
+                showMessage("命令已执行")
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    // ------------------------- Git 操作 -------------------------
+
+    suspend fun hasTaskGitWorkspace(taskId: String): Boolean {
+        return try {
+            api.call<Boolean>("HasTaskGitWorkspace", s(taskId))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun listTaskGitRepositories(taskId: String, onError: ((String) -> Unit)? = null): List<GitRepositoryRecord>? {
+        return try {
+            api.call<List<GitRepositoryRecord>>("ListTaskGitRepositories", s(taskId))
+        } catch (error: Exception) {
+            onError?.invoke(error.message ?: "读取 Git 仓库失败")
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun commitTaskGitRepository(taskId: String, repositoryPath: String, message: String, onError: ((String) -> Unit)? = null): GitRepositoryRecord? {
+        return try {
+            api.call<GitRepositoryRecord>("CommitTaskGitRepository", s(taskId), s(repositoryPath), s(message))
+        } catch (error: Exception) {
+            onError?.invoke(error.message ?: "提交失败")
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun publishTaskGitRepository(taskId: String, repositoryPath: String, onError: ((String) -> Unit)? = null): GitRepositoryRecord? {
+        return try {
+            api.call<GitRepositoryRecord>("PublishTaskGitRepository", s(taskId), s(repositoryPath))
+        } catch (error: Exception) {
+            onError?.invoke(error.message ?: "发布失败")
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun syncTaskGitRepository(taskId: String, repositoryPath: String, onError: ((String) -> Unit)? = null): GitRepositoryRecord? {
+        return try {
+            api.call<GitRepositoryRecord>("SyncTaskGitRepository", s(taskId), s(repositoryPath))
+        } catch (error: Exception) {
+            onError?.invoke(error.message ?: "同步失败")
+            showError(error)
+            null
+        }
+    }
+
+    // ------------------------- 终端 -------------------------
+
+    suspend fun createTerminal(taskId: String, columns: Int = 100, rows: Int = 30): TerminalRecord? {
+        return try {
+            val info = api.call<TerminalInfo>("CreateTerminal", s(taskId), JsonPrimitive(columns), JsonPrimitive(rows))
+            registerTerminal(info)
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun createCommandTerminal(
+        taskId: String,
+        command: String,
+        arguments: List<String>,
+        columns: Int = 100,
+        rows: Int = 30,
+    ): TerminalRecord? {
+        return try {
+            val info = api.call<TerminalInfo>(
+                "CreateCommandTerminal",
+                s(taskId), s(command), encodeStrings(arguments), JsonPrimitive(columns), JsonPrimitive(rows),
+            )
+            registerTerminal(info)
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun executeTaskMenuCommand(taskId: String, itemId: String, columns: Int = 100, rows: Int = 30): TerminalRecord? {
+        return try {
+            val result = api.call<TaskMenuCommandResult>(
+                "ExecuteTaskMenuCommand",
+                s(taskId), s(itemId), JsonPrimitive(columns), JsonPrimitive(rows),
+            )
+            result.terminal?.let { registerTerminal(it) }
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    private fun registerTerminal(info: TerminalInfo): TerminalRecord {
+        val key = terminalEventKey(info.taskId, info.id)
+        val alias = _localUi.value.terminalAliases[key]
+        val record = TerminalRecord(
+            id = info.id,
+            taskId = info.taskId,
+            state = if (info.state == "exited") "exited" else "active",
+            command = info.command,
+            alias = alias,
+        )
+        _terminals.update { current ->
+            if (current.any { it.id == record.id && it.taskId == record.taskId }) {
+                current.map { if (it.id == record.id && it.taskId == record.taskId) record.copy(title = it.title, realtimeStatus = it.realtimeStatus) else it }
+            } else current + record
+        }
+        _localUi.update { local ->
+            val next = local.copy(
+                openTerminals = local.openTerminals.filterNot { it.taskId == info.taskId && it.terminalId == info.id } +
+                    OpenTerminalState(taskId = info.taskId, terminalId = info.id, alias = alias),
+            )
+            localStore.save(next)
+            next
+        }
+        return record
+    }
+
+    suspend fun terminalSnapshot(taskId: String, terminalId: String): TerminalSnapshot? {
+        return try {
+            api.call<TerminalSnapshot>("GetTerminalSnapshot", s(taskId), s(terminalId))
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    fun writeTerminal(taskId: String, terminalId: String, data: String) {
+        if (data.isEmpty()) return
+        terminalOps.trySend(TerminalOp.Write(taskId, terminalId, data))
+    }
+
+    fun resizeTerminal(taskId: String, terminalId: String, columns: Int, rows: Int) {
+        terminalOps.trySend(TerminalOp.Resize(taskId, terminalId, columns, rows))
+    }
+
+    fun selectTerminal(taskId: String, terminalId: String) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("SelectTerminal", s(taskId), s(terminalId))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun clearSelectedTerminal() {
+        viewModelScope.launch {
+            try {
+                api.callVoid("ClearSelectedTerminal")
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun closeTerminal(taskId: String, terminalId: String) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("CloseTerminal", s(taskId), s(terminalId))
+                _terminals.update { current ->
+                    current.filterNot { it.taskId == taskId && it.id == terminalId }
+                }
+                val key = terminalEventKey(taskId, terminalId)
+                removeOpenSession("terminal", taskId, terminalId)
+                clearTerminalNotes(key)
+                titleParsers.remove(key)
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun setTerminalAlias(taskId: String, terminalId: String, alias: String?) {
+        val key = terminalEventKey(taskId, terminalId)
+        val trimmed = alias?.trim().orEmpty()
+        _terminals.update { current ->
+            current.map { terminal ->
+                if (terminal.taskId == taskId && terminal.id == terminalId) {
+                    terminal.copy(alias = trimmed.ifEmpty { null })
+                } else terminal
+            }
+        }
+        _localUi.update { local ->
+            val aliases = local.terminalAliases.toMutableMap()
+            if (trimmed.isEmpty()) aliases.remove(key) else aliases[key] = trimmed
+            val next = local.copy(
+                terminalAliases = aliases,
+                openTerminals = local.openTerminals.map { open ->
+                    if (open.taskId == taskId && open.terminalId == terminalId) {
+                        open.copy(alias = trimmed.ifEmpty { null })
+                    } else open
+                },
+            )
+            localStore.save(next)
+            next
+        }
+    }
+
+    fun terminalAlias(taskId: String, terminalId: String): String? =
+        _localUi.value.terminalAliases[terminalEventKey(taskId, terminalId)]
+
+    fun terminalNotes(taskId: String, terminalId: String): List<TerminalNoteEntry> =
+        notesForKey(terminalEventKey(taskId, terminalId))
+
+    fun notesForKey(key: String): List<TerminalNoteEntry> =
+        _localUi.value.terminalNotes[key].orEmpty()
+
+    fun addTerminalNote(taskId: String, terminalId: String, original: String, note: String) {
+        addNoteForKey(terminalEventKey(taskId, terminalId), original, note)
+    }
+
+    fun addNoteForKey(key: String, original: String, note: String) {
+        val trimmedNote = note.trim()
+        if (trimmedNote.isEmpty()) return
+        _localUi.update { local ->
+            val notes = local.terminalNotes.toMutableMap()
+            notes[key] = notes[key].orEmpty() + TerminalNoteEntry(original = original.trim(), note = trimmedNote)
+            val next = local.copy(terminalNotes = notes)
+            localStore.save(next)
+            next
+        }
+    }
+
+    fun clearTerminalNotes(taskId: String, terminalId: String) {
+        clearNotesForKey(terminalEventKey(taskId, terminalId))
+    }
+
+    fun clearNotesForKey(key: String) {
+        _localUi.update { local ->
+            if (!local.terminalNotes.containsKey(key)) local
+            else {
+                val notes = local.terminalNotes.toMutableMap()
+                notes.remove(key)
+                val next = local.copy(terminalNotes = notes)
+                localStore.save(next)
+                next
+            }
+        }
+    }
+
+    private fun clearTerminalNotes(key: String) {
+        clearNotesForKey(key)
+    }
+
+    fun noteClearAfterAction(key: String): Boolean = _localUi.value.noteClearAfterAction[key] ?: true
+
+    fun setNoteClearAfterAction(key: String, clear: Boolean) {
+        _localUi.update { local ->
+            val next = local.copy(noteClearAfterAction = local.noteClearAfterAction + (key to clear))
+            localStore.save(next)
+            next
+        }
+    }
+
+    // ------------------------- Agent 会话 -------------------------
+
+    suspend fun startAgentChat(taskId: String, agent: String, command: String = ""): AgentSessionRecord? {
+        return try {
+            val info = api.call<AgentSessionInfo>("StartAgentChat", s(taskId), s(agent), s(command))
+            registerAgentSession(info)
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun resumeAgentChat(taskId: String, agent: String, sessionRef: String, command: String = ""): AgentSessionRecord? {
+        return try {
+            val info = api.call<AgentSessionInfo>("ResumeAgentChat", s(taskId), s(agent), s(sessionRef), s(command))
+            val record = registerAgentSession(info)
+            hydrateAgentSession(record)
+            record
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun forkAgentChat(session: AgentSessionRecord, prompt: String = ""): AgentSessionRecord? {
+        return try {
+            val info = api.call<AgentSessionInfo>("ForkAgentChat", s(session.taskId), s(session.id))
+            val record = registerAgentSession(info)
+            if (prompt.isBlank()) {
+                val source = _agentChatStates.value[session.id]
+                if (source != null && _agentChatStates.value[record.id] == null) {
+                    _agentChatStates.update { it + (record.id to source.copy(items = source.items.map { item -> item.copy() })) }
+                }
+            }
+            hydrateAgentSession(record)
+            if (prompt.isNotBlank()) {
+                sendAgentMessage(record, listOf(AgentInputPart(type = "text", text = prompt)), prompt, emptyList())
+            }
+            record
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    fun clearAgentChat(session: AgentSessionRecord) {
+        _agentChatStates.update { it + (session.id to AgentChatState()) }
+        historyCursors.remove(session.id)
+        historyHasMore.remove(session.id)
+        historyLoading.remove(session.id)
+        hydratedAgentSessions.add(session.id)
+    }
+
+    suspend fun restartAgentChat(session: AgentSessionRecord): AgentSessionRecord? {
+        closeAgentChat(session)
+        return startAgentChat(session.taskId, session.info.agent, session.info.command.orEmpty())
+    }
+
+    suspend fun retryReadOnlyAgentSession(session: AgentSessionRecord): AgentSessionRecord? {
+        val ref = session.info.sessionRef?.takeIf { it.isNotBlank() } ?: return null
+        return try {
+            val info = api.call<AgentSessionInfo>(
+                "ResumeAgentChat",
+                s(session.taskId), s(session.info.agent), s(ref), s(session.info.command.orEmpty()),
+            )
+            val oldChat = _agentChatStates.value[session.id]
+            val oldCursor = historyCursors[session.id].orEmpty()
+            val oldHasMore = historyHasMore[session.id] ?: false
+            _agentSessions.update { current -> current.filterNot { it.id == session.id } }
+            _agentChatStates.update { it - session.id }
+            _agentQueues.update { it - session.id }
+            hydratedAgentSessions.remove(session.id)
+            removeOpenSession("agent", session.taskId, session.id)
+            val record = registerAgentSession(info).copy(alias = session.alias)
+            if (oldChat != null) {
+                _agentChatStates.update { it + (record.id to oldChat) }
+                historyCursors[record.id] = oldCursor
+                historyHasMore[record.id] = oldHasMore
+            }
+            hydrateAgentSession(record)
+            record
+        } catch (error: Exception) {
+            showError(error)
+            _agentSessions.update { current ->
+                current.map { if (it.id == session.id) it.copy(error = errorMessage(error)) else it }
+            }
+            null
+        }
+    }
+
+    private fun registerAgentSession(info: AgentSessionInfo): AgentSessionRecord {
+        val alias = _localUi.value.agentAliases[info.id]
+        val record = createAgentSessionRecord(info).copy(alias = alias)
+        _agentSessions.update { current ->
+            if (current.any { it.id == record.id }) current.map { if (it.id == record.id) record else it }
+            else current + record
+        }
+        _localUi.update { local ->
+            val next = local.copy(
+                openAgents = local.openAgents.filterNot { it.taskId == info.taskId && it.sessionId == info.id } +
+                    OpenAgentState(taskId = info.taskId, sessionId = info.id, agent = info.agent, sessionRef = info.sessionRef, alias = alias, command = info.command),
+            )
+            localStore.save(next)
+            next
+        }
+        return record
+    }
+
+    /** 拉取会话快照和历史，和实时事件组合成本地聊天状态。 */
+    suspend fun hydrateAgentSession(session: AgentSessionRecord) {
+        if (!hydratedAgentSessions.add(session.id)) return
+        hydratingAgentSessions.add(session.id)
+        pendingAgentEvents.remove(session.id)
+        try {
+            val snapshot = try {
+                api.call<AgentSessionSnapshot>("GetAgentSessionSnapshot", s(session.taskId), s(session.id))
+            } catch (_: Exception) {
+                AgentSessionSnapshot(info = session.info)
+            }
+            agentSnapshotSeq[session.id] = snapshot.seq
+            val historyItems = mutableListOf<AgentChatItem>()
+            if (!snapshot.info.sessionRef.isNullOrBlank()) {
+                try {
+                    val page = api.call<AgentHistoryPage>(
+                        "ReadAgentSessionHistory",
+                        s(session.taskId), s(snapshot.info.agent), s(snapshot.info.sessionRef), s(""),
+                    )
+                    historyItems += page.items.map { it.toChatItem() }
+                    historyCursors[session.id] = page.nextCursor
+                    historyHasMore[session.id] = page.hasMore
+                } catch (_: Exception) {
+                }
+            }
+            var state = applyAgentReplay(historyItems, snapshot.events)
+            val buffered = pendingAgentEvents.remove(session.id)
+            if (buffered != null) {
+                while (true) {
+                    val event = buffered.poll() ?: break
+                    if (event.seq > 0 && event.seq <= snapshot.seq) continue
+                    state = applyAgentEvent(state, event)
+                }
+            }
+            _agentChatStates.update { it + (session.id to state) }
+            var updatedRecord = createAgentSessionRecord(snapshot.info).copy(alias = session.alias)
+            for (event in snapshot.events) {
+                updatedRecord = applyAgentSessionEvent(updatedRecord, event)
+            }
+            updatedRecord = updatedRecord.copy(alias = session.alias, status = session.status.takeIf { it == "unread" } ?: updatedRecord.status)
+            _agentSessions.update { current -> current.map { if (it.id == session.id) updatedRecord else it } }
+        } catch (_: Exception) {
+            hydratedAgentSessions.remove(session.id)
+        } finally {
+            hydratingAgentSessions.remove(session.id)
+            pendingAgentEvents.remove(session.id)
+        }
+    }
+
+    private fun AgentHistoryItem.toChatItem(): AgentChatItem = AgentChatItem(
+        id = id,
+        kind = kind,
+        text = text,
+        name = name,
+        title = title,
+        status = status,
+        input = input,
+        output = output,
+        error = error,
+        exitCode = exitCode,
+        durationMs = durationMs,
+        filePath = filePath,
+        additions = additions,
+        deletions = deletions,
+        diff = diff,
+    )
+
+    suspend fun listAgentSessionHistory(taskId: String): List<AgentHistorySummary>? {
+        return try {
+            api.call<List<AgentHistorySummary>>("ListAgentSessionHistory", s(taskId))
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun loadOlderAgentHistory(session: AgentSessionRecord): Boolean {
+        if (historyLoading[session.id] == true) return false
+        val cursor = historyCursors[session.id].orEmpty()
+        if (cursor.isEmpty() || historyHasMore[session.id] == false) return false
+        historyLoading[session.id] = true
+        return try {
+            val page = api.call<AgentHistoryPage>(
+                "ReadAgentSessionHistory",
+                s(session.taskId), s(session.info.agent), s(session.info.sessionRef.orEmpty()), s(cursor),
+            )
+            val older = page.items.map { it.toChatItem() }
+            _agentChatStates.update { current ->
+                val existing = current[session.id] ?: AgentChatState()
+                val existingIds = existing.items.map { it.id }.toSet()
+                val toPrepend = older.filterNot { it.id in existingIds }
+                current + (session.id to existing.copy(items = toPrepend + existing.items))
+            }
+            historyCursors[session.id] = page.nextCursor
+            historyHasMore[session.id] = page.hasMore
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        } finally {
+            historyLoading[session.id] = false
+        }
+    }
+
+    fun agentHistoryHasMore(sessionId: String): Boolean = historyHasMore[sessionId] ?: false
+
+    suspend fun sendAgentMessage(
+        session: AgentSessionRecord,
+        parts: List<AgentInputPart>,
+        text: String,
+        attachments: List<com.taskai.remote.model.AgentAttachment> = emptyList(),
+    ): Boolean {
+        val messageId = newMessageId()
+        _agentChatStates.update { current ->
+            val state = current[session.id] ?: AgentChatState()
+            current + (session.id to appendUserMessage(state, messageId, text, attachments))
+        }
+        return try {
+            api.callVoid("SendAgentMessage", s(session.taskId), s(session.id), encodeParts(withMessageId(parts, messageId)))
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun steerAgentMessage(session: AgentSessionRecord, queued: QueuedAgentMessage): Boolean {
+        val messageId = newMessageId()
+        return try {
+            api.callVoid("SteerAgentMessage", s(session.taskId), s(session.id), encodeParts(withMessageId(queued.parts, messageId)))
+            removeQueuedMessage(session.id, queued.id)
+            _agentChatStates.update { current ->
+                val state = current[session.id] ?: AgentChatState()
+                if (state.items.any { it.id == messageId && it.kind == "user" }) current
+                else current + (session.id to appendUserMessage(state, messageId, queued.text.ifBlank { "（附件）" }, queued.attachments))
+            }
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    fun enqueueAgentMessage(
+        sessionId: String,
+        parts: List<AgentInputPart>,
+        text: String,
+        attachments: List<com.taskai.remote.model.AgentAttachment> = emptyList(),
+    ) {
+        val message = QueuedAgentMessage(
+            id = "queued-${UUID.randomUUID()}",
+            text = text,
+            parts = parts,
+            attachments = attachments,
+        )
+        _agentQueues.update { current ->
+            current + (sessionId to (current[sessionId].orEmpty() + message))
+        }
+    }
+
+    fun editQueuedMessage(sessionId: String, messageId: String, text: String) {
+        val trimmed = text.trim()
+        _agentQueues.update { current ->
+            val updated = current[sessionId].orEmpty().map { queued ->
+                if (queued.id != messageId) queued
+                else {
+                    val hasText = queued.parts.any { it.type == "text" }
+                    val parts = if (hasText) {
+                        var replaced = false
+                        queued.parts.mapNotNull { part ->
+                            if (part.type != "text") part
+                            else if (!replaced) {
+                                replaced = true
+                                if (trimmed.isEmpty()) null else part.copy(text = trimmed)
+                            } else null
+                        }.let { filtered ->
+                            if (filtered.none { it.type == "text" } && trimmed.isNotEmpty()) {
+                                filtered + AgentInputPart(type = "text", text = trimmed)
+                            } else filtered
+                        }
+                    } else if (trimmed.isNotEmpty()) {
+                        listOf(AgentInputPart(type = "text", text = trimmed)) + queued.parts
+                    } else queued.parts
+                    queued.copy(text = trimmed, parts = parts)
+                }
+            }
+            current + (sessionId to updated)
+        }
+    }
+
+    fun removeQueuedMessage(sessionId: String, messageId: String) {
+        _agentQueues.update { current ->
+            current + (sessionId to current[sessionId].orEmpty().filterNot { it.id == messageId })
+        }
+    }
+
+    private fun drainQueuedMessage(sessionId: String) {
+        val session = _agentSessions.value.firstOrNull { it.id == sessionId } ?: return
+        if (session.status == "question") return
+        val queue = _agentQueues.value[sessionId].orEmpty()
+        val next = queue.firstOrNull() ?: return
+        if (session.state == "working") {
+            if (!autoSteeringSessions.add(sessionId)) return
+            viewModelScope.launch {
+                try {
+                    val current = _agentSessions.value.firstOrNull { it.id == sessionId }
+                    if (current != null && current.state == "working") {
+                        val sent = steerAgentMessage(current, next)
+                        if (sent) {
+                            val after = _agentSessions.value.firstOrNull { it.id == sessionId }
+                            if (after?.state == "idle") {
+                                autoSteeringSessions.remove(sessionId)
+                                drainQueuedMessage(sessionId)
+                                return@launch
+                            }
+                        }
+                    }
+                } finally {
+                    autoSteeringSessions.remove(sessionId)
+                }
+            }
+            return
+        }
+        if (session.state == "idle") {
+            removeQueuedMessage(sessionId, next.id)
+            viewModelScope.launch {
+                sendAgentMessage(session, next.parts, next.text.ifBlank { "（附件）" }, next.attachments)
+            }
+        }
+    }
+
+    fun respondAgentApproval(session: AgentSessionRecord, requestId: String, decision: String) {
+        _agentChatStates.update { current ->
+            val state = current[session.id]
+            current + (session.id to resolveAgentApproval(state, requestId, decision))
+        }
+        _agentSessions.update { current ->
+            current.map { if (it.id == session.id && it.status == "question") it.copy(status = if (it.state == "working") "working" else "idle") else it }
+        }
+        viewModelScope.launch {
+            try {
+                api.callVoid("RespondAgentApproval", s(session.taskId), s(session.id), s(requestId), s(decision))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun answerAgentQuestion(session: AgentSessionRecord, requestId: String, answers: List<AgentQuestionAnswer>) {
+        _agentChatStates.update { current ->
+            val state = current[session.id]
+            current + (session.id to resolveAgentQuestion(state, requestId))
+        }
+        viewModelScope.launch {
+            try {
+                api.callVoid(
+                    "AnswerAgentQuestion",
+                    s(session.taskId), s(session.id), s(requestId),
+                    AppJson.encodeToJsonElement(ListSerializer(AgentQuestionAnswer.serializer()), answers),
+                )
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun interruptAgentTurn(session: AgentSessionRecord) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("InterruptAgentTurn", s(session.taskId), s(session.id))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun setAgentPermissionMode(session: AgentSessionRecord, mode: String) {
+        _agentSessions.update { current ->
+            current.map { if (it.id == session.id) it.copy(info = it.info.copy(mode = mode)) else it }
+        }
+        viewModelScope.launch {
+            try {
+                api.callVoid("SetAgentPermissionMode", s(session.taskId), s(session.id), s(mode))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun setAgentModel(session: AgentSessionRecord, model: String) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("SetAgentModel", s(session.taskId), s(session.id), s(model))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun setAgentEffort(session: AgentSessionRecord, effort: String) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("SetAgentEffort", s(session.taskId), s(session.id), s(effort))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun closeAgentChat(session: AgentSessionRecord) {
+        _agentSessions.update { current -> current.filterNot { it.id == session.id } }
+        _agentChatStates.update { it - session.id }
+        _agentQueues.update { it - session.id }
+        hydratedAgentSessions.remove(session.id)
+        removeOpenSession("agent", session.taskId, session.id)
+        viewModelScope.launch {
+            try {
+                api.callVoid("CloseAgentChat", s(session.taskId), s(session.id))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun compactAgentChat(session: AgentSessionRecord) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("CompactAgentChat", s(session.taskId), s(session.id))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    suspend fun askAgentSideQuestion(
+        session: AgentSessionRecord,
+        question: String,
+        history: List<AgentSideQuestionTurn>,
+    ): String? {
+        return try {
+            api.call<String>(
+                "AskAgentSideQuestion",
+                s(session.taskId), s(session.id), s(question),
+                AppJson.encodeToJsonElement(ListSerializer(AgentSideQuestionTurn.serializer()), history),
+            )
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    fun askAgentSideQuestionEntry(session: AgentSessionRecord, question: String) {
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return
+        val existing = _agentSideQuestions.value[session.id].orEmpty()
+        if (existing.any { it.pending }) {
+            showErrorText("当前会话已有旁问正在等待答案，请稍后再试")
+            return
+        }
+        val entry = AgentSideQuestionEntry(id = "side-${System.currentTimeMillis()}-${java.util.UUID.randomUUID().toString().take(6)}", question = trimmed, pending = true)
+        _agentSideQuestions.update { it + (session.id to (it[session.id].orEmpty() + entry)) }
+        val history = existing.filter { !it.pending && it.error == null && !it.answer.isNullOrBlank() }
+            .map { AgentSideQuestionTurn(question = it.question, response = it.answer.orEmpty()) }
+        viewModelScope.launch {
+            val answer = askAgentSideQuestion(session, trimmed, history)
+            _agentSideQuestions.update { current ->
+                current + (session.id to current[session.id].orEmpty().map { item ->
+                    if (item.id == entry.id) item.copy(pending = false, answer = answer, error = if (answer == null) "旁问请求失败" else null) else item
+                })
+            }
+        }
+    }
+
+    fun deleteAgentSideQuestion(sessionId: String, entryId: String) {
+        _agentSideQuestions.update { current ->
+            val entries = current[sessionId].orEmpty()
+            current + (sessionId to entries.filterNot { it.id == entryId })
+        }
+    }
+
+    fun clearAgentSideQuestions(sessionId: String) {
+        _agentSideQuestions.update { it + (sessionId to emptyList()) }
+    }
+
+    suspend fun confirmAgentSideQuestion(session: AgentSessionRecord, entry: AgentSideQuestionEntry): AgentSessionRecord? {
+        val lines = mutableListOf("请使用工具读取相关文件确认这个旁问：${entry.question}")
+        entry.answer?.takeIf { it.isNotBlank() }?.let { lines.add("之前的初步回答：$it") }
+        return forkAgentChat(session, lines.joinToString("\n"))
+    }
+
+    suspend fun planAgentTruncate(session: AgentSessionRecord, messageId: String): AgentTruncatePlan? {
+        return try {
+            api.call<AgentTruncatePlan>("PlanAgentTruncate", s(session.taskId), s(session.id), s(messageId))
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun truncateAgentChat(session: AgentSessionRecord, messageId: String): Boolean {
+        return try {
+            val page = api.call<AgentHistoryPage>("TruncateAgentChat", s(session.taskId), s(session.id), s(messageId))
+            _agentChatStates.update { current ->
+                current + (session.id to AgentChatState(items = page.items.map { it.toChatItem() }))
+            }
+            historyCursors[session.id] = page.nextCursor
+            historyHasMore[session.id] = page.hasMore
+            _agentSessions.update { current ->
+                current.map { item ->
+                    if (item.id == session.id) {
+                        val state = if (item.state == "working" || item.state == "starting") "idle" else item.state
+                        val status = if (item.status == "question" || item.status == "working") "idle" else item.status
+                        item.copy(info = item.info.copy(state = state), status = status)
+                    } else item
+                }
+            }
+            _agentQueues.update { it + (session.id to emptyList()) }
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun validateAgentMessageAttachments(session: AgentSessionRecord, attachmentIds: List<String>): Boolean {
+        if (attachmentIds.isEmpty()) return true
+        return try {
+            api.callVoid("ValidateAgentMessageAttachments", s(session.taskId), s(session.id), encodeStrings(attachmentIds))
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun addAgentAttachmentData(session: AgentSessionRecord, name: String, mediaType: String, data: String): List<com.taskai.remote.model.AgentAttachment>? {
+        return try {
+            api.call<List<com.taskai.remote.model.AgentAttachment>>(
+                "AddAgentAttachmentData",
+                s(session.taskId), s(session.id), s(name), s(mediaType), s(data),
+            )
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    fun removeAgentAttachment(session: AgentSessionRecord, attachmentId: String) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("RemoveAgentAttachment", s(session.taskId), s(session.id), s(attachmentId))
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    fun setAgentAlias(sessionId: String, alias: String?) {
+        val trimmed = alias?.trim().orEmpty()
+        _agentSessions.update { current ->
+            current.map { if (it.id == sessionId) it.copy(alias = trimmed.ifEmpty { null }) else it }
+        }
+        _localUi.update { local ->
+            val aliases = local.agentAliases.toMutableMap()
+            if (trimmed.isEmpty()) aliases.remove(sessionId) else aliases[sessionId] = trimmed
+            val next = local.copy(
+                agentAliases = aliases,
+                openAgents = local.openAgents.map { open ->
+                    if (open.sessionId == sessionId) open.copy(alias = trimmed.ifEmpty { null }) else open
+                },
+            )
+            localStore.save(next)
+            next
+        }
+    }
+
+    fun selectAgentSession(session: AgentSessionRecord?) {
+        selectedAgentSessionId = session?.id
+    }
+
+    // ------------------------- 设置与辅助数据 -------------------------
+
+    suspend fun saveSettings(next: SettingsRecord): SettingsRecord? {
+        return try {
+            val payload = buildSettingsPayload(normalizeSettingsRecord(next))
+            val saved = api.callWith("SaveSettings", SettingsRecord.serializer(), payload)
+            _settings.value = normalizeSettingsRecord(saved)
+            showMessage("设置已保存")
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    /** 首次选择会话界面样式时立即保存，不弹成功提示，失败保持选择框打开。 */
+    suspend fun saveAgentChatDisplayStyle(style: String): Boolean {
+        val current = _settings.value ?: return false
+        val normalized = com.taskai.remote.model.normalizeAgentChatDisplayStyle(style)
+        if (normalized.isEmpty()) return false
+        return try {
+            val payload = buildSettingsPayload(current.copy(agentChatDisplayStyle = normalized))
+            val saved = api.callWith("SaveSettings", SettingsRecord.serializer(), payload)
+            _settings.value = normalizeSettingsRecord(saved)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    private fun buildSettingsPayload(next: SettingsRecord): JsonObject =
+        TaskRpcPayloads.settingsPayload(next, _settings.value)
+
+    suspend fun refreshExtraInfoData() {
+        try {
+            coroutineScope {
+                val templates = async { api.call<List<ExtraInfoTemplate>>("ListExtraInfoTemplates") }
+                val infos = async { api.call<List<ExtraInfo>>("ListExtraInfos") }
+                _extraInfoTemplates.value = templates.await()
+                _extraInfos.value = infos.await()
+            }
+        } catch (error: Exception) {
+            showError(error)
+        }
+    }
+
+    suspend fun saveExtraInfo(info: ExtraInfo): ExtraInfo? {
+        return try {
+            val saved = api.call<ExtraInfo>("SaveExtraInfo", AppJson.encodeToJsonElement(ExtraInfo.serializer(), info))
+            refreshExtraInfoData()
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteExtraInfo(infoId: String): Boolean {
+        return try {
+            api.callVoid("DeleteExtraInfo", s(infoId))
+            refreshExtraInfoData()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun saveExtraInfoTemplate(template: ExtraInfoTemplate): ExtraInfoTemplate? {
+        return try {
+            val saved = api.call<ExtraInfoTemplate>("SaveExtraInfoTemplate", AppJson.encodeToJsonElement(ExtraInfoTemplate.serializer(), template))
+            refreshExtraInfoData()
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteExtraInfoTemplate(templateId: String): Boolean {
+        return try {
+            api.callVoid("DeleteExtraInfoTemplate", s(templateId))
+            refreshExtraInfoData()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun saveExtraInfoCatalogue(name: String): String? {
+        return try {
+            val saved = api.call<String>("SaveExtraInfoCatalogue", s(name))
+            refreshExtraInfoData()
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteExtraInfoCatalogue(name: String): Boolean {
+        return try {
+            api.callVoid("DeleteExtraInfoCatalogue", s(name))
+            refreshExtraInfoData()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun listServerDirectories(path: String): ServerDirectoryListing? {
+        return try {
+            api.call<ServerDirectoryListing>("ListServerDirectories", s(path))
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun saveQuickInput(input: QuickInput): QuickInput? {
+        return try {
+            val saved = api.call<QuickInput>("SaveQuickInput", AppJson.encodeToJsonElement(QuickInput.serializer(), input))
+            _quickInputs.value = api.call<List<QuickInput>>("ListQuickInputs")
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteQuickInput(inputId: String): Boolean {
+        return try {
+            api.callVoid("DeleteQuickInput", s(inputId))
+            _quickInputs.value = api.call<List<QuickInput>>("ListQuickInputs")
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun reorderQuickInputs(ids: List<String>): Boolean {
+        return try {
+            _quickInputs.value = api.call<List<QuickInput>>("ReorderQuickInputs", encodeStrings(ids))
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun refreshLifecycleData() {
+        try {
+            coroutineScope {
+                val commands = async { api.call<List<LifecycleCommand>>("ListLifecycleCommands") }
+                val chains = async { api.call<List<LifecycleCommandChain>>("ListLifecycleCommandChains") }
+                val presets = async { api.call<List<LifecyclePreset>>("ListLifecyclePresets") }
+                _lifecycleCommands.value = commands.await()
+                _lifecycleChains.value = chains.await()
+                _lifecyclePresets.value = presets.await()
+            }
+        } catch (error: Exception) {
+            showError(error)
+        }
+    }
+
+    suspend fun saveLifecycleCommand(command: LifecycleCommand): LifecycleCommand? {
+        return try {
+            val saved = api.call<LifecycleCommand>("SaveLifecycleCommand", AppJson.encodeToJsonElement(LifecycleCommand.serializer(), command))
+            refreshLifecycleData()
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteLifecycleCommand(id: String): Boolean {
+        return try {
+            api.callVoid("DeleteLifecycleCommand", s(id))
+            refreshLifecycleData()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun saveLifecycleChain(chain: LifecycleCommandChain): LifecycleCommandChain? {
+        return try {
+            val saved = api.call<LifecycleCommandChain>("SaveLifecycleCommandChain", AppJson.encodeToJsonElement(LifecycleCommandChain.serializer(), chain))
+            refreshLifecycleData()
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun copyLifecycleChain(chainId: String): LifecycleCommandChain? {
+        return try {
+            val copied = api.call<LifecycleCommandChain>("CopyLifecycleCommandChain", s(chainId))
+            refreshLifecycleData()
+            copied
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteLifecycleChain(id: String): Boolean {
+        return try {
+            api.callVoid("DeleteLifecycleCommandChain", s(id))
+            refreshLifecycleData()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun saveLifecyclePreset(preset: LifecyclePreset): LifecyclePreset? {
+        return try {
+            val saved = api.call<LifecyclePreset>("SaveLifecyclePreset", AppJson.encodeToJsonElement(LifecyclePreset.serializer(), preset))
+            refreshLifecycleData()
+            saved
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun copyLifecyclePreset(presetId: String): LifecyclePreset? {
+        return try {
+            val copied = api.call<LifecyclePreset>("CopyLifecyclePreset", s(presetId))
+            refreshLifecycleData()
+            copied
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun deleteLifecyclePreset(id: String): Boolean {
+        return try {
+            api.callVoid("DeleteLifecyclePreset", s(id))
+            refreshLifecycleData()
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun saveDefaultLifecyclePreset(presetId: String): Boolean {
+        return try {
+            _settings.value = normalizeSettingsRecord(api.call<SettingsRecord>("SaveDefaultLifecyclePreset", s(presetId)))
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun getGitLabImportDefaults(): GitLabConnectionDefaults? {
+        return try {
+            api.call<GitLabConnectionDefaults>("GetGitLabImportDefaults")
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun saveGitLabImportDefaults(address: String, username: String, token: String): Boolean {
+        return try {
+            api.callVoid("SaveGitLabImportDefaults", s(address), s(username), s(token))
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun listGitLabProjects(address: String, username: String, token: String): GitLabProjectListResult? {
+        return try {
+            api.call<GitLabProjectListResult>("ListGitLabProjects", s(address), s(username), s(token))
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    suspend fun importGitLabProjects(
+        projects: List<com.taskai.remote.model.GitLabProject>,
+        mode: String,
+    ): GitLabImportResult? {
+        return try {
+            api.call<GitLabImportResult>(
+                "ImportGitLabProjects",
+                AppJson.encodeToJsonElement(ListSerializer(com.taskai.remote.model.GitLabProject.serializer()), projects),
+                s(mode),
+            ).also {
+                refreshTasks()
+                refreshExtraInfoData()
+            }
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    // ------------------------- 本端状态辅助 -------------------------
+
+    private fun removeOpenSession(kind: String, taskId: String, sessionId: String) {
+        _localUi.update { local ->
+            val next = when (kind) {
+                "terminal" -> local.copy(
+                    openTerminals = local.openTerminals.filterNot { it.taskId == taskId && it.terminalId == sessionId },
+                    lastPage = local.lastPage?.let { page ->
+                        if (page.kind == "terminal" && page.taskId == taskId && page.terminalId == sessionId) {
+                            LastPageState(kind = "task", taskId = taskId, listAware = true)
+                        } else page
+                    },
+                )
+                "agent" -> local.copy(
+                    openAgents = local.openAgents.filterNot { it.taskId == taskId && it.sessionId == sessionId },
+                    lastPage = local.lastPage?.let { page ->
+                        if (page.kind == "agent" && page.taskId == taskId && page.agentSessionId == sessionId) {
+                            LastPageState(kind = "task", taskId = taskId, listAware = true)
+                        } else page
+                    },
+                )
+                else -> local
+            }
+            localStore.save(next)
+            next
+        }
+    }
+
+    /** 将用户选择的图片缩放或视频复制到应用私有目录，仅作为本机背景，不上传服务端。 */
+    fun setLocalBackgroundFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val context = getApplication<Application>()
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+            val displayName = queryDisplayName(context, uri)
+            val extension = displayName.substringAfterLast('.', "").lowercase()
+            val isVideo = mime.startsWith("video/") ||
+                extension in setOf("mp4", "webm", "mkv", "mov", "m4v", "3gp", "avi")
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val dir = File(context.filesDir, "app-background").apply { mkdirs() }
+                    if (isVideo) {
+                        val targetExtension = when {
+                            mime.contains("webm") || extension == "webm" -> "webm"
+                            mime.contains("quicktime") || extension == "mov" -> "mov"
+                            mime.contains("matroska") || extension == "mkv" -> "mkv"
+                            else -> "mp4"
+                        }
+                        val target = File(dir, "video-${System.currentTimeMillis()}.$targetExtension")
+                        val copiedBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(target).use { output -> input.copyTo(output) }
+                        } ?: 0L
+                        if (copiedBytes <= 0L || target.length() <= 0L) {
+                            target.delete()
+                            return@withContext null
+                        }
+                        val playable = runCatching {
+                            val retriever = MediaMetadataRetriever()
+                            try {
+                                retriever.setDataSource(target.absolutePath)
+                                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes" ||
+                                    (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) > 0L
+                            } finally {
+                                retriever.release()
+                            }
+                        }.getOrDefault(false)
+                        if (!playable) {
+                            target.delete()
+                            return@withContext null
+                        }
+                        dir.listFiles()?.forEach { file -> if (file.absolutePath != target.absolutePath) file.delete() }
+                        target.absolutePath
+                    } else {
+                        val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+                            BitmapFactory.decodeStream(input)
+                        } ?: return@withContext null
+                        val maxSide = 1600
+                        val scale = minOf(1f, maxSide.toFloat() / maxOf(bitmap.width, bitmap.height))
+                        val scaled = if (scale < 1f) {
+                            Bitmap.createScaledBitmap(
+                                bitmap,
+                                (bitmap.width * scale).roundToInt().coerceAtLeast(1),
+                                (bitmap.height * scale).roundToInt().coerceAtLeast(1),
+                                true,
+                            )
+                        } else bitmap
+                        val target = File(dir, "background-${System.currentTimeMillis()}.jpg")
+                        val written = FileOutputStream(target).use { output ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 88, output)
+                        }
+                        if (scaled !== bitmap) scaled.recycle()
+                        bitmap.recycle()
+                        if (!written) {
+                            target.delete()
+                            return@withContext null
+                        }
+                        dir.listFiles()?.forEach { file -> if (file.absolutePath != target.absolutePath) file.delete() }
+                        target.absolutePath
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (result == null) {
+                showErrorText(if (isVideo) "读取背景视频失败，请确认视频格式受支持" else "读取背景图片失败，请重试")
+                return@launch
+            }
+            _localUi.update { local ->
+                val updated = if (isVideo) {
+                    local.copy(localBackgroundVideoPath = result, localBackgroundImagePath = null)
+                } else {
+                    local.copy(localBackgroundImagePath = result, localBackgroundVideoPath = null)
+                }
+                localStore.save(updated)
+                updated
+            }
+        }
+    }
+
+    /** 清除本机背景图片或视频并删除应用私有目录中的文件。 */
+    fun clearLocalBackground() {
+        val previousImage = _localUi.value.localBackgroundImagePath
+        val previousVideo = _localUi.value.localBackgroundVideoPath
+        _localUi.update { local ->
+            val updated = local.copy(localBackgroundImagePath = null, localBackgroundVideoPath = null)
+            localStore.save(updated)
+            updated
+        }
+        listOfNotNull(previousImage, previousVideo).forEach { path ->
+            runCatching { File(path).delete() }
+        }
+    }
+
+    private fun queryDisplayName(context: Application, uri: Uri): String {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (index >= 0) cursor.getString(index) else null
+                } else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/').orEmpty()
+    }
+
+    /** 记录用户回到任务列表页；保留 taskId 让列表继续高亮上次任务。 */
+    fun rememberLastListPage() {
+        _localUi.update { local ->
+            val next = LastPageState(kind = "list", taskId = local.lastPage?.taskId.orEmpty(), listAware = true)
+            if (local.lastPage == next) return@update local
+            val updated = local.copy(lastPage = next)
+            localStore.save(updated)
+            updated
+        }
+    }
+
+    /** 记录用户最近停留的任务详情页面。 */
+    fun rememberLastTaskPage(taskId: String) {
+        val next = LastPageState(kind = "task", taskId = taskId, listAware = true)
+        _localUi.update { local ->
+            if (local.lastPage == next) return@update local
+            val updated = local.copy(lastPage = next)
+            localStore.save(updated)
+            updated
+        }
+    }
+
+    /** 记录用户最近停留的终端页面。 */
+    fun rememberLastTerminalPage(taskId: String, terminalId: String) {
+        val next = LastPageState(kind = "terminal", taskId = taskId, terminalId = terminalId, listAware = true)
+        _localUi.update { local ->
+            if (local.lastPage == next) return@update local
+            val updated = local.copy(lastPage = next)
+            localStore.save(updated)
+            updated
+        }
+    }
+
+    /** 记录用户最近停留的代理聊天页面，使用会话引用便于重启后重新匹配。 */
+    fun rememberLastAgentPage(session: AgentSessionRecord) {
+        val next = LastPageState(
+            kind = "agent",
+            taskId = session.taskId,
+            agentSessionId = session.id,
+            agent = session.info.agent,
+            sessionRef = session.info.sessionRef.orEmpty(),
+            listAware = true,
+        )
+        _localUi.update { local ->
+            if (local.lastPage == next) return@update local
+            val updated = local.copy(lastPage = next)
+            localStore.save(updated)
+            updated
+        }
+    }
+
+    fun setAgentDraft(sessionId: String, text: String) {
+        if (_localUi.value.agentDrafts[sessionId].orEmpty() == text) return
+        _localUi.update { local ->
+            val drafts = local.agentDrafts.toMutableMap()
+            if (text.isBlank()) drafts.remove(sessionId) else drafts[sessionId] = text
+            val next = local.copy(agentDrafts = drafts)
+            localStore.save(next)
+            next
+        }
+    }
+
+    fun agentDraft(sessionId: String): String = _localUi.value.agentDrafts[sessionId].orEmpty()
+
+    fun setTaskCollapsed(taskId: String, collapsed: Boolean) {
+        _localUi.update { local ->
+            val ids = local.collapsedTaskIds.toMutableSet()
+            if (collapsed) ids.add(taskId) else ids.remove(taskId)
+            val next = local.copy(collapsedTaskIds = ids.toList())
+            localStore.save(next)
+            next
+        }
+    }
+
+    fun setTasksCollapsed(taskIds: Collection<String>, collapsed: Boolean) {
+        if (taskIds.isEmpty()) return
+        _localUi.update { local ->
+            val ids = local.collapsedTaskIds.toMutableSet()
+            if (collapsed) ids.addAll(taskIds) else ids.removeAll(taskIds.toSet())
+            val next = local.copy(collapsedTaskIds = ids.toList())
+            localStore.save(next)
+            next
+        }
+    }
+
+    fun setSelectedTaskStatus(status: String) {
+        _localUi.update { local ->
+            val next = local.copy(selectedTaskStatus = status)
+            localStore.save(next)
+            next
+        }
+    }
+
+    // ------------------------- 错误处理与工具 -------------------------
+
+    fun showError(error: Throwable) {
+        val message = errorMessage(error)
+        if (message.isNotBlank()) {
+            _messages.tryEmit(UiMessage(message, isError = true, id = System.nanoTime()))
+        }
+        if (error is RemoteException && (error.status == 404 || error.status == 409)) {
+            viewModelScope.launch {
+                runCatching { refreshTasks() }
+                runCatching { refreshSessionCatalog() }
+            }
+        }
+    }
+
+    fun showErrorText(message: String) {
+        if (message.isNotBlank()) {
+            _messages.tryEmit(UiMessage(message, isError = true, id = System.nanoTime()))
+        }
+    }
+
+    fun showMessage(message: String) {
+        if (message.isNotBlank()) {
+            _messages.tryEmit(UiMessage(message, isError = false, id = System.nanoTime()))
+        }
+    }
+
+    fun errorMessage(error: Throwable): String {
+        return when (error) {
+            is RemoteException -> error.message.ifBlank { if (error.status == 0) "网络请求失败" else "请求失败 (${error.status})" }
+            else -> error.message ?: error.javaClass.simpleName
+        }
+    }
+
+    private fun newMessageId(): String = "user-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(6)}"
+
+    private fun withMessageId(parts: List<AgentInputPart>, messageId: String): List<AgentInputPart> =
+        TaskRpcPayloads.withAgentMessageId(parts, messageId)
+
+    private fun encodeExtraInfos(list: List<TaskExtraInfo>): JsonElement =
+        AppJson.encodeToJsonElement(ListSerializer(TaskExtraInfo.serializer()), list)
+
+    private fun encodeTemplateFields(map: Map<String, JsonElement>): JsonElement =
+        AppJson.encodeToJsonElement(MapSerializer(String.serializer(), JsonElement.serializer()), map)
+
+    private fun encodeStringMap(map: Map<String, String>): JsonElement =
+        AppJson.encodeToJsonElement(MapSerializer(String.serializer(), String.serializer()), map)
+
+    private fun encodeStrings(list: List<String>): JsonElement =
+        AppJson.encodeToJsonElement(ListSerializer(String.serializer()), list)
+
+    private fun encodeParts(list: List<AgentInputPart>): JsonElement =
+        AppJson.encodeToJsonElement(ListSerializer(AgentInputPart.serializer()), list)
+
+    private fun s(value: String): JsonElement = JsonPrimitive(value)
+
+    companion object {
+        const val KEY_SERVER_URL = "server_url"
+    }
+}

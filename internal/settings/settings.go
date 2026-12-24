@@ -291,6 +291,7 @@ type TaskMenuItem struct {
 	Agent        string           `json:"agent,omitempty"`
 	BeforeScript *TaskScript      `json:"beforeScript,omitempty"`
 	AfterScript  *TaskScript      `json:"afterScript,omitempty"`
+	ShowInApp    *bool            `json:"showInApp,omitempty"`
 }
 
 type TerminalTheme struct {
@@ -1376,6 +1377,7 @@ func normalizeTaskMenuItems(items []TaskMenuItem) ([]TaskMenuItem, error) {
 
 		if fixed := fixedTaskMenuItem(item.ID); fixed.ID != "" {
 			fixed.Name = strings.TrimSpace(item.Name)
+			fixed.ShowInApp = item.ShowInApp
 			if fixed.Name == "" {
 				return nil, fmt.Errorf("系统任务菜单项名称不能为空")
 			}
