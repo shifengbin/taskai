@@ -677,13 +677,16 @@ function completeItem(state: AgentChatState, id: string, kind: AgentChatItem['ki
 function updateTool(state: AgentChatState, data: AgentToolData): AgentChatState {
   const index = state.items.findIndex((item) => item.id === data.itemId && item.kind === 'tool')
   if (index < 0) {
+    const counts = toolCounts(data)
     return appendItem(state, {
       id: data.itemId, kind: 'tool', name: data.name, title: data.title,
       status: data.status ?? 'running', input: data.input, output: data.outputDelta ?? '',
+      filePath: data.filePath, additions: counts.additions, deletions: counts.deletions, diff: data.diff,
     })
   }
   const items = state.items.slice()
   const item = items[index]
+  const counts = toolCounts(data, item)
   items[index] = {
     ...item,
     name: data.name ?? item.name,
@@ -692,31 +695,66 @@ function updateTool(state: AgentChatState, data: AgentToolData): AgentChatState 
     input: data.input ?? item.input,
     output: (item.output ?? '') + (data.outputDelta ?? ''),
     filePath: data.filePath ?? item.filePath,
-    additions: data.additions ?? item.additions,
-    deletions: data.deletions ?? item.deletions,
+    additions: counts.additions,
+    deletions: counts.deletions,
     diff: data.diff ?? item.diff,
   }
   return {...state, items}
+}
+
+/** 统计 diff 中的新增和删除行数，忽略文件头行。 */
+function countDiffLines(diff: string): {additions: number; deletions: number} {
+  let additions = 0
+  let deletions = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) {
+      continue
+    }
+    if (line.startsWith('+')) {
+      additions += 1
+    } else if (line.startsWith('-')) {
+      deletions += 1
+    }
+  }
+  return {additions, deletions}
+}
+
+/** 计算工具更新的增删行数；带 diff 的更新从 diff 推导缺失值，避免沿用旧行数。 */
+function toolCounts(data: AgentToolData, current?: {additions?: number; deletions?: number}): {additions?: number; deletions?: number} {
+  if (data.diff !== undefined) {
+    const derived = countDiffLines(data.diff)
+    return {
+      additions: data.additions ?? derived.additions,
+      deletions: data.deletions ?? derived.deletions,
+    }
+  }
+  return {
+    additions: data.additions ?? current?.additions,
+    deletions: data.deletions ?? current?.deletions,
+  }
 }
 
 function completeTool(state: AgentChatState, data: AgentToolData): AgentChatState {
   const status = data.status === 'failed' || data.status === 'declined' ? 'error' : data.status === 'inProgress' ? 'running' : 'success'
   const index = state.items.findIndex((item) => item.id === data.itemId && item.kind === 'tool')
   if (index < 0) {
+    const counts = toolCounts(data)
     return appendItem(state, {
       id: data.itemId, kind: 'tool', name: data.name, title: data.title, status,
       input: data.input, output: data.output, error: data.error, exitCode: data.exitCode,
-      durationMs: data.durationMs, filePath: data.filePath, additions: data.additions, deletions: data.deletions,
+      durationMs: data.durationMs, filePath: data.filePath, additions: counts.additions, deletions: counts.deletions,
+      diff: data.diff,
     })
   }
   const items = state.items.slice()
+  const counts = toolCounts(data, items[index])
   items[index] = {
     ...items[index], name: data.name ?? items[index].name, title: data.title ?? items[index].title,
     status, input: data.input ?? items[index].input, output: data.output ?? items[index].output,
     error: data.error, exitCode: data.exitCode, durationMs: data.durationMs,
     filePath: data.filePath ?? items[index].filePath,
-    additions: data.additions ?? items[index].additions,
-    deletions: data.deletions ?? items[index].deletions,
+    additions: counts.additions,
+    deletions: counts.deletions,
     diff: data.diff ?? items[index].diff,
   }
   return {...state, items}

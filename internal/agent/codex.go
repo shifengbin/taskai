@@ -844,7 +844,7 @@ func (session *Session) handleCodexNotification(message codexMessage) {
 		if json.Unmarshal(message.Params, &params) == nil {
 			session.emitTextDelta(EventReasoningDelta, params.ItemID, params.Delta)
 		}
-	case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+	case "item/commandExecution/outputDelta":
 		var params struct {
 			ItemID string `json:"itemId"`
 			Delta  string `json:"delta"`
@@ -852,6 +852,19 @@ func (session *Session) handleCodexNotification(message codexMessage) {
 		if json.Unmarshal(message.Params, &params) == nil {
 			session.emit(EventToolUpdated, ToolEventData{ItemID: params.ItemID, OutputDelta: params.Delta})
 		}
+	case "item/fileChange/patchUpdated":
+		var params struct {
+			ItemID  string            `json:"itemId"`
+			Changes []codexFileChange `json:"changes"`
+		}
+		if json.Unmarshal(message.Params, &params) != nil || params.ItemID == "" || len(params.Changes) == 0 {
+			return
+		}
+		filePath, additions, deletions, diff := fileChangeSummary(params.Changes)
+		session.emit(EventToolUpdated, ToolEventData{
+			ItemID: params.ItemID, FilePath: filePath,
+			Additions: additions, Deletions: deletions, Diff: diff,
+		})
 	case "item/mcpToolCall/progress":
 		var params struct {
 			ItemID  string `json:"itemId"`
@@ -875,10 +888,15 @@ func (session *Session) handleCodexNotification(message codexMessage) {
 		}
 	case "error":
 		var params struct {
-			Message string `json:"message"`
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			WillRetry bool `json:"willRetry"`
 		}
-		if json.Unmarshal(message.Params, &params) == nil && params.Message != "" {
-			session.emit(EventError, ErrorEventData{Message: params.Message})
+		if json.Unmarshal(message.Params, &params) == nil {
+			if text := strings.TrimSpace(params.Error.Message); text != "" {
+				session.emit(EventRequestError, RequestErrorData{Message: text, Retrying: params.WillRetry})
+			}
 		}
 	}
 }
@@ -1141,26 +1159,28 @@ func (session *Session) handleCodexTitleNotification(method string, params json.
 	return true
 }
 
+// codexFileChange 是 Codex 文件修改项中的单个文件变更，只保留展示需要的路径和 diff。
+type codexFileChange struct {
+	Path string `json:"path"`
+	Diff string `json:"diff"`
+}
+
 type codexItem struct {
-	ID               string   `json:"id"`
-	Type             string   `json:"type"`
-	Text             string   `json:"text"`
-	Command          string   `json:"command"`
-	Cwd              string   `json:"cwd"`
-	AggregatedOutput string   `json:"aggregatedOutput"`
-	ExitCode         *int     `json:"exitCode"`
-	DurationMS       int64    `json:"durationMs"`
-	Status           string   `json:"status"`
-	Summary          []string `json:"summary"`
-	Content          []string `json:"content"`
-	Changes          []struct {
-		Path string `json:"path"`
-		Kind string `json:"kind"`
-		Diff string `json:"diff"`
-	} `json:"changes"`
-	Server string          `json:"server"`
-	Tool   string          `json:"tool"`
-	Result json.RawMessage `json:"result"`
+	ID               string            `json:"id"`
+	Type             string            `json:"type"`
+	Text             string            `json:"text"`
+	Command          string            `json:"command"`
+	Cwd              string            `json:"cwd"`
+	AggregatedOutput string            `json:"aggregatedOutput"`
+	ExitCode         *int              `json:"exitCode"`
+	DurationMS       int64             `json:"durationMs"`
+	Status           string            `json:"status"`
+	Summary          []string          `json:"summary"`
+	Content          []string          `json:"content"`
+	Changes          []codexFileChange `json:"changes"`
+	Server           string            `json:"server"`
+	Tool             string            `json:"tool"`
+	Result           json.RawMessage   `json:"result"`
 }
 
 func (session *Session) handleCodexItem(params json.RawMessage, completed bool) {
@@ -1241,11 +1261,7 @@ func (session *Session) handleCodexItem(params json.RawMessage, completed bool) 
 	}
 }
 
-func fileChangeSummary(changes []struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"`
-	Diff string `json:"diff"`
-}) (string, int, int, string) {
+func fileChangeSummary(changes []codexFileChange) (string, int, int, string) {
 	if len(changes) == 0 {
 		return "", 0, 0, ""
 	}

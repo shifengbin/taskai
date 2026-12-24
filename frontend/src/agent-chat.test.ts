@@ -85,6 +85,50 @@ describe('agent chat reducer', () => {
     expect(started.items[0].diff).toContain('+new')
   })
 
+  it('updates file change cards from diff updates and resets zero counts', () => {
+    const started = applyAgentEvent(createAgentChatState(), event('tool.started', {
+      itemId: 'f1', name: 'file-change', title: 'old.txt', filePath: 'old.txt', additions: 3, deletions: 2,
+      diff: '--- a/old.txt\n+++ b/old.txt\n@@ -1 +1 @@\n-a\n-b\n-c\n+x\n',
+    }))
+    const updated = applyAgentEvent(started, event('tool.updated', {
+      itemId: 'f1', filePath: 'a.txt',
+      diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new',
+    }))
+    expect(updated.items[0]).toMatchObject({filePath: 'a.txt', additions: 1, deletions: 1})
+    expect(updated.items[0].diff).toContain('+new')
+
+    const zeroed = applyAgentEvent(updated, event('tool.updated', {
+      itemId: 'f1', filePath: 'a.txt',
+      diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n unchanged',
+    }))
+    expect(zeroed.items[0]).toMatchObject({additions: 0, deletions: 0})
+  })
+
+  it('creates a file change card from an update when the card does not exist', () => {
+    const updated = applyAgentEvent(createAgentChatState(), event('tool.updated', {
+      itemId: 'f1', filePath: '/tmp/project/a.txt',
+      diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n+extra',
+    }))
+    expect(updated.items).toHaveLength(1)
+    expect(updated.items[0]).toMatchObject({
+      id: 'f1', kind: 'tool', status: 'running', filePath: '/tmp/project/a.txt', additions: 2, deletions: 1,
+    })
+    expect(updated.items[0].diff).toContain('+extra')
+  })
+
+  it('updates multi-file change totals from the latest diff', () => {
+    const started = applyAgentEvent(createAgentChatState(), event('tool.started', {
+      itemId: 'f1', name: 'file-change', title: 'old.txt', filePath: 'old.txt', additions: 9, deletions: 9,
+      diff: '--- a/old.txt\n+++ b/old.txt\n@@ -1 +1 @@\n-x\n',
+    }))
+    const updated = applyAgentEvent(started, event('tool.updated', {
+      itemId: 'f1', filePath: 'a.txt',
+      diff: '--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-before\n+after',
+    }))
+    expect(updated.items[0]).toMatchObject({filePath: 'a.txt', additions: 2, deletions: 2})
+    expect(updated.items[0].diff).toContain('b/b.txt')
+  })
+
   it('tracks and resolves approvals', () => {
     const requested = applyAgentEvent(createAgentChatState(), event('approval.requested', {
       requestId: 'a1', kind: 'tool', title: 'Bash', options: ['allow-once'],

@@ -467,13 +467,9 @@ func TestClaudeToolDiff(t *testing.T) {
 }
 
 func TestCodexFileChangeSummaryIncludesDiff(t *testing.T) {
-	changes := []struct {
-		Path string `json:"path"`
-		Kind string `json:"kind"`
-		Diff string `json:"diff"`
-	}{
-		{Path: "a.txt", Kind: "update", Diff: "@@ -1 +1 @@\n-old\n+new\n"},
-		{Path: "b.txt", Kind: "update", Diff: "@@ -1 +1 @@\n-before\n+after\n"},
+	changes := []codexFileChange{
+		{Path: "a.txt", Diff: "@@ -1 +1 @@\n-old\n+new\n"},
+		{Path: "b.txt", Diff: "@@ -1 +1 @@\n-before\n+after\n"},
 	}
 	path, additions, deletions, diff := fileChangeSummary(changes)
 	if path != "a.txt" || additions != 2 || deletions != 2 {
