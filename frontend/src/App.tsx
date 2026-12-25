@@ -87,7 +87,6 @@ import {loadAgentOpenState, saveAgentOpenState, type AgentOpenState} from './age
 import {agentKindForCommand, isDetectedAgentTaskMenuItemID, moveTaskMenuItemTo} from './task-menu'
 import {UpdateControl} from './components/UpdateControl'
 import {RemoteAccessSettings} from './components/RemoteAccessSettings'
-import {ServerDirectoryPickerDialog} from './components/ServerDirectoryPicker'
 import {SessionTransferDialog} from './components/SessionTransferDialog'
 import {TerminalSessionRegistry} from './terminal-session'
 import {
@@ -107,7 +106,6 @@ import {
 import {uniqueProgramNames} from './terminal-shortcuts'
 import {gitRepositoryPath} from './git-repository'
 import {nativeDirectoryPicker, type DirectoryPicker} from './directory-picker'
-import {serverDirectoryPicker} from './remote-directory-picker'
 import type {SessionCatalogEntry} from './remote-types'
 import {loadOpenTerminalState, saveOpenTerminalState} from './terminal-session-state'
 import {resolveTerminalFontFamily} from './terminal-font'
@@ -165,8 +163,7 @@ import {
   type TerminalRecord,
 	type TerminalFontCandidate,
 } from './types'
-import {clearRememberedAdminPassword, copyTextToClipboard, pickLocalFiles, setAppBackHandler} from './platform'
-import {uploadLocalFilesAsAttachments} from './remote-attachments'
+import {copyTextToClipboard} from './platform'
 import './App.css'
 
 type Notification = {
@@ -231,8 +228,6 @@ const terminalBrightAnsiColorFields: Array<{key: keyof TerminalTheme, label: str
 ]
 
 export default function App({directoryPicker = nativeDirectoryPicker}: {directoryPicker?: DirectoryPicker} = {}) {
-  const remoteClient = api.isRemoteClient()
-  const effectiveDirectoryPicker: DirectoryPicker = remoteClient && directoryPicker === nativeDirectoryPicker ? serverDirectoryPicker : directoryPicker
   const [tasks, setTasks] = useState<TaskRecord[]>([])
 	const [terminals, setTerminals] = useState<TerminalRecord[]>([])
 	const [terminalNotes, setTerminalNotes] = useState<TerminalNotesBySession>({})
@@ -747,17 +742,6 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   useEffect(() => api.onSessionTransferredEvent((event) => sessionTransferredHandlerRef.current(event)), [])
 
   useEffect(() => api.onReconnected(() => reconnectedHandlerRef.current()), [])
-
-  useEffect(() => {
-    setAppBackHandler(() => {
-      if (isMobileViewport && mobilePane === 'content') {
-        setMobilePane('list')
-        return true
-      }
-      return false
-    })
-    return () => setAppBackHandler(undefined)
-  }, [isMobileViewport, mobilePane])
 
   const colorScheme: ColorScheme = settings?.colorScheme === 'dark' ? 'dark' : 'light'
   const reducedMotion = usePrefersReducedMotion()
@@ -2321,15 +2305,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   }
 
   const selectAgentAttachments = async (session: AgentSessionRecord): Promise<AgentAttachment[]> => {
-    if (!remoteClient) {
-      return api.selectAgentAttachments(session.taskId, session.id)
-    }
-    const files = await pickLocalFiles(true)
-    return uploadLocalFilesAsAttachments(
-      files,
-      (name, mediaType, data) => api.addAgentAttachmentData(session.taskId, session.id, name, mediaType, data),
-      (error) => showError(error, setMessage),
-    )
+    return api.selectAgentAttachments(session.taskId, session.id)
   }
 
   const addAgentAttachmentPaths = async (session: AgentSessionRecord, paths: string[]) => {
@@ -2716,19 +2692,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
     }
   }
 
-  const handleRemoteLogout = async () => {
-    try {
-      await api.logoutRemote()
-      clearRememberedAdminPassword()
-      window.location.reload()
-    } catch (error) {
-      showError(error, setMessage)
-    }
-  }
-
-  const displayedTaskMenuItems = remoteClient
-    ? taskMenuItems.filter((item) => item.id !== 'system.open-folder' && item.showInApp !== false)
-    : taskMenuItems
+  const displayedTaskMenuItems = taskMenuItems
 
   const statusManagementMode = settingsDraft?.statusManagementMode ?? 'title-change'
   const httpServiceEnabled = settingsDraft?.httpServiceEnabled ?? false
@@ -2751,16 +2715,13 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         <header className="flex h-[52px] items-center gap-2 border-b-2 border-snap-outline bg-snap-surface px-3">
           <img className="taskai-brand-mark" src={taskAiMark} alt="任务 AI 图标"/>
           <span className="font-display text-base font-extrabold tracking-[0.3px] text-snap-ink">任务工作台</span>
-          {!remoteClient && <UpdateControl onError={showErrorMessage}/>}
+          <UpdateControl onError={showErrorMessage}/>
           {isMobileViewport && (
             <SnapButton variant="ghost" size="sm" aria-label={mobilePane === 'list' ? '进入任务内容' : '返回任务列表'} onClick={() => setMobilePane((current) => current === 'list' ? 'content' : 'list')}>
               {mobilePane === 'list' ? '查看内容' : '任务列表'}
             </SnapButton>
           )}
           <span className="flex-1"/>
-          {remoteClient && (
-            <SnapButton variant="secondary" size="sm" onClick={() => void handleRemoteLogout()}>退出登录</SnapButton>
-          )}
             <SnapTooltip>
               <SnapTooltipTrigger asChild>
 				<SnapIconButton aria-label="信息管理" onClick={() => void openExtraInfoManager()}>
@@ -3051,7 +3012,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 				template={dialogTaskTemplate}
 				values={taskTemplateFieldsDraft}
 				editing={Boolean(editingTask)}
-				directoryPicker={effectiveDirectoryPicker}
+				directoryPicker={directoryPicker}
 				onChange={setTaskTemplateFieldsDraft}
 				onError={(error) => showError(error, setMessage)}
 			/>
@@ -3433,7 +3394,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                   <SnapTabsTrigger className="flex-none min-w-max" value="status">实时状态</SnapTabsTrigger>
                   <SnapTabsTrigger className="flex-none min-w-max" value="lifecycle">生命周期编排</SnapTabsTrigger>
                   <SnapTabsTrigger className="flex-none min-w-max" value="templates">任务模板</SnapTabsTrigger>
-                  {!remoteClient && <SnapTabsTrigger className="flex-none min-w-max" value="remote">远程访问</SnapTabsTrigger>}
+                  <SnapTabsTrigger className="flex-none min-w-max" value="remote">远程访问</SnapTabsTrigger>
                 </SnapTabsList>
               </SnapTabs>
 
@@ -3446,7 +3407,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <option value="dark">暗色</option>
                   </select>
                 </Field>
-                {!remoteClient && <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景。">
+                <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景。">
                   <div className="grid gap-2">
                     {settingsDraft?.agentChatBackground?.trim() ? (
                       <div className="relative h-28 overflow-hidden rounded-snap border-2 border-snap-outline">
@@ -3491,7 +3452,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     {agentChatBackgroundError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundError}</span>}
                     {agentChatBackgroundPreviewError && <span role="status" className="text-sm text-snap-error">{agentChatBackgroundPreviewError}</span>}
                   </div>
-                </Field>}
+                </Field>
 				<Field label="会话界面样式" hint="选择“详细”保留完整卡片信息，选择“精简”使用类似聊天的轻量界面；点击保存后生效。">
 					<AgentChatStyleCards
 						value={settingsDraft?.agentChatDisplayStyle}
@@ -3791,7 +3752,7 @@ const closeTerminal = async (terminal: TerminalRecord) => {
 				onChange={(taskTemplates, activeTaskTemplateId) => updateSettingsDraft({taskTemplates, activeTaskTemplateId})}
 			/>}
 
-			{settingsTab === 'remote' && !remoteClient && <RemoteAccessSettings
+			{settingsTab === 'remote' && <RemoteAccessSettings
 				enabled={Boolean(settingsDraft?.remoteAccessEnabled)}
 				port={settingsDraft?.remoteAccessPort ?? 18766}
 				publicOrigin={settingsDraft?.remoteAccessPublicOrigin ?? ''}
@@ -4046,7 +4007,6 @@ const closeTerminal = async (terminal: TerminalRecord) => {
         onCancel={() => { setTransferCandidate(undefined); setTransferError('') }}
         onConfirm={() => void confirmTransferSession()}
       />
-      <ServerDirectoryPickerDialog/>
 </SnapTooltipProvider>
     </SnapToastProvider>
   )

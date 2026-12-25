@@ -36,6 +36,10 @@ import com.taskai.remote.model.LifecycleCommand
 import com.taskai.remote.model.LifecycleCommandChain
 import com.taskai.remote.model.LifecyclePreset
 import com.taskai.remote.model.QuickInput
+import com.taskai.remote.model.applyLocalAppearance
+import com.taskai.remote.model.localAppearanceFromSettings
+import com.taskai.remote.model.normalizeAgentChatDisplayStyle
+import com.taskai.remote.model.normalizeLocalAppearance
 import com.taskai.remote.model.normalizeSettingsRecord
 import com.taskai.remote.model.RealtimeStatusEvent
 import com.taskai.remote.model.ServerDirectoryListing
@@ -478,7 +482,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     val chainsResult = chainsDeferred.await()
                     val presetsResult = presetsDeferred.await()
                     tasksResult.getOrNull()?.let { _tasks.value = it }
-                    settingsResult.getOrNull()?.let { _settings.value = normalizeSettingsRecord(it) }
+                    settingsResult.getOrNull()?.let { _settings.value = mergeLocalAppearance(it) }
                     shellsResult.getOrNull()?.let { _shells.value = it }
                     fontsResult.getOrNull()?.let { _terminalFonts.value = it }
                     templatesResult.getOrNull()?.let { _extraInfoTemplates.value = it }
@@ -508,7 +512,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun refreshSharedData() {
         refreshMutex.withLock {
             runCatching { api.call<List<TaskRecord>>("ListTasks") }.onSuccess { _tasks.value = it }
-            runCatching { api.call<SettingsRecord>("GetSettings") }.onSuccess { _settings.value = normalizeSettingsRecord(it) }
+            runCatching { api.call<SettingsRecord>("GetSettings") }.onSuccess { _settings.value = mergeLocalAppearance(it) }
             runCatching { api.call<List<SessionCatalogEntry>>("ListSessionCatalog") }.onSuccess { _sessionCatalog.value = it }
         }
     }
@@ -1847,33 +1851,46 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     // ------------------------- 设置与辅助数据 -------------------------
 
     suspend fun saveSettings(next: SettingsRecord): SettingsRecord? {
+        val normalized = normalizeSettingsRecord(next)
+        val appearance = localAppearanceFromSettings(normalized)
+        val localNext = _localUi.value.copy(appearance = appearance)
+        _localUi.value = localNext
+        localStore.save(localNext)
         return try {
-            val payload = buildSettingsPayload(normalizeSettingsRecord(next))
+            val payload = buildSettingsPayload(normalized)
             val saved = api.callWith("SaveSettings", SettingsRecord.serializer(), payload)
-            _settings.value = normalizeSettingsRecord(saved)
+            val merged = mergeLocalAppearance(saved)
+            _settings.value = merged
             showMessage("设置已保存")
-            saved
+            merged
         } catch (error: Exception) {
+            _settings.value = applyLocalAppearance(normalizeSettingsRecord(_settings.value ?: normalized), appearance)
             showError(error)
             null
         }
     }
 
-    /** 首次选择会话界面样式时立即保存，不弹成功提示，失败保持选择框打开。 */
+    /** 首次选择会话界面样式时只保存到本机，不弹成功提示，失败保持选择框打开。 */
     suspend fun saveAgentChatDisplayStyle(style: String): Boolean {
         val current = _settings.value ?: return false
-        val normalized = com.taskai.remote.model.normalizeAgentChatDisplayStyle(style)
+        val normalized = normalizeAgentChatDisplayStyle(style)
         if (normalized.isEmpty()) return false
         return try {
-            val payload = buildSettingsPayload(current.copy(agentChatDisplayStyle = normalized))
-            val saved = api.callWith("SaveSettings", SettingsRecord.serializer(), payload)
-            _settings.value = normalizeSettingsRecord(saved)
+            val appearance = normalizeLocalAppearance(_localUi.value.appearance.copy(agentChatDisplayStyle = normalized))
+            val localNext = _localUi.value.copy(appearance = appearance)
+            _localUi.value = localNext
+            localStore.save(localNext)
+            _settings.value = applyLocalAppearance(current, appearance)
             true
         } catch (error: Exception) {
             showError(error)
             false
         }
     }
+
+    /** 合并服务端共享设置和安卓本机外观，供界面统一读取。 */
+    private fun mergeLocalAppearance(settings: SettingsRecord): SettingsRecord =
+        applyLocalAppearance(normalizeSettingsRecord(settings), _localUi.value.appearance)
 
     private fun buildSettingsPayload(next: SettingsRecord): JsonObject =
         TaskRpcPayloads.settingsPayload(next, _settings.value)
@@ -2103,7 +2120,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     suspend fun saveDefaultLifecyclePreset(presetId: String): Boolean {
         return try {
-            _settings.value = normalizeSettingsRecord(api.call<SettingsRecord>("SaveDefaultLifecyclePreset", s(presetId)))
+            _settings.value = mergeLocalAppearance(api.call<SettingsRecord>("SaveDefaultLifecyclePreset", s(presetId)))
             true
         } catch (error: Exception) {
             showError(error)

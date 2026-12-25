@@ -362,7 +362,7 @@ func (app *App) invokeRemoteRPC(_ context.Context, client remote.Client, method 
 		"CopyLifecyclePreset":            rpc1(app.CopyLifecyclePreset),
 		"DeleteLifecyclePreset":          rpcVoid1(app.DeleteLifecyclePreset),
 		"SaveDefaultLifecyclePreset":     rpc1(app.SaveDefaultLifecyclePreset),
-		"GetSettings":                    rpc0(app.GetSettings),
+		"GetSettings":                    app.remoteGetSettingsHandler,
 		"DetectShells":                   func(json.RawMessage) (any, error) { return app.DetectShells(), nil },
 		"ListTerminalFonts":              func(json.RawMessage) (any, error) { return app.ListTerminalFonts(), nil },
 		"SaveSettings":                   app.remoteSaveSettingsHandler,
@@ -438,7 +438,16 @@ func (app *App) remoteBoolReportHandler(clientID string, fn func(string, string,
 	}
 }
 
-// remoteSaveSettingsHandler 拒绝远程客户端修改远程访问管理字段。
+// remoteGetSettingsHandler 返回远程共享设置，不暴露 PC 本机的显示外观和聊天背景。
+func (app *App) remoteGetSettingsHandler(json.RawMessage) (any, error) {
+	current, err := app.GetSettings()
+	if err != nil {
+		return nil, err
+	}
+	return resetRemoteClientAppearance(current), nil
+}
+
+// remoteSaveSettingsHandler 拒绝远程客户端修改远程访问管理字段，并保留服务端本机外观和聊天背景。
 func (app *App) remoteSaveSettingsHandler(raw json.RawMessage) (any, error) {
 	var next settings.Settings
 	if err := decodeRPCArgs(raw, &next); err != nil {
@@ -453,7 +462,34 @@ func (app *App) remoteSaveSettingsHandler(raw json.RawMessage) (any, error) {
 		strings.TrimSpace(next.RemoteAccessPublicOrigin) != current.RemoteAccessPublicOrigin {
 		return nil, remote.NewError(403, "remote_settings_protected", "远程访问设置只能在本机修改")
 	}
-	return app.SaveSettings(next)
+	next = preserveRemoteClientAppearance(current, next)
+	saved, err := app.SaveSettings(next)
+	if err != nil {
+		return nil, err
+	}
+	return resetRemoteClientAppearance(saved), nil
+}
+
+// resetRemoteClientAppearance 把仅属于本端的显示外观和聊天背景重置为默认值。
+func resetRemoteClientAppearance(current settings.Settings) settings.Settings {
+	current.ColorScheme = settings.DefaultColorScheme
+	current.AgentChatDisplayStyle = settings.AgentChatDisplayStyleUnset
+	current.TerminalFontFamily = ""
+	current.TerminalFontSize = settings.DefaultTerminalFontSize
+	current.TerminalTheme = settings.DefaultTerminalTheme()
+	current.AgentChatBackground = ""
+	return current
+}
+
+// preserveRemoteClientAppearance 用服务端当前值覆盖远程提交的显示外观和聊天背景。
+func preserveRemoteClientAppearance(current, next settings.Settings) settings.Settings {
+	next.ColorScheme = current.ColorScheme
+	next.AgentChatDisplayStyle = current.AgentChatDisplayStyle
+	next.TerminalFontFamily = current.TerminalFontFamily
+	next.TerminalFontSize = current.TerminalFontSize
+	next.TerminalTheme = current.TerminalTheme
+	next.AgentChatBackground = current.AgentChatBackground
+	return next
 }
 
 // ListServerDirectories 列出服务器上指定目录的子目录，仅返回目录不返回文件。

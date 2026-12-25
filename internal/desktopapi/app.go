@@ -51,7 +51,6 @@ type Options struct {
 	WindowIsMaximised      func(context.Context) bool
 	PrepareStartup         func()
 	NewUpdater             func(dataDirectory, version string, publish func(updater.State)) (updateService, updater.Launcher)
-	StaticAssets           http.Handler
 }
 
 type App struct {
@@ -245,7 +244,7 @@ func NewApp(dataDirectory string, options Options) *App {
 	app.startupErrorPublisher = app.publishRealtimeStatusError
 	app.updateStatePublisher = app.emitUpdateStateEvent
 	app.updaterService, app.updateLauncher = app.newUpdater(dataDirectory, app.version, app.publishUpdateStateEvent)
-	app.initRemoteAccess(options.StaticAssets)
+	app.initRemoteAccess()
 	return app
 }
 

@@ -2,6 +2,7 @@ package com.taskai.remote.state
 
 import android.content.SharedPreferences
 import com.taskai.remote.model.AppJson
+import com.taskai.remote.model.LocalAppearance
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -54,6 +55,7 @@ data class LocalUiState(
     val lastPage: LastPageState? = null,
     val localBackgroundImagePath: String? = null,
     val localBackgroundVideoPath: String? = null,
+    val appearance: LocalAppearance = LocalAppearance(),
 )
 
 /** 只保存在本机的界面状态：别名、备注、打开的会话和选中的任务状态。 */

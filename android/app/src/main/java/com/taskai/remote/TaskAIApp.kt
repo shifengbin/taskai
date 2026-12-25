@@ -123,7 +123,7 @@ fun TaskAIApp(viewModel: TaskAIViewModel) {
                                         styleSaving = true
                                         styleError = ""
                                         val saved = viewModel.saveAgentChatDisplayStyle(style)
-                                        if (!saved) styleError = "样式保存失败，请检查网络后重试"
+                                        if (!saved) styleError = "样式保存失败，请重试"
                                         styleSaving = false
                                     }
                                 }

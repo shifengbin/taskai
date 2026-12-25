@@ -415,7 +415,7 @@ func TestRemoteRPCAllowlistSettingsProtectionDirectoryAndMedia(t *testing.T) {
 		t.Fatalf("普通接口超大请求状态码 = %d，期望 413", response.StatusCode)
 	}
 
-	// 聊天背景媒体需要登录后访问。
+	// 远程聊天背景媒体服务已移除，即使背景文件存在也不对外提供。
 	backgroundDir := filepath.Join(app.dataDirectory, agentChatBackgroundDir)
 	if err := os.MkdirAll(backgroundDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -427,22 +427,11 @@ func TestRemoteRPCAllowlistSettingsProtectionDirectoryAndMedia(t *testing.T) {
 	mediaURL := server.URL + agentChatBackgroundURL + backgroundName
 	response, err = remoteHTTPClient().Get(mediaURL)
 	if err != nil {
-		t.Fatalf("未登录媒体请求失败: %v", err)
+		t.Fatalf("远程背景媒体请求失败: %v", err)
 	}
 	_ = response.Body.Close()
-	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("未登录媒体状态码 = %d，期望 401", response.StatusCode)
-	}
-	mediaRequest, _ := http.NewRequest(http.MethodGet, mediaURL, nil)
-	mediaRequest.AddCookie(&http.Cookie{Name: remote.SessionCookieName, Value: token})
-	response, err = remoteHTTPClient().Do(mediaRequest)
-	if err != nil {
-		t.Fatalf("已登录媒体请求失败: %v", err)
-	}
-	mediaBody, _ := io.ReadAll(response.Body)
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusOK || string(mediaBody) != "png-data" {
-		t.Fatalf("已登录媒体响应 = %d %q", response.StatusCode, mediaBody)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("远程背景媒体服务应已移除: 状态码 = %d", response.StatusCode)
 	}
 }
 
@@ -525,4 +514,79 @@ func readWebSocketEventName(t *testing.T, connection *websocket.Conn, timeout ti
 		t.Fatalf("解析 WebSocket 事件失败: %v", err)
 	}
 	return frame.Event
+}
+
+func TestRemoteRPCSettingsKeepClientLocalAppearance(t *testing.T) {
+	app := newAppWithoutActiveTaskTemplate(t, t.TempDir())
+	current, err := app.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings() error = %v", err)
+	}
+	current.ColorScheme = settings.ColorSchemeDark
+	current.AgentChatDisplayStyle = settings.AgentChatDisplayStyleCompact
+	current.TerminalFontFamily = "Fira Code"
+	current.TerminalFontSize = 18
+	current.TerminalTheme.Background = "#112233"
+	current.AgentChatBackground = "agent-chat-background-0123456789abcdef.png"
+	if _, err := app.SaveSettings(current); err != nil {
+		t.Fatalf("保存 PC 外观设置失败: %v", err)
+	}
+	server, origin, token, _ := newRemoteTestServer(t, app)
+
+	status, body, _ := postRemoteRPC(t, server.URL, origin, token, "GetSettings", []any{})
+	if status != http.StatusOK {
+		t.Fatalf("GetSettings 状态码 = %d，响应 %s", status, body)
+	}
+	var getResult struct {
+		Result settings.Settings `json:"result"`
+	}
+	if err := json.Unmarshal(body, &getResult); err != nil {
+		t.Fatalf("解析 GetSettings 响应失败: %v", err)
+	}
+	remoteSettings := getResult.Result
+	if remoteSettings.ColorScheme != settings.DefaultColorScheme ||
+		remoteSettings.AgentChatDisplayStyle != settings.AgentChatDisplayStyleUnset ||
+		remoteSettings.TerminalFontFamily != "" ||
+		remoteSettings.TerminalFontSize != settings.DefaultTerminalFontSize ||
+		remoteSettings.TerminalTheme != settings.DefaultTerminalTheme() ||
+		remoteSettings.AgentChatBackground != "" {
+		t.Fatalf("远程 GetSettings 不应返回 PC 外观设置: %#v", remoteSettings)
+	}
+
+	next := remoteSettings
+	next.ColorScheme = settings.ColorSchemeDark
+	next.AgentChatDisplayStyle = settings.AgentChatDisplayStyleCompact
+	next.TerminalFontFamily = "Remote Font"
+	next.TerminalFontSize = 22
+	next.TerminalTheme.Background = "#000000"
+	next.AgentChatBackground = "remote.png"
+	next.TaskTreeWidth = 420
+	next.GitScanDepth = 5
+	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "SaveSettings", []any{next})
+	if status != http.StatusOK {
+		t.Fatalf("SaveSettings 状态码 = %d，响应 %s", status, body)
+	}
+	var saveResult struct {
+		Result settings.Settings `json:"result"`
+	}
+	if err := json.Unmarshal(body, &saveResult); err != nil {
+		t.Fatalf("解析 SaveSettings 响应失败: %v", err)
+	}
+	if saveResult.Result.ColorScheme != settings.DefaultColorScheme ||
+		saveResult.Result.TerminalFontFamily != "" ||
+		saveResult.Result.AgentChatBackground != "" {
+		t.Fatalf("远程 SaveSettings 响应不应返回 PC 外观设置: %#v", saveResult.Result)
+	}
+	saved, _ := app.GetSettings()
+	if saved.TaskTreeWidth != 420 || saved.GitScanDepth != 5 {
+		t.Fatalf("远程保存共享设置未生效: %#v", saved)
+	}
+	if saved.ColorScheme != settings.ColorSchemeDark ||
+		saved.AgentChatDisplayStyle != settings.AgentChatDisplayStyleCompact ||
+		saved.TerminalFontFamily != "Fira Code" ||
+		saved.TerminalFontSize != 18 ||
+		saved.TerminalTheme.Background != "#112233" ||
+		saved.AgentChatBackground != "agent-chat-background-0123456789abcdef.png" {
+		t.Fatalf("远程保存不应覆盖 PC 外观和聊天背景: %#v", saved)
+	}
 }

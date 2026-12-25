@@ -203,16 +203,14 @@ export function RemoteAccessSettings({enabled, port, publicOrigin, onChange}: Re
           />
         </Field>
       </div>
-      {api.isRemoteClient() === false && (
-        <div className="grid gap-1.5">
-          <div>
-            <Button variant="secondary" size="sm" disabled={testing || wildcardOrigin} onClick={() => void testOrigin()}>
-              <RefreshCw className="h-4 w-4"/>{testing ? '正在测试…' : '测试连接'}
-            </Button>
-          </div>
-          {wildcardOrigin && <p className="text-xs text-snap-muted">通配符地址无法直接测试连接，请使用实际公网域名访问验证。</p>}
+      <div className="grid gap-1.5">
+        <div>
+          <Button variant="secondary" size="sm" disabled={testing || wildcardOrigin} onClick={() => void testOrigin()}>
+            <RefreshCw className="h-4 w-4"/>{testing ? '正在测试…' : '测试连接'}
+          </Button>
         </div>
-      )}
+        {wildcardOrigin && <p className="text-xs text-snap-muted">通配符地址无法直接测试连接，请使用实际公网域名访问验证。</p>}
+      </div>
 
       <section className="grid gap-2 rounded-snap border-2 border-snap-outline p-3">
         <h3 className="font-display text-sm font-bold text-snap-ink">登录密码</h3>

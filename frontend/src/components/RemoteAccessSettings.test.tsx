@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event'
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 const apiMock = vi.hoisted(() => ({
-  isRemoteClient: vi.fn(() => false),
   getRemoteAccessState: vi.fn(),
   setRemoteAccessPassword: vi.fn(),
   beginRemoteAccessTOTPBinding: vi.fn(),

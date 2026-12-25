@@ -55,4 +55,57 @@ class SettingsUtilsTest {
         assertEquals("#123456", updateTerminalThemeColor(theme, "cursor", "#123456").cursor)
         assertEquals("#654321", updateTerminalThemeColor(theme, "brightCyan", "#654321").brightCyan)
     }
+
+    @Test
+    fun extractsAndAppliesLocalAppearanceWithoutServerFields() {
+        val server = SettingsRecord(
+            workspaceRoot = "/srv/workspaces",
+            colorScheme = "dark",
+            agentChatDisplayStyle = "compact",
+            terminalFontFamily = " Fira Code ",
+            terminalFontSize = 18,
+            terminalTheme = TerminalTheme(background = "#123456"),
+        )
+        val appearance = localAppearanceFromSettings(server)
+
+        assertEquals("dark", appearance.colorScheme)
+        assertEquals("compact", appearance.agentChatDisplayStyle)
+        assertEquals("Fira Code", appearance.terminalFontFamily)
+        assertEquals(18, appearance.terminalFontSize)
+        assertEquals("#123456", appearance.terminalTheme.background)
+
+        val shared = SettingsRecord(
+            workspaceRoot = "/srv/workspaces",
+            colorScheme = "light",
+            agentChatDisplayStyle = "",
+            terminalFontSize = 13,
+        )
+        val merged = applyLocalAppearance(shared, appearance)
+
+        assertEquals("/srv/workspaces", merged.workspaceRoot)
+        assertEquals("dark", merged.colorScheme)
+        assertEquals("compact", merged.agentChatDisplayStyle)
+        assertEquals("Fira Code", merged.terminalFontFamily)
+        assertEquals(18, merged.terminalFontSize)
+        assertEquals("#123456", merged.terminalTheme.background)
+    }
+
+    @Test
+    fun normalizesInvalidLocalAppearance() {
+        val appearance = normalizeLocalAppearance(
+            LocalAppearance(
+                colorScheme = "system",
+                agentChatDisplayStyle = "weird",
+                terminalFontFamily = "  ",
+                terminalFontSize = 99,
+                terminalTheme = TerminalTheme(background = "bad"),
+            ),
+        )
+
+        assertEquals("light", appearance.colorScheme)
+        assertEquals("", appearance.agentChatDisplayStyle)
+        assertEquals("", appearance.terminalFontFamily)
+        assertEquals(24, appearance.terminalFontSize)
+        assertEquals(TerminalTheme().background, appearance.terminalTheme.background)
+    }
 }

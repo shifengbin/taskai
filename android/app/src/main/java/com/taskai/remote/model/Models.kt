@@ -281,6 +281,16 @@ data class SettingsRecord(
     val presetVersion: Int = 0,
 )
 
+/** 仅属于安卓本机的显示外观设置，不写入服务端设置。 */
+@Serializable
+data class LocalAppearance(
+    val colorScheme: String = "light",
+    val agentChatDisplayStyle: String = "",
+    val terminalFontFamily: String = "",
+    val terminalFontSize: Int = 0,
+    val terminalTheme: TerminalTheme = TerminalTheme(),
+)
+
 @Serializable
 data class QuickInput(
     val id: String = "",

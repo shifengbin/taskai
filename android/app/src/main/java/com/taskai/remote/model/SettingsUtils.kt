@@ -6,6 +6,42 @@ import androidx.compose.ui.graphics.Color
 fun normalizeAgentChatDisplayStyle(value: String?): String =
     if (value == "detailed" || value == "compact") value else ""
 
+/** 颜色方案只接受浅色和深色，其他值回退为浅色。 */
+fun normalizeColorScheme(value: String?): String =
+    if (value == "dark") "dark" else "light"
+
+/** 归一化仅属于安卓本机的显示外观。 */
+fun normalizeLocalAppearance(appearance: LocalAppearance): LocalAppearance = LocalAppearance(
+    colorScheme = normalizeColorScheme(appearance.colorScheme),
+    agentChatDisplayStyle = normalizeAgentChatDisplayStyle(appearance.agentChatDisplayStyle),
+    terminalFontFamily = appearance.terminalFontFamily.trim(),
+    terminalFontSize = normalizeTerminalFontSize(appearance.terminalFontSize),
+    terminalTheme = normalizeTerminalTheme(appearance.terminalTheme),
+)
+
+/** 从包含设置中提取安卓本机显示外观。 */
+fun localAppearanceFromSettings(settings: SettingsRecord): LocalAppearance = normalizeLocalAppearance(
+    LocalAppearance(
+        colorScheme = settings.colorScheme,
+        agentChatDisplayStyle = settings.agentChatDisplayStyle,
+        terminalFontFamily = settings.terminalFontFamily,
+        terminalFontSize = settings.terminalFontSize,
+        terminalTheme = settings.terminalTheme,
+    ),
+)
+
+/** 把安卓本机显示外观合并到服务端共享设置上。 */
+fun applyLocalAppearance(settings: SettingsRecord, appearance: LocalAppearance): SettingsRecord {
+    val normalized = normalizeLocalAppearance(appearance)
+    return settings.copy(
+        colorScheme = normalized.colorScheme,
+        agentChatDisplayStyle = normalized.agentChatDisplayStyle,
+        terminalFontFamily = normalized.terminalFontFamily,
+        terminalFontSize = normalized.terminalFontSize,
+        terminalTheme = normalized.terminalTheme,
+    )
+}
+
 /** 聊天窗口实际渲染使用的样式，未选择或未知值按详细处理。 */
 fun resolvedAgentChatDisplayStyle(value: String?): String =
     normalizeAgentChatDisplayStyle(value).ifEmpty { "detailed" }

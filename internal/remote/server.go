@@ -26,8 +26,6 @@ const (
 	APIPrefix = "/api/remote/v1"
 	// EventPath 是 WebSocket 事件推送路径。
 	EventPath = APIPrefix + "/events"
-	// BackgroundPathPrefix 是聊天背景媒体路径前缀。
-	BackgroundPathPrefix = "/agent-chat-background/"
 
 	defaultMaxBodyBytes  = 1 << 20
 	attachmentBodyBytes  = 32 << 20
@@ -51,8 +49,6 @@ type RPCInvoker func(ctx context.Context, client Client, method string, args jso
 type ServerOptions struct {
 	Store             *Store
 	Invoke            RPCInvoker
-	Assets            http.Handler
-	MediaHandler      http.Handler
 	LoginFailureDelay time.Duration // 0 使用默认 300ms，负数表示不延迟（测试用）
 	Now               func() time.Time
 }
@@ -279,24 +275,10 @@ func (server *Server) serveHTTP(writer http.ResponseWriter, request *http.Reques
 			return
 		}
 		server.handleEvents(writer, request)
-	case strings.HasPrefix(path, BackgroundPathPrefix):
-		if request.Method != http.MethodGet && request.Method != http.MethodHead {
-			writeMethodNotAllowed(writer)
-			return
-		}
-		server.handleMedia(writer, request)
 	case strings.HasPrefix(path, APIPrefix):
 		writeJSONError(writer, http.StatusNotFound, "not_found", "接口不存在")
 	default:
-		if request.Method != http.MethodGet && request.Method != http.MethodHead {
-			writeMethodNotAllowed(writer)
-			return
-		}
-		if server.options.Assets == nil {
-			writeJSONError(writer, http.StatusNotFound, "not_found", "页面不存在")
-			return
-		}
-		server.options.Assets.ServeHTTP(writer, request)
+		writeJSONError(writer, http.StatusNotFound, "not_found", "页面不存在")
 	}
 }
 
@@ -465,18 +447,6 @@ func (server *Server) handleRPC(writer http.ResponseWriter, request *http.Reques
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{"result": result})
-}
-
-// handleMedia 校验会话后返回聊天背景媒体。
-func (server *Server) handleMedia(writer http.ResponseWriter, request *http.Request) {
-	if _, ok := server.requireAuth(writer, request); !ok {
-		return
-	}
-	if server.options.MediaHandler == nil {
-		writeJSONError(writer, http.StatusNotFound, "not_found", "媒体不存在")
-		return
-	}
-	server.options.MediaHandler.ServeHTTP(writer, request)
 }
 
 // handleEvents 校验会话与来源后升级为 WebSocket 并接入事件推送中心。

@@ -76,14 +76,6 @@ func newTestServerFixture(t *testing.T) *testServerFixture {
 				return nil, NewError(404, "method_not_found", "接口不存在")
 			}
 		},
-		Assets: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("index"))
-		}),
-		MediaHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("media"))
-		}),
 	})
 	if err := server.SetPublicOrigin(testPublicOrigin); err != nil {
 		t.Fatalf("SetPublicOrigin() error = %v", err)
@@ -226,8 +218,8 @@ func TestServerRejectsWrongHostOriginAndCors(t *testing.T) {
 
 	request = fixture.request(http.MethodGet, "/", "", "", "")
 	recorder = fixture.serve(request)
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "index") {
-		t.Fatalf("静态页面响应 = %d %q", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusNotFound || !strings.Contains(recorder.Body.String(), "页面不存在") {
+		t.Fatalf("网页远程入口应已移除 = %d %q", recorder.Code, recorder.Body.String())
 	}
 	if recorder.Header().Get("X-Content-Type-Options") != "nosniff" || recorder.Header().Get("Content-Security-Policy") == "" {
 		t.Fatal("缺少安全响应头")
@@ -413,14 +405,14 @@ func TestServerRPCCodedErrorsAndBodyLimits(t *testing.T) {
 	}
 }
 
-func TestServerMediaRequiresSession(t *testing.T) {
+func TestServerBackgroundMediaNotServed(t *testing.T) {
 	fixture := newTestServerFixture(t)
-	if recorder := fixture.serve(fixture.request(http.MethodGet, BackgroundPathPrefix+"x.png", "", "", "")); recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("未登录媒体状态码 = %d，期望 401", recorder.Code)
+	if recorder := fixture.serve(fixture.request(http.MethodGet, "/agent-chat-background/x.png", "", "", "")); recorder.Code != http.StatusNotFound {
+		t.Fatalf("未登录背景媒体状态码 = %d，期望 404", recorder.Code)
 	}
-	recorder := fixture.serve(fixture.request(http.MethodGet, BackgroundPathPrefix+"x.png", "", fixture.token, ""))
-	if recorder.Code != http.StatusOK || recorder.Body.String() != "media" {
-		t.Fatalf("已登录媒体响应 = %d %q", recorder.Code, recorder.Body.String())
+	recorder := fixture.serve(fixture.request(http.MethodGet, "/agent-chat-background/x.png", "", fixture.token, ""))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("背景媒体服务应已移除 = %d %q", recorder.Code, recorder.Body.String())
 	}
 }
 

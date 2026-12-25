@@ -24,7 +24,7 @@ type RemoteAccessState struct {
 }
 
 // initRemoteAccess 初始化远程鉴权存储与 HTTP 服务，尚未开始监听端口。
-func (app *App) initRemoteAccess(assets http.Handler) {
+func (app *App) initRemoteAccess() {
 	store, err := remote.NewStore(remote.DefaultPath(app.dataDirectory))
 	if err != nil {
 		app.remoteInitErr = err
@@ -32,10 +32,8 @@ func (app *App) initRemoteAccess(assets http.Handler) {
 	}
 	app.remoteStore = store
 	server := remote.NewServer(remote.ServerOptions{
-		Store:        store,
-		Invoke:       app.invokeRemoteRPC,
-		Assets:       assets,
-		MediaHandler: NewAgentChatBackgroundHandler(app.dataDirectory),
+		Store:  store,
+		Invoke: app.invokeRemoteRPC,
 	})
 	app.remoteServer = server
 	store.SetOnInvalidate(func(deviceID string) {
