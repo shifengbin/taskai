@@ -217,9 +217,18 @@ export interface AgentQuestionAnswer {
   answers: string[]
 }
 
+/** 管理员授权请求的聊天条目数据，不包含密码。 */
+export interface AgentPrivilegeRequest {
+  requestId: string
+  command: string
+  message?: string
+  error?: string
+  agent?: string
+}
+
 export interface AgentChatItem {
   id: string
-  kind: 'user' | 'assistant' | 'reasoning' | 'tool' | 'error' | 'approval' | 'question'
+  kind: 'user' | 'assistant' | 'reasoning' | 'tool' | 'error' | 'approval' | 'question' | 'privilege'
   text?: string
   streaming?: boolean
   name?: string
@@ -236,6 +245,7 @@ export interface AgentChatItem {
   diff?: string
   request?: AgentApproval
   questions?: AgentQuestion[]
+  privilege?: AgentPrivilegeRequest
   decision?: string
   submitted?: boolean
   attachments?: AgentAttachment[]
@@ -493,6 +503,30 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
     case 'question.requested': {
       const next = upsertItem(state, {id: data.requestId, kind: 'question', questions: data.questions ?? []})
       return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, data.requestId]))}
+    }
+    case 'privilege.requested': {
+      const requestId = typeof data.requestId === 'string' ? data.requestId : ''
+      if (!requestId) {
+        return state
+      }
+      const privilege: AgentPrivilegeRequest = {
+        requestId,
+        command: typeof data.command === 'string' ? data.command : '',
+        message: typeof data.message === 'string' ? data.message : undefined,
+        error: typeof data.error === 'string' && data.error ? data.error : undefined,
+        agent: typeof data.agent === 'string' ? data.agent : undefined,
+      }
+      return upsertItem(state, {id: `privilege-${requestId}`, kind: 'privilege', privilege})
+    }
+    case 'privilege.resolved': {
+      const requestId = typeof data.requestId === 'string' ? data.requestId : ''
+      if (!requestId) {
+        return state
+      }
+      return {
+        ...state,
+        items: state.items.filter((item) => !(item.kind === 'privilege' && item.privilege?.requestId === requestId)),
+      }
     }
     case 'user.message': {
       const messageId = typeof data.messageId === 'string' && data.messageId ? data.messageId : `user-${state.items.length}`

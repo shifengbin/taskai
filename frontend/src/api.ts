@@ -48,6 +48,7 @@ import {
 	ReorderTasks,
 	ReorderQuickInputs,
 	ReportTerminalTitleActivity,
+	RespondPrivilegeRequest,
 	ReportTerminalVisualActivity,
   ResizeTerminal,
   RunTaskCommand,
@@ -124,6 +125,7 @@ import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo, AgentSideQuestionHistory, AgentTruncatePlan} from './agent-chat'
 import {normalizeTerminalTheme} from './terminal-theme'
+import type {PrivilegeRequestEvent, PrivilegeResolvedEvent} from './privilege-types'
 import type {AgentSessionSnapshot, RemoteAccessState, RemoteTOTPBinding, ServerDirectoryListing, SessionCatalogEntry, TerminalSnapshot} from './remote-types'
 
 // call 执行本地 Wails 绑定调用。
@@ -323,6 +325,14 @@ export const api = {
 	},
 	onReconnected(listener: () => void) {
 		return onEvent('taskai:reconnected', listener)
+	},
+	respondPrivilegeRequest: (requestId: string, password: string, cancelled: boolean) =>
+		call('RespondPrivilegeRequest', [requestId, password, cancelled], () => RespondPrivilegeRequest(requestId, password, cancelled)),
+	onPrivilegeRequest(listener: (event: PrivilegeRequestEvent) => void) {
+		return onEvent('task-privilege:requested', listener)
+	},
+	onPrivilegeResolved(listener: (event: PrivilegeResolvedEvent) => void) {
+		return onEvent('task-privilege:resolved', listener)
 	},
 	getRemoteAccessState: () => call('GetRemoteAccessState', [], () => GetRemoteAccessState() as Promise<RemoteAccessState>),
 	setRemoteAccessPassword: (newPassword: string) => call('SetRemoteAccessPassword', [newPassword], () => SetRemoteAccessPassword(newPassword)),

@@ -33,8 +33,12 @@ var (
 	ErrTaskClosing   = errors.New("任务正在结束，不能新增代理会话")
 )
 
+// EnvironmentProvider 返回注入代理进程的额外环境变量。
+type EnvironmentProvider func(taskID, sessionID, agentKind string) []string
+
 type Manager struct {
-	publish func(Event)
+	publish             func(Event)
+	environmentProvider EnvironmentProvider
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -50,6 +54,13 @@ func NewManager(publish func(Event)) *Manager {
 		sessions: make(map[string]*Session),
 		closing:  make(map[string]bool),
 	}
+}
+
+// SetEnvironmentProvider 设置代理进程额外环境变量的提供函数。
+func (manager *Manager) SetEnvironmentProvider(provider EnvironmentProvider) {
+	manager.mu.Lock()
+	manager.environmentProvider = provider
+	manager.mu.Unlock()
 }
 
 func (manager *Manager) Start(taskID, directory, agentKind string, mode settings.AgentChatPermissionMode, model, effort, command string) (SessionInfo, error) {
@@ -155,6 +166,7 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 		resumeRef:           resumeRef,
 		forkRef:             strings.TrimSpace(forkRef),
 		publish:             manager.publish,
+		environmentProvider: manager.environmentProvider,
 		state:               StateStarting,
 		suppressAgentEvents: resumeRef != "" || strings.TrimSpace(forkRef) != "",
 		done:                make(chan struct{}),
@@ -492,21 +504,22 @@ func (manager *Manager) remove(sessionID string) {
 }
 
 type Session struct {
-	ID              string
-	TaskID          string
-	owner           string
-	Agent           string
-	Directory       string
-	Command         string
-	Mode            settings.AgentChatPermissionMode
-	publish         func(Event)
-	resumeRef       string
-	forkRef         string
-	replayMu        sync.Mutex
-	replayEvents    []Event
-	replayBytes     int
-	replaySeq       uint64
-	replayTruncated bool
+	ID                  string
+	TaskID              string
+	owner               string
+	Agent               string
+	Directory           string
+	Command             string
+	Mode                settings.AgentChatPermissionMode
+	publish             func(Event)
+	environmentProvider EnvironmentProvider
+	resumeRef           string
+	forkRef             string
+	replayMu            sync.Mutex
+	replayEvents        []Event
+	replayBytes         int
+	replaySeq           uint64
+	replayTruncated     bool
 
 	mu                   sync.Mutex
 	state                State
@@ -898,10 +911,14 @@ func (session *Session) resetContextModeDir() error {
 func (session *Session) agentProcessEnvironment() []string {
 	session.mu.Lock()
 	contextModeDir := session.contextModeDir
+	provider := session.environmentProvider
 	session.mu.Unlock()
 	environment := []string{"TASKAI_TASK_ID=" + session.TaskID}
 	if contextModeDir != "" {
 		environment = append(environment, "CONTEXT_MODE_DATA_DIR="+contextModeDir)
+	}
+	if provider != nil {
+		environment = append(environment, provider(session.TaskID, session.ID, session.Agent)...)
 	}
 	return environment
 }

@@ -4,12 +4,14 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"os"
 
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
 
 	"taskai/internal/desktopapi"
+	"taskai/internal/privilege"
 )
 
 //go:embed all:frontend/dist
@@ -18,6 +20,9 @@ var assets embed.FS
 const taskAISingleInstanceID = "com.taskai.desktop"
 
 func main() {
+	if handled, code := privilege.MaybeRunCLI(os.Args); handled {
+		os.Exit(code)
+	}
 	pathReady := make(chan struct{})
 	userCommandPathReady = pathReady
 	go func() {

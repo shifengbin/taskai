@@ -35,6 +35,8 @@ import com.taskai.remote.model.GitRepositoryRecord
 import com.taskai.remote.model.LifecycleCommand
 import com.taskai.remote.model.LifecycleCommandChain
 import com.taskai.remote.model.LifecyclePreset
+import com.taskai.remote.model.PrivilegeRequestData
+import com.taskai.remote.model.PrivilegeResolvedData
 import com.taskai.remote.model.QuickInput
 import com.taskai.remote.model.applyLocalAppearance
 import com.taskai.remote.model.localAppearanceFromSettings
@@ -182,6 +184,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private val _agentSideQuestions = MutableStateFlow<Map<String, List<AgentSideQuestionEntry>>>(emptyMap())
     val agentSideQuestions: StateFlow<Map<String, List<AgentSideQuestionEntry>>> = _agentSideQuestions
 
+    private val _privilegeRequests = MutableStateFlow<List<PrivilegeRequestData>>(emptyList())
+    val privilegeRequests: StateFlow<List<PrivilegeRequestData>> = _privilegeRequests
+
     private val _startFeedbackEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val startFeedbackEvents = _startFeedbackEvents.asSharedFlow()
 
@@ -308,6 +313,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         _agentSessions.value = emptyList()
         _agentChatStates.value = emptyMap()
         _agentQueues.value = emptyMap()
+        _privilegeRequests.value = emptyList()
         _extraInfoTemplates.value = emptyList()
         _extraInfos.value = emptyList()
         _quickInputs.value = emptyList()
@@ -457,6 +463,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private fun loadInitialData() {
         viewModelScope.launch {
             _initialLoading.value = true
+            var catalogLoaded = false
             try {
                 supervisorScope {
                     val tasksDeferred = async { runCatching { api.call<List<TaskRecord>>("ListTasks") } }
@@ -488,7 +495,10 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     templatesResult.getOrNull()?.let { _extraInfoTemplates.value = it }
                     infosResult.getOrNull()?.let { _extraInfos.value = it }
                     quickResult.getOrNull()?.let { _quickInputs.value = it }
-                    catalogResult.getOrNull()?.let { _sessionCatalog.value = it }
+                    catalogResult.getOrNull()?.let {
+                        _sessionCatalog.value = it
+                        catalogLoaded = true
+                    }
                     commandsResult.getOrNull()?.let { _lifecycleCommands.value = it }
                     chainsResult.getOrNull()?.let { _lifecycleChains.value = it }
                     presetsResult.getOrNull()?.let { _lifecyclePresets.value = it }
@@ -499,7 +509,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                         .filter { (it as? RemoteException)?.status != 401 }
                     errors.firstOrNull()?.let { showError(it) }
                 }
-                restoreOpenSessions()
+                restoreOpenSessions(catalogLoaded)
             } catch (error: Exception) {
                 showError(error)
             } finally {
@@ -536,7 +546,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun restoreOpenSessions() {
+    private fun restoreOpenSessions(catalogLoaded: Boolean) {
         val local = _localUi.value
         val catalog = _sessionCatalog.value
         val restoredTerminals = mutableListOf<TerminalRecord>()
@@ -561,79 +571,140 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         val taskStatuses = _tasks.value.associate { it.id to it.status }
-        for (open in local.openAgents) {
+        val completedTaskIds = taskStatuses.filterValues { it == "completed" }.keys
+        val savedOpenAgents = normalizedOpenAgents(completedTaskIds)
+        val catalogAgents = catalog.filter { it.kind == "agent" }
+        val scheduledLiveIds = mutableSetOf<String>()
+        val scheduledResumeKeys = mutableSetOf<String>()
+        for (open in savedOpenAgents) {
             if (taskStatuses[open.taskId] == "completed") continue
-            val live = _agentSessions.value.firstOrNull {
-                it.taskId == open.taskId && it.info.agent == open.agent &&
-                    (!open.sessionRef.isNullOrBlank() && it.info.sessionRef == open.sessionRef)
-            }
-            if (live != null) continue
             val savedAlias = local.agentAliases[open.sessionId] ?: open.alias
-            viewModelScope.launch {
-                val ref = open.sessionRef
-                if (ref.isNullOrBlank()) {
-                    try {
-                        val info = api.call<AgentSessionInfo>("GetAgentSession", s(open.taskId), s(open.sessionId))
-                        val record = registerAgentSession(info).copy(alias = savedAlias)
-                        hydrateAgentSession(record)
-                    } catch (_: Exception) {
-                        restoreReadOnlyFromHistory(open, null, savedAlias)
-                    }
-                    return@launch
+            val matches = catalogAgents.filter { entry ->
+                entry.taskId == open.taskId &&
+                    (entry.agent.isNullOrBlank() || open.agent.isBlank() || entry.agent == open.agent) &&
+                    ((open.sessionId.isNotBlank() && entry.sessionId == open.sessionId) ||
+                        (!open.sessionRef.isNullOrBlank() && entry.sessionRef == open.sessionRef))
+            }
+            val liveOwned = matches.firstOrNull { it.owned }
+            if (liveOwned != null) {
+                if (scheduledLiveIds.add(liveOwned.sessionId)) {
+                    restoreLiveAgentSession(liveOwned, savedAlias, open)
                 }
-                val page = try {
-                    api.call<AgentHistoryPage>("ReadAgentSessionHistory", s(open.taskId), s(open.agent), s(ref), s(""))
-                } catch (_: Exception) {
-                    null
+                continue
+            }
+            if (catalogLoaded && matches.any { !it.owned }) {
+                // 会话已归属其它设备，移出本地打开列表，由会话目录按对方会话展示。
+                removeOpenSession("agent", open.taskId, open.sessionId, open.sessionRef, open.agent)
+                continue
+            }
+            val ref = open.sessionRef?.trim().orEmpty()
+            if (ref.isEmpty()) {
+                if (!catalogLoaded) {
+                    restoreAgentById(open, savedAlias)
                 }
-                try {
-                    val info = api.call<AgentSessionInfo>(
-                        "ResumeAgentChat",
-                        s(open.taskId), s(open.agent), s(ref), s(open.command.orEmpty()),
-                    )
-                    val record = registerAgentSession(info).copy(alias = savedAlias)
-                    if (page != null) {
-                        _agentChatStates.update { it + (record.id to AgentChatState(items = page.items.map { item -> item.toChatItem() })) }
-                        historyCursors[record.id] = page.nextCursor
-                        historyHasMore[record.id] = page.hasMore
-                    }
-                    hydrateAgentSession(record)
-                } catch (error: Exception) {
-                    restoreReadOnlyFromHistory(open, page, savedAlias, errorMessage(error))
+                continue
+            }
+            val resumeKey = "${open.taskId}\u0000${open.agent}\u0000$ref"
+            if (!scheduledResumeKeys.add(resumeKey)) continue
+            restoreAgentFromHistory(open, savedAlias)
+        }
+        // 服务端仍归属本机但本地记录缺失或过期的活动会话直接接回，避免刚打开的会话重启后不显示。
+        for (entry in catalogAgents) {
+            if (!entry.owned || taskStatuses[entry.taskId] == "completed") continue
+            if (entry.sessionId in scheduledLiveIds) continue
+            val existing = _agentSessions.value.firstOrNull { session ->
+                session.id == entry.sessionId ||
+                    (!entry.sessionRef.isNullOrBlank() && session.taskId == entry.taskId &&
+                        session.info.agent == entry.agent && session.info.sessionRef == entry.sessionRef)
+            }
+            if (existing != null && existing.id == entry.sessionId) continue
+            if (!scheduledLiveIds.add(entry.sessionId)) continue
+            restoreLiveAgentSession(entry, null, null)
+        }
+    }
+
+    /** 合并重复的打开会话记录并清理已完成任务，避免旧记录反复恢复。 */
+    private fun normalizedOpenAgents(completedTaskIds: Set<String>): List<OpenAgentState> {
+        val current = _localUi.value.openAgents
+        val normalized = normalizeOpenAgents(current, completedTaskIds)
+        if (normalized != current) {
+            _localUi.update { local ->
+                val next = local.copy(openAgents = normalized)
+                localStore.save(next, immediate = true)
+                next
+            }
+        }
+        return normalized
+    }
+
+    /** 判断本地打开列表是否仍保留该会话，用户关闭后不再恢复。 */
+    private fun isOpenAgentSaved(taskId: String, agent: String, sessionId: String?, sessionRef: String?): Boolean =
+        _localUi.value.openAgents.any { open ->
+            matchesOpenAgent(open, taskId, sessionId, sessionRef, agent)
+        }
+
+    /** 直接接回服务端仍在运行的会话，不启动新的代理进程。 */
+    private fun restoreLiveAgentSession(entry: SessionCatalogEntry, savedAlias: String?, open: OpenAgentState?) {
+        viewModelScope.launch {
+            try {
+                val info = api.call<AgentSessionInfo>("GetAgentSession", s(entry.taskId), s(entry.sessionId))
+                if (open != null && !isOpenAgentSaved(open.taskId, open.agent, open.sessionId, open.sessionRef)) return@launch
+                val registered = registerAgentSession(info)
+                val record = if (savedAlias == null) registered else registered.copy(alias = savedAlias)
+                syncOpenAgentState(record)
+                hydrateAgentSession(record)
+            } catch (_: Exception) {
+                // 会话可能在恢复期间刚结束，跳过本次恢复。
+            }
+        }
+    }
+
+    /** 没有活动进程时按保存的原生会话 ID 恢复；原生记录不存在或不可读时跳过。 */
+    private fun restoreAgentFromHistory(open: OpenAgentState, savedAlias: String?) {
+        val ref = open.sessionRef?.trim().orEmpty()
+        viewModelScope.launch {
+            val page = try {
+                api.call<AgentHistoryPage>("ReadAgentSessionHistory", s(open.taskId), s(open.agent), s(ref), s(""))
+            } catch (_: Exception) {
+                return@launch
+            }
+            try {
+                val info = api.call<AgentSessionInfo>(
+                    "ResumeAgentChat",
+                    s(open.taskId), s(open.agent), s(ref), s(open.command.orEmpty()),
+                )
+                if (!isOpenAgentSaved(open.taskId, open.agent, open.sessionId, open.sessionRef)) return@launch
+                val registered = registerAgentSession(info)
+                val record = if (savedAlias == null) registered else registered.copy(alias = savedAlias)
+                syncOpenAgentState(record)
+                _agentChatStates.update { current ->
+                    if (current[record.id] != null) current
+                    else current + (record.id to AgentChatState(items = page.items.map { item -> item.toChatItem() }))
+                }
+                historyCursors[record.id] = page.nextCursor
+                historyHasMore[record.id] = page.hasMore
+                hydrateAgentSession(record)
+            } catch (error: Exception) {
+                if ((error as? RemoteException)?.code == "session_running_elsewhere") {
+                    removeOpenSession("agent", open.taskId, open.sessionId, open.sessionRef, open.agent)
                 }
             }
         }
     }
 
-    private fun restoreReadOnlyFromHistory(
-        open: OpenAgentState,
-        page: AgentHistoryPage?,
-        alias: String?,
-        errorText: String = "无法恢复实时会话",
-    ) {
-        val record = AgentSessionRecord(
-            info = AgentSessionInfo(
-                id = "history-${open.agent}-${open.sessionRef.orEmpty()}",
-                taskId = open.taskId,
-                agent = open.agent,
-                command = open.command,
-                state = "exited",
-                mode = _settings.value?.agentChatPermissionMode ?: "bypass",
-                sessionRef = open.sessionRef,
-                effort = "",
-            ),
-            status = "error",
-            alias = alias,
-            readOnly = true,
-            error = errorText,
-        )
-        _agentSessions.update { current -> if (current.any { it.id == record.id }) current else current + record }
-        if (page != null) {
-            _agentChatStates.update { it + (record.id to AgentChatState(items = page.items.map { item -> item.toChatItem() })) }
-            historyCursors[record.id] = page.nextCursor
-            historyHasMore[record.id] = page.hasMore
+    /** 旧版本记录缺少原生会话 ID 时按运行时会话 ID 尝试接回。 */
+    private fun restoreAgentById(open: OpenAgentState, savedAlias: String?) {
+        viewModelScope.launch {
+            try {
+                val info = api.call<AgentSessionInfo>("GetAgentSession", s(open.taskId), s(open.sessionId))
+                if (!isOpenAgentSaved(open.taskId, open.agent, open.sessionId, open.sessionRef)) return@launch
+                val registered = registerAgentSession(info)
+                val record = if (savedAlias == null) registered else registered.copy(alias = savedAlias)
+                syncOpenAgentState(record)
+                hydrateAgentSession(record)
+            } catch (_: Exception) {
+            }
         }
-        hydratedAgentSessions.add(record.id)
     }
 
     // ------------------------- 事件分发 -------------------------
@@ -659,6 +730,43 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             }
             "task-terminal:event" -> decodeEvent<TerminalEvent>(data)?.let { handleTerminalEvent(it) }
             "task-agent:event" -> decodeEvent<AgentEvent>(data)?.let { handleAgentEvent(it) }
+            "task-privilege:requested" -> decodeEvent<PrivilegeRequestData>(data)?.let { request ->
+                if (request.requestId.isNotBlank()) {
+                    _privilegeRequests.update { current ->
+                        if (current.any { it.requestId == request.requestId }) current else current + request
+                    }
+                    if (request.sessionId.isNotBlank()) {
+                        val event = AgentEvent(
+                            taskId = request.taskId,
+                            sessionId = request.sessionId,
+                            agent = request.agent,
+                            type = "privilege.requested",
+                            data = AppJson.encodeToJsonElement(PrivilegeRequestData.serializer(), request),
+                        )
+                        _agentChatStates.update { current ->
+                            current + (request.sessionId to applyAgentEvent(current[request.sessionId] ?: AgentChatState(), event))
+                        }
+                    }
+                }
+            }
+            "task-privilege:resolved" -> decodeEvent<PrivilegeResolvedData>(data)?.let { resolved ->
+                if (resolved.requestId.isNotBlank()) {
+                    _privilegeRequests.update { current -> current.filterNot { it.requestId == resolved.requestId } }
+                    val eventData = AppJson.encodeToJsonElement(PrivilegeResolvedData.serializer(), resolved)
+                    if (resolved.sessionId.isNotBlank()) {
+                        val event = AgentEvent(taskId = resolved.taskId, sessionId = resolved.sessionId, agent = resolved.agent, type = "privilege.resolved", data = eventData)
+                        _agentChatStates.update { current ->
+                            current + (resolved.sessionId to applyAgentEvent(current[resolved.sessionId] ?: AgentChatState(), event))
+                        }
+                    } else {
+                        _agentChatStates.update { current ->
+                            current.mapValues { (_, state) ->
+                                applyAgentEvent(state, AgentEvent(type = "privilege.resolved", data = eventData))
+                            }
+                        }
+                    }
+                }
+            }
             "session-transferred:event" -> decodeEvent<SessionTransferredEvent>(data)?.let { handleSessionTransferred(it) }
             "task-script:error" -> data?.let { showErrorText(it.toString().trim('"')) }
         }
@@ -690,6 +798,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleSessionTransferred(event: SessionTransferredEvent) {
+        val transferredAgent = if (event.kind == "agent") {
+            _agentSessions.value.firstOrNull { it.id == event.sessionId && it.taskId == event.taskId }
+        } else null
         if (event.kind == "terminal") {
             _terminals.update { current ->
                 current.filterNot { it.taskId == event.taskId && it.id == event.sessionId }
@@ -700,7 +811,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             _agentQueues.update { it - event.sessionId }
             hydratedAgentSessions.remove(event.sessionId)
         }
-        removeOpenSession(event.kind, event.taskId, event.sessionId)
+        removeOpenSession(
+            event.kind,
+            event.taskId,
+            event.sessionId,
+            transferredAgent?.info?.sessionRef,
+            transferredAgent?.info?.agent,
+        )
         showMessage("会话所有权已转移给 ${event.ownerLabel.ifBlank { "其他设备" }}")
         _transferEvents.tryEmit(event)
     }
@@ -761,7 +878,17 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         if (snapshotSeq != null && event.seq > 0 && event.seq <= snapshotSeq) {
             return
         }
-        _agentSessions.update { applyAgentSessionEventToSessions(it, event, selectedAgentSessionId) }
+        var updatedSession: AgentSessionRecord? = null
+        _agentSessions.update { current ->
+            val next = applyAgentSessionEventToSessions(current, event, selectedAgentSessionId)
+            updatedSession = next.firstOrNull { it.id == event.sessionId }
+            next
+        }
+        if (event.type == "session.ready") {
+            updatedSession?.let { session ->
+                viewModelScope.launch { syncOpenAgentState(session) }
+            }
+        }
         if (event.sessionId in hydratingAgentSessions) {
             pendingAgentEvents.getOrPut(event.sessionId) { java.util.concurrent.ConcurrentLinkedQueue() }.add(event)
             return
@@ -1332,7 +1459,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             _agentChatStates.update { it - session.id }
             _agentQueues.update { it - session.id }
             hydratedAgentSessions.remove(session.id)
-            removeOpenSession("agent", session.taskId, session.id)
+            removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
             val record = registerAgentSession(info).copy(alias = session.alias)
             if (oldChat != null) {
                 _agentChatStates.update { it + (record.id to oldChat) }
@@ -1351,21 +1478,61 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun registerAgentSession(info: AgentSessionInfo): AgentSessionRecord {
-        val alias = _localUi.value.agentAliases[info.id]
+        val existing = _agentSessions.value.firstOrNull { session ->
+            session.id == info.id ||
+                (!info.sessionRef.isNullOrBlank() && session.taskId == info.taskId &&
+                    session.info.agent == info.agent && session.info.sessionRef == info.sessionRef)
+        }
+        val alias = _localUi.value.agentAliases[info.id] ?: existing?.alias
         val record = createAgentSessionRecord(info).copy(alias = alias)
         _agentSessions.update { current ->
-            if (current.any { it.id == record.id }) current.map { if (it.id == record.id) record else it }
-            else current + record
+            val filtered = current.filterNot { session ->
+                session.id == record.id ||
+                    (!info.sessionRef.isNullOrBlank() && session.taskId == info.taskId &&
+                        session.info.agent == info.agent && session.info.sessionRef == info.sessionRef)
+            }
+            filtered + record
         }
         _localUi.update { local ->
+            val filtered = local.openAgents.filterNot { open ->
+                matchesOpenAgent(open, info.taskId, info.id, info.sessionRef, info.agent)
+            }
             val next = local.copy(
-                openAgents = local.openAgents.filterNot { it.taskId == info.taskId && it.sessionId == info.id } +
+                openAgents = filtered +
                     OpenAgentState(taskId = info.taskId, sessionId = info.id, agent = info.agent, sessionRef = info.sessionRef, alias = alias, command = info.command),
             )
-            localStore.save(next)
+            localStore.save(next, immediate = true)
             next
         }
         return record
+    }
+
+    /** 把会话最新的运行时标识和别名写回本地打开记录，避免重启后保存过期的会话 ID。 */
+    private fun syncOpenAgentState(record: AgentSessionRecord) {
+        if (record.readOnly) return
+        _localUi.update { local ->
+            val index = local.openAgents.indexOfFirst { open ->
+                matchesOpenAgent(open, record.taskId, record.id, record.info.sessionRef, record.info.agent)
+            }
+            if (index < 0) return@update local
+            val current = local.openAgents[index]
+            val updated = current.copy(
+                taskId = record.taskId,
+                agent = record.info.agent,
+                sessionRef = record.info.sessionRef?.takeIf { it.isNotBlank() } ?: current.sessionRef,
+                alias = record.alias ?: current.alias,
+                command = record.info.command ?: current.command,
+            )
+            if (updated == current) return@update local
+            val openAgents = mutableListOf<OpenAgentState>()
+            local.openAgents.forEachIndexed { i, open ->
+                if (i == index) openAgents.add(updated)
+                else if (!sameOpenAgent(open, updated)) openAgents.add(open)
+            }
+            val next = local.copy(openAgents = openAgents)
+            localStore.save(next, immediate = true)
+            next
+        }
     }
 
     /** 拉取会话快照和历史，和实时事件组合成本地聊天状态。 */
@@ -1409,6 +1576,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             }
             updatedRecord = updatedRecord.copy(alias = session.alias, status = session.status.takeIf { it == "unread" } ?: updatedRecord.status)
             _agentSessions.update { current -> current.map { if (it.id == session.id) updatedRecord else it } }
+            syncOpenAgentState(updatedRecord)
         } catch (_: Exception) {
             hydratedAgentSessions.remove(session.id)
         } finally {
@@ -1682,7 +1850,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         _agentChatStates.update { it - session.id }
         _agentQueues.update { it - session.id }
         hydratedAgentSessions.remove(session.id)
-        removeOpenSession("agent", session.taskId, session.id)
+        removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
         viewModelScope.launch {
             try {
                 api.callVoid("CloseAgentChat", s(session.taskId), s(session.id))
@@ -1881,6 +2049,31 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             _localUi.value = localNext
             localStore.save(localNext)
             _settings.value = applyLocalAppearance(current, appearance)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    /** 提交管理员授权密码；密码不写入任何持久化状态或聊天记录。 */
+    suspend fun respondPrivilegeRequest(requestId: String, password: String, cancelled: Boolean): Boolean {
+        return try {
+            api.callVoid(
+                "RespondPrivilegeRequest",
+                s(requestId),
+                s(password),
+                JsonPrimitive(cancelled),
+            )
+            _privilegeRequests.update { current -> current.filterNot { it.requestId == requestId } }
+            val resolved = PrivilegeResolvedData(requestId = requestId, cancelled = cancelled)
+            val event = AgentEvent(
+                type = "privilege.resolved",
+                data = AppJson.encodeToJsonElement(PrivilegeResolvedData.serializer(), resolved),
+            )
+            _agentChatStates.update { current ->
+                current.mapValues { (_, state) -> applyAgentEvent(state, event) }
+            }
             true
         } catch (error: Exception) {
             showError(error)
@@ -2177,7 +2370,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     // ------------------------- 本端状态辅助 -------------------------
 
-    private fun removeOpenSession(kind: String, taskId: String, sessionId: String) {
+    private fun removeOpenSession(
+        kind: String,
+        taskId: String,
+        sessionId: String,
+        sessionRef: String? = null,
+        agent: String? = null,
+    ) {
         _localUi.update { local ->
             val next = when (kind) {
                 "terminal" -> local.copy(
@@ -2189,16 +2388,18 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     },
                 )
                 "agent" -> local.copy(
-                    openAgents = local.openAgents.filterNot { it.taskId == taskId && it.sessionId == sessionId },
+                    openAgents = local.openAgents.filterNot { open ->
+                        matchesOpenAgent(open, taskId, sessionId, sessionRef, agent)
+                    },
                     lastPage = local.lastPage?.let { page ->
-                        if (page.kind == "agent" && page.taskId == taskId && page.agentSessionId == sessionId) {
+                        if (matchesOpenAgentPage(page, taskId, sessionId, sessionRef, agent)) {
                             LastPageState(kind = "task", taskId = taskId, listAware = true)
                         } else page
                     },
                 )
                 else -> local
             }
-            localStore.save(next)
+            localStore.save(next, immediate = kind == "agent")
             next
         }
     }

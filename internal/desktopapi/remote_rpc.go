@@ -405,6 +405,7 @@ func (app *App) invokeRemoteRPC(_ context.Context, client remote.Client, method 
 		"SetAgentModel":                   rpcVoidClient3(clientID, app.setAgentModelAs),
 		"SetAgentEffort":                  rpcVoidClient3(clientID, app.setAgentEffortAs),
 		"RespondAgentApproval":            rpcVoidClient4(clientID, app.respondAgentApprovalAs),
+		"RespondPrivilegeRequest":         rpcVoidClient3(clientID, app.respondPrivilegeRequestAs),
 		"AnswerAgentQuestion":             rpcVoidClient4(clientID, app.answerAgentQuestionAs),
 		"CloseAgentChat":                  rpcVoidClient2(clientID, app.closeAgentChatAs),
 		"PlanAgentTruncate":               rpcClient3(clientID, app.planAgentTruncateAs),

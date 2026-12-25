@@ -8,6 +8,7 @@ import {copyTextToClipboard, openExternalURL, readTextFromClipboard, subscribeFi
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentRequestError, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, AgentTruncatePlan, QueuedAgentMessage} from '../agent-chat'
 import {agentModelEffortLevels} from '../agent-chat'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
+import {PrivilegeCard} from './PrivilegeCard'
 import {AgentSelectionActions} from './AgentSelectionActions'
 import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
 import {composeQuotedMessage} from '../agent-selection-actions'
@@ -80,6 +81,8 @@ export interface AgentChatViewProps {
   onSetMode(mode: AgentChatPermissionMode): void
   onRespondApproval(requestId: string, decision: string): void
   onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
+  onRespondPrivilege?(requestId: string, password: string, cancelled: boolean): Promise<void>
+  taskTitle?: string
   onSelectAttachments(): Promise<AgentAttachment[]>
   onAddAttachmentPaths(paths: string[]): Promise<AgentAttachment[]>
   onAddAttachmentData(name: string, mediaType: string, data: string): Promise<AgentAttachment[]>
@@ -138,6 +141,8 @@ function AgentChatViewImpl({
   onSetMode,
   onRespondApproval,
   onAnswerQuestion,
+  onRespondPrivilege = async () => {},
+  taskTitle,
   onSelectAttachments,
   onAddAttachmentPaths,
   onAddAttachmentData,
@@ -208,8 +213,8 @@ function AgentChatViewImpl({
     [chat.items, displayStyle],
   )
   // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
-  const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRetryLastMessage})
-  chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRetryLastMessage}
+  const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRetryLastMessage, onRespondPrivilege})
+  chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRetryLastMessage, onRespondPrivilege}
   const userMessageHandlersRef = useRef<UserMessageHandlers>({
     onSelect: () => {},
     onEdit: () => {},
@@ -222,6 +227,7 @@ function AgentChatViewImpl({
   const chatItemHandlers = useMemo(() => ({
     onRespondApproval: (requestId: string, decision: string) => chatHandlersRef.current.onRespondApproval(requestId, decision),
     onAnswerQuestion: (requestId: string, answers: AgentQuestionAnswer[]) => chatHandlersRef.current.onAnswerQuestion(requestId, answers),
+    onRespondPrivilege: (requestId: string, password: string, cancelled: boolean) => chatHandlersRef.current.onRespondPrivilege(requestId, password, cancelled),
     onRetryLastMessage: () => chatHandlersRef.current.onRetryLastMessage(),
     onSelectUserMessage: (item: AgentChatItem) => userMessageHandlersRef.current.onSelect(item),
     onEditUserMessage: (item: AgentChatItem) => userMessageHandlersRef.current.onEdit(item),
@@ -957,6 +963,10 @@ function AgentChatViewImpl({
               displayStyle={displayStyle}
               onRespondApproval={chatItemHandlers.onRespondApproval}
               onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
+              onRespondPrivilege={chatItemHandlers.onRespondPrivilege}
+              privilegeAgentLabel={agentLabel(session.agent)}
+              privilegeSessionLabel={sessionTitle}
+              privilegeTaskTitle={taskTitle}
               onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
               editableSession={editableSession}
               selectedUserMessageID={actionMessageID}
@@ -1959,6 +1969,10 @@ function ChatItemViewComponent({
   displayStyle,
   onRespondApproval,
   onAnswerQuestion,
+  onRespondPrivilege,
+  privilegeAgentLabel,
+  privilegeSessionLabel,
+  privilegeTaskTitle,
   onRetryLastMessage,
   editableSession = false,
   selectedUserMessageID,
@@ -1979,6 +1993,10 @@ function ChatItemViewComponent({
   displayStyle: AgentChatDisplayStyle
   onRespondApproval(requestId: string, decision: string): void
   onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
+  onRespondPrivilege(requestId: string, password: string, cancelled: boolean): Promise<void>
+  privilegeAgentLabel?: string
+  privilegeSessionLabel?: string
+  privilegeTaskTitle?: string
   onRetryLastMessage(): void
   editableSession?: boolean
   selectedUserMessageID?: string
@@ -2119,6 +2137,17 @@ function ChatItemViewComponent({
   }
   if (item.kind === 'question') {
     return <QuestionCard item={item} onAnswer={onAnswerQuestion}/>
+  }
+  if (item.kind === 'privilege' && item.privilege) {
+    return (
+      <PrivilegeCard
+        item={item}
+        agentLabel={privilegeAgentLabel}
+        sessionLabel={privilegeSessionLabel}
+        taskTitle={privilegeTaskTitle}
+        onRespond={onRespondPrivilege}
+      />
+    )
   }
   return null
 }

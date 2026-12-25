@@ -78,9 +78,11 @@ class LocalUiStore(private val prefs: SharedPreferences) {
         return state
     }
 
-    fun save(state: LocalUiState) {
+    /** 保存本地界面状态；immediate 为 true 时同步写盘，避免进程很快被结束时丢失打开会话变更。 */
+    fun save(state: LocalUiState, immediate: Boolean = false) {
         cached = state
-        prefs.edit().putString(KEY_STATE, AppJson.encodeToString(LocalUiState.serializer(), state)).apply()
+        val editor = prefs.edit().putString(KEY_STATE, AppJson.encodeToString(LocalUiState.serializer(), state))
+        if (immediate) editor.commit() else editor.apply()
     }
 
     fun update(transform: (LocalUiState) -> LocalUiState): LocalUiState {

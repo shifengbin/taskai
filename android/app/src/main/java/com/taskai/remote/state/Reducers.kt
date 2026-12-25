@@ -23,6 +23,8 @@ import com.taskai.remote.model.AgentToolData
 import com.taskai.remote.model.AgentTurnData
 import com.taskai.remote.model.AgentUserMessageData
 import com.taskai.remote.model.AppJson
+import com.taskai.remote.model.PrivilegeRequestData
+import com.taskai.remote.model.PrivilegeResolvedData
 import com.taskai.remote.model.RealtimeStatusEvent
 import com.taskai.remote.model.TaskRecord
 import com.taskai.remote.model.TerminalEvent
@@ -380,6 +382,16 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
             val data = decodeEventData<AgentQuestionData>(event.data) ?: return state
             val next = upsertItem(state, AgentChatItem(id = data.requestId, kind = "question", questions = data.questions))
             next.copy(pendingApprovals = (next.pendingApprovals + data.requestId).distinct())
+        }
+        "privilege.requested" -> {
+            val data = decodeEventData<PrivilegeRequestData>(event.data) ?: return state
+            if (data.requestId.isEmpty()) return state
+            upsertItem(state, AgentChatItem(id = "privilege-${data.requestId}", kind = "privilege", privilege = data))
+        }
+        "privilege.resolved" -> {
+            val data = decodeEventData<PrivilegeResolvedData>(event.data) ?: return state
+            if (data.requestId.isEmpty()) return state
+            state.copy(items = state.items.filterNot { item -> item.kind == "privilege" && item.privilege?.requestId == data.requestId })
         }
         "user.message" -> {
             val data = decodeEventData<AgentUserMessageData>(event.data) ?: return state

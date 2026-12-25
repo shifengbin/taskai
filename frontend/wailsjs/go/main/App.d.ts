@@ -166,6 +166,8 @@ export function ResizeTerminal(arg1:string,arg2:string,arg3:number,arg4:number):
 
 export function RespondAgentApproval(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
+export function RespondPrivilegeRequest(arg1:string,arg2:string,arg3:boolean):Promise<void>;
+
 export function ResumeAgentChat(arg1:string,arg2:string,arg3:string,arg4:string):Promise<agent.SessionInfo>;
 
 export function RetryTaskLifecycleCommandChain(arg1:string):Promise<task.Task>;

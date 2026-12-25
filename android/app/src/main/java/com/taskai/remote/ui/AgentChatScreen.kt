@@ -124,8 +124,15 @@ fun AgentChatScreen(
     val queues by viewModel.agentQueues.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val localUi by viewModel.localUi.collectAsStateWithLifecycle()
+    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val sideQuestionMap by viewModel.agentSideQuestions.collectAsStateWithLifecycle()
     val session = sessions.firstOrNull { it.id == sessionId }
+    val taskTitle = tasks.firstOrNull { it.id == session?.taskId }?.title.orEmpty()
+    val privilegeContext = listOfNotNull(
+        session?.info?.agent?.let { "Agent：${if (it == "codex") "Codex" else "Claude"}" },
+        taskTitle.takeIf { it.isNotBlank() }?.let { "任务：$it" },
+        session?.displayName()?.let { "会话：$it" },
+    ).joinToString(" · ")
     val chat = chatStates[sessionId] ?: AgentChatState()
     val queue = queues[sessionId].orEmpty()
     val scope = rememberCoroutineScope()
@@ -640,6 +647,11 @@ fun AgentChatScreen(
                                                 "question" -> CompactQuestionCard(item, compactPalette) { answers ->
                                                     viewModel.answerAgentQuestion(session, item.id, answers)
                                                 }
+                                                "privilege" -> item.privilege?.let { request ->
+                                                    CompactPrivilegeCard(item, privilegeContext, compactPalette) { password, cancelled ->
+                                                        viewModel.respondPrivilegeRequest(request.requestId, password, cancelled)
+                                                    }
+                                                } ?: EmptyHint("授权请求")
                                                 else -> CompactAssistantBubble(item, compactPalette)
                                             }
                                         }
@@ -710,6 +722,10 @@ fun AgentChatScreen(
                                     onAnswerQuestion = { answers ->
                                         viewModel.answerAgentQuestion(session, item.id, answers)
                                     },
+                                    onRespondPrivilege = { requestId, password, cancelled ->
+                                        viewModel.respondPrivilegeRequest(requestId, password, cancelled)
+                                    },
+                                    privilegeContext = privilegeContext,
                                     onRetryLastMessage = { retryLastUserMessage() },
                                     onOpenImage = { zoomedAttachment = it },
                                 )
@@ -1492,6 +1508,8 @@ private fun ChatItemView(
     onDelete: () -> Unit,
     onRespondApproval: (String) -> Unit,
     onAnswerQuestion: (List<AgentQuestionAnswer>) -> Unit,
+    onRespondPrivilege: suspend (String, String, Boolean) -> Boolean,
+    privilegeContext: String,
     onRetryLastMessage: () -> Unit,
     onOpenImage: (AgentAttachment) -> Unit,
 ) {
@@ -1588,6 +1606,11 @@ private fun ChatItemView(
             ApprovalCard(item = item, approval = approval, onRespond = onRespondApproval)
         } ?: EmptyHint("审批请求")
         "question" -> QuestionCard(item = item, onAnswer = onAnswerQuestion)
+        "privilege" -> item.privilege?.let { request ->
+            PrivilegeCard(item = item, contextLabel = privilegeContext) { password, cancelled ->
+                onRespondPrivilege(request.requestId, password, cancelled)
+            }
+        } ?: EmptyHint("授权请求")
         "error" -> Surface(
             color = MaterialTheme.colorScheme.error.copy(alpha = 0.1f),
             shape = RoundedCornerShape(8.dp),

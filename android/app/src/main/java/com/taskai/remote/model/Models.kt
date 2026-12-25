@@ -423,6 +423,29 @@ data class AgentEvent(
     val seq: Long = 0,
 )
 
+/** 管理员授权提示数据，只包含命令和提示信息，不包含密码。 */
+@Serializable
+data class PrivilegeRequestData(
+    val requestId: String = "",
+    val command: String = "",
+    val message: String = "",
+    val error: String = "",
+    val taskId: String = "",
+    val sessionId: String = "",
+    val agent: String = "",
+)
+
+/** 管理员授权提示结束事件，不包含密码。 */
+@Serializable
+data class PrivilegeResolvedData(
+    val requestId: String = "",
+    val cancelled: Boolean = false,
+    val error: String = "",
+    val taskId: String = "",
+    val sessionId: String = "",
+    val agent: String = "",
+)
+
 @Serializable
 data class AgentSessionSnapshot(
     val info: AgentSessionInfo = AgentSessionInfo(),
@@ -551,6 +574,7 @@ data class AgentChatItem(
     val diff: String? = null,
     val request: AgentApproval? = null,
     val questions: List<AgentQuestion> = emptyList(),
+    val privilege: PrivilegeRequestData? = null,
     val decision: String? = null,
     val submitted: Boolean = false,
     val attachments: List<AgentAttachment> = emptyList(),

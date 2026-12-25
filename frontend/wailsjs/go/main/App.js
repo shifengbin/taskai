@@ -306,6 +306,10 @@ export function RespondAgentApproval(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['RespondAgentApproval'](arg1, arg2, arg3, arg4);
 }
 
+export function RespondPrivilegeRequest(arg1, arg2, arg3) {
+  return window['go']['main']['App']['RespondPrivilegeRequest'](arg1, arg2, arg3);
+}
+
 export function ResumeAgentChat(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['ResumeAgentChat'](arg1, arg2, arg3, arg4);
 }

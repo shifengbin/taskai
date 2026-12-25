@@ -105,6 +105,8 @@ type App struct {
 	sessionOwnerMu          sync.RWMutex
 	sessionOwners           map[sessionKey]string
 	sessionTransferMu       sync.Mutex
+	privilegeMu             sync.Mutex
+	privilegeBroker         *privilegeBroker
 }
 
 type commandWaiter interface {
@@ -234,6 +236,7 @@ func NewApp(dataDirectory string, options Options) *App {
 	})
 	app.terminals = terminal.NewManager(terminal.NewBackend(), app.publishTerminalEvent)
 	app.agents = agent.NewManager(app.publishAgentEvent)
+	app.agents.SetEnvironmentProvider(app.privilegeProcessEnvironment)
 	app.tasks = lifecycle.New(repository, applicationTaskCloser{agents: app.agents, terminals: app.terminals}, time.Now)
 	app.lifecycleCommandRunner = lifecycle.NewCommandChainRunner(lifecycle.NewShellCommandExecutor())
 	app.repositoryGitService = repositorygit.NewService()
@@ -322,6 +325,7 @@ func (app *App) shutdown(context.Context) {
 	}
 	_ = app.agents.CloseAll()
 	_ = app.terminals.CloseAll()
+	app.closePrivilegeBroker()
 }
 
 func (app *App) GetUpdateState() updater.State {

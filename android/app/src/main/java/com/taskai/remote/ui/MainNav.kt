@@ -12,6 +12,7 @@ import androidx.navigation.NavController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.taskai.remote.state.TaskAIViewModel
@@ -22,7 +23,22 @@ fun MainNav(viewModel: TaskAIViewModel) {
     val navController = rememberNavController()
     val initialDataLoaded by viewModel.initialDataLoaded.collectAsStateWithLifecycle()
     val localUi by viewModel.localUi.collectAsStateWithLifecycle()
+    val privilegeRequests by viewModel.privilegeRequests.collectAsStateWithLifecycle()
+    val currentBackStackEntry by navController.currentBackStackEntryAsState()
     var restoreHandled by remember { mutableStateOf(false) }
+
+    // 收到管理员授权请求时自动打开对应的 Agent 聊天页面，让用户在触发命令的会话中完成授权。
+    val activePrivilegeRequest = privilegeRequests.firstOrNull()
+    LaunchedEffect(activePrivilegeRequest?.requestId, currentBackStackEntry?.destination?.route, currentBackStackEntry?.arguments?.getString("sessionId")) {
+        val sessionId = activePrivilegeRequest?.sessionId.orEmpty()
+        if (sessionId.isBlank()) return@LaunchedEffect
+        val currentSessionId = currentBackStackEntry?.arguments?.getString("sessionId").orEmpty()
+        if (currentSessionId != sessionId) {
+            navController.navigate("agent/$sessionId") {
+                launchSingleTop = true
+            }
+        }
+    }
 
     // 启动数据加载完成后恢复上次停留的任务详情、终端或聊天页面。
     LaunchedEffect(initialDataLoaded) {

@@ -121,6 +121,7 @@ const bindings = vi.hoisted(() => ({
   GetTerminalSnapshot: vi.fn(),
   GetAgentSessionSnapshot: vi.fn(),
   ListServerDirectories: vi.fn(),
+  RespondPrivilegeRequest: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   ClipboardSetText: vi.fn(),
@@ -5863,4 +5864,52 @@ describe('App confirmation flows', () => {
 		expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(2)
 		expect(await screen.findByText('修改后的第二句')).toBeInTheDocument()
 	})
+
+  it('收到授权请求时在对应 Agent 聊天框弹出密码弹窗并只提交密码', async () => {
+    let requestListener: ((event: Record<string, unknown>) => void) | undefined
+    let resolvedListener: ((event: Record<string, unknown>) => void) | undefined
+    runtime.EventsOn.mockImplementation((eventName, listener) => {
+      if (eventName === 'task-privilege:requested') {
+        requestListener = listener as (event: Record<string, unknown>) => void
+      }
+      if (eventName === 'task-privilege:resolved') {
+        resolvedListener = listener as (event: Record<string, unknown>) => void
+      }
+    })
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-priv', title: '授权会话', mode: 'bypass', updatedAt: 1,
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-priv', title: '授权会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-priv'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '授权测试会话'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'session-1', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-priv', title: '授权会话',
+    })
+    bindings.RespondPrivilegeRequest.mockResolvedValue(undefined)
+    render(<App/>)
+    expect(await screen.findByText('授权测试会话')).toBeInTheDocument()
+    await waitFor(() => expect(requestListener).toBeTypeOf('function'))
+    await waitFor(() => expect(resolvedListener).toBeTypeOf('function'))
+    act(() => requestListener?.({
+      requestId: 'priv-1', command: 'whoami', message: '请输入系统登录密码', taskId: 'task-1', sessionId: 'session-1', agent: 'claude',
+    }))
+    expect(await screen.findByText('需要管理员授权')).toBeInTheDocument()
+    expect(screen.getByTestId('privilege-context')).toHaveTextContent('Agent：Claude')
+    expect(screen.getByTestId('privilege-command')).toHaveTextContent('whoami')
+    fireEvent.change(screen.getByLabelText('系统登录密码'), {target: {value: 'secret-app-password'}})
+    fireEvent.click(screen.getByRole('button', {name: '授权'}))
+    await waitFor(() => expect(bindings.RespondPrivilegeRequest).toHaveBeenCalledWith('priv-1', 'secret-app-password', false))
+    expect((screen.getByLabelText('系统登录密码') as HTMLInputElement).value).toBe('')
+    act(() => resolvedListener?.({requestId: 'priv-1', cancelled: false}))
+    await waitFor(() => expect(screen.queryByText('需要管理员授权')).not.toBeInTheDocument())
+    expect(document.body.textContent ?? '').not.toContain('secret-app-password')
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index) ?? ''
+      expect(window.localStorage.getItem(key) ?? '').not.toContain('secret-app-password')
+    }
+  })
 })

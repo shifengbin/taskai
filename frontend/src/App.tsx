@@ -107,6 +107,7 @@ import {uniqueProgramNames} from './terminal-shortcuts'
 import {gitRepositoryPath} from './git-repository'
 import {nativeDirectoryPicker, type DirectoryPicker} from './directory-picker'
 import type {SessionCatalogEntry} from './remote-types'
+import type {PrivilegeRequestEvent} from './privilege-types'
 import {loadOpenTerminalState, saveOpenTerminalState} from './terminal-session-state'
 import {resolveTerminalFontFamily} from './terminal-font'
 import {defaultTerminalFontSize, maximumTerminalFontSize, minimumTerminalFontSize, normalizeTerminalFontSize, terminalFontSizePercent} from './terminal-font-size'
@@ -257,6 +258,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [externalAgentSessionsError, setExternalAgentSessionsError] = useState<string>()
   const [agentRestoreComplete, setAgentRestoreComplete] = useState(false)
   const selectedAgentSessionIDRef = useRef<string | undefined>(undefined)
+  const autoFocusedPrivilegeRef = useRef('')
   const agentSessionsRef = useRef<AgentSessionRecord[]>([])
   const agentChatStatesRef = useRef<Record<string, AgentChatState>>({})
   const agentSideQuestionsRef = useRef<Record<string, AgentSideQuestionEntry[]>>({})
@@ -271,6 +273,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const sessionCatalogRef = useRef<SessionCatalogEntry[]>([])
   const terminalsRef = useRef<TerminalRecord[]>([])
   const [transferCandidate, setTransferCandidate] = useState<SessionCatalogEntry>()
+  const [privilegeRequests, setPrivilegeRequests] = useState<PrivilegeRequestEvent[]>([])
   const [transferring, setTransferring] = useState(false)
   const [transferError, setTransferError] = useState('')
   const terminalSnapshotSeqRef = useRef(new Map<string, number>())
@@ -734,6 +737,76 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       selected: selectedTaskID && selectedTerminalID ? {taskId: selectedTaskID, terminalId: selectedTerminalID} : undefined,
     })
   }, [terminals, selectedTaskID, selectedTerminalID, initialLoadComplete, terminalRestoreComplete])
+
+  useEffect(() => {
+    const offRequest = api.onPrivilegeRequest((request) => {
+      if (!request || !request.requestId) {
+        return
+      }
+      setPrivilegeRequests((current) => current.some((item) => item.requestId === request.requestId) ? current : [...current, request])
+      if (request.sessionId) {
+        const sessionId = request.sessionId
+        setAgentChatStates((current) => ({
+          ...current,
+          [sessionId]: applyAgentEvent(current[sessionId] ?? createAgentChatState(), {
+            taskId: request.taskId ?? '', sessionId, agent: request.agent === 'codex' ? 'codex' : 'claude',
+            type: 'privilege.requested', data: request,
+          }),
+        }))
+      }
+    })
+    const offResolved = api.onPrivilegeResolved((resolved) => {
+      if (!resolved || !resolved.requestId) {
+        return
+      }
+      setPrivilegeRequests((current) => current.filter((item) => item.requestId !== resolved.requestId))
+      if (resolved.sessionId) {
+        const sessionId = resolved.sessionId
+        setAgentChatStates((current) => ({
+          ...current,
+          [sessionId]: applyAgentEvent(current[sessionId] ?? createAgentChatState(), {
+            taskId: resolved.taskId ?? '', sessionId, agent: resolved.agent === 'codex' ? 'codex' : 'claude',
+            type: 'privilege.resolved', data: resolved,
+          }),
+        }))
+      } else {
+        setAgentChatStates((current) => {
+          const next = {...current}
+          for (const [sessionId, chat] of Object.entries(next)) {
+            if (chat.items.some((item) => item.kind === 'privilege' && item.privilege?.requestId === resolved.requestId)) {
+              next[sessionId] = applyAgentEvent(chat, {
+                taskId: '', sessionId, agent: 'claude', type: 'privilege.resolved', data: resolved,
+              })
+            }
+          }
+          return next
+        })
+      }
+    })
+    return () => {
+      offRequest()
+      offResolved()
+    }
+  }, [])
+
+  useEffect(() => {
+    const request = privilegeRequests.find((item) => item.sessionId)
+    if (!request || autoFocusedPrivilegeRef.current === request.requestId) {
+      return
+    }
+    const session = agentSessions.find((item) => item.id === request.sessionId)
+    if (!session) {
+      return
+    }
+    autoFocusedPrivilegeRef.current = request.requestId
+    setSelectedTaskID(session.taskId)
+    setSelectedTerminalID(undefined)
+    setSelectedAgentSessionID(session.id)
+    setMobilePane('content')
+    setAgentSessions((current) => current.map((item) => item.id === session.id && item.status === 'unread'
+      ? {...item, status: item.state === 'working' ? 'working' : 'idle'}
+      : item))
+  }, [privilegeRequests, agentSessions])
 
   useEffect(() => api.onTaskCatalogEvent(() => taskCatalogHandlerRef.current()), [])
 
@@ -2930,6 +3003,8 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     onResendEditedMessage={(message, text) => resendEditedAgentMessage(session, message, text)}
                     onRespondApproval={(requestID, decision) => void respondAgentApproval(session, requestID, decision)}
                     onAnswerQuestion={(requestID, answers) => void answerAgentQuestion(session, requestID, answers)}
+                    onRespondPrivilege={(requestId, password, cancelled) => api.respondPrivilegeRequest(requestId, password, cancelled)}
+                    taskTitle={tasks.find((task) => task.id === session.taskId)?.title}
                     onSelectAttachments={() => selectAgentAttachments(session)}
                     onAddAttachmentPaths={(paths) => addAgentAttachmentPaths(session, paths)}
                     onAddAttachmentData={(name, mediaType, data) => addAgentAttachmentData(session, name, mediaType, data)}
