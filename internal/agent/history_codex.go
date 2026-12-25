@@ -16,6 +16,8 @@ import (
 type codexHistoryContent struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+	Name string `json:"name"`
+	Path string `json:"path"`
 }
 
 type codexHistoryPayload struct {
@@ -216,18 +218,30 @@ func readCodexHistoryTitle(files []codexHistoryFile) string {
 			if capOrdinal > 0 && entry.Ordinal >= capOrdinal {
 				return nil
 			}
-			if entry.Type == "response_item" && entry.Payload.Type == "message" && entry.Payload.Role == "user" {
+			if entry.Type == "response_item" && entry.Payload.Type == "message" && entry.Payload.Role == "assistant" {
+				if title != "" {
+					return errCodexHistoryTitleFound
+				}
+			} else if entry.Type == "response_item" && entry.Payload.Type == "message" && entry.Payload.Role == "user" {
 				text := codexHistoryContentText(entry.Payload.Content)
-				if !isCodexInjectedContextMessage(entry.Payload, text) {
+				if title == "" && !isCodexSkillExpansionMessage(text) && !isCodexInjectedContextMessage(entry.Payload, text) {
 					title = historyTitle(text)
 				}
+			} else if entry.Type == "event_msg" && entry.Payload.Type == "item_completed" {
+				if entry.Payload.Item != nil && strings.EqualFold(entry.Payload.Item.Type, "UserMessage") {
+					if display, ok := codexSkillUserMessage(entry.Payload.Item.Content); ok {
+						title = historyTitle(display)
+						return errCodexHistoryTitleFound
+					}
+					text := codexHistoryContentText(entry.Payload.Item.Content)
+					if title == "" && !isCodexSkillExpansionMessage(text) && !isCodexInjectedContextMessage(entry.Payload, text) {
+						title = historyTitle(text)
+					}
+				}
 			} else if entry.Type == "event_msg" && entry.Payload.Type == "user_message" {
-				if !isCodexInjectedContextMessage(entry.Payload, entry.Payload.Message) {
+				if title == "" && !isCodexSkillExpansionMessage(entry.Payload.Message) && !isCodexInjectedContextMessage(entry.Payload, entry.Payload.Message) {
 					title = historyTitle(entry.Payload.Message)
 				}
-			}
-			if title != "" {
-				return errCodexHistoryTitleFound
 			}
 			return nil
 		})
@@ -290,7 +304,8 @@ type codexPendingUserItem struct {
 	mapped bool
 }
 
-// mapCodexCompletedUserItem 把 rollout 里用户消息的展示 ID 对齐到 Codex ThreadItem ID。
+// mapCodexCompletedUserItem 把 rollout 里用户消息的展示 ID 对齐到 Codex ThreadItem ID，
+// 并把技能调用还原为 `/技能名 参数` 形式的用户输入。
 func mapCodexCompletedUserItem(items *[]HistoryItem, pending *[]codexPendingUserItem, payload codexHistoryPayload) {
 	if payload.Type != "item_completed" || payload.Item == nil || payload.Item.ID == "" {
 		return
@@ -299,18 +314,21 @@ func mapCodexCompletedUserItem(items *[]HistoryItem, pending *[]codexPendingUser
 		return
 	}
 	text := strings.TrimSpace(codexHistoryContentText(payload.Item.Content))
+	skillText, isSkill := codexSkillUserMessage(payload.Item.Content)
 	matchIndex := -1
-	for index := range *pending {
-		entry := &(*pending)[index]
-		if entry.mapped {
-			continue
-		}
-		if text != "" && entry.text == text {
-			matchIndex = index
-			break
+	if text != "" {
+		for index := range *pending {
+			entry := &(*pending)[index]
+			if entry.mapped {
+				continue
+			}
+			if entry.text == text {
+				matchIndex = index
+				break
+			}
 		}
 	}
-	if matchIndex < 0 {
+	if matchIndex < 0 && !isSkill {
 		for index := range *pending {
 			if !(*pending)[index].mapped {
 				matchIndex = index
@@ -319,13 +337,62 @@ func mapCodexCompletedUserItem(items *[]HistoryItem, pending *[]codexPendingUser
 		}
 	}
 	if matchIndex < 0 {
+		textToAppend := ""
+		switch {
+		case isSkill:
+			textToAppend = skillText
+		case text != "" && !isCodexInjectedContextMessage(payload, text) && !isCodexSkillExpansionMessage(text):
+			textToAppend = text
+		}
+		if textToAppend != "" && !historyHasItemID(*items, payload.Item.ID) {
+			*items = append(*items, HistoryItem{ID: payload.Item.ID, Kind: "user", Text: textToAppend})
+		}
 		return
 	}
 	(*pending)[matchIndex].mapped = true
 	itemIndex := (*pending)[matchIndex].index
 	if itemIndex >= 0 && itemIndex < len(*items) {
 		(*items)[itemIndex].ID = payload.Item.ID
+		if isSkill {
+			(*items)[itemIndex].Text = skillText
+		}
 	}
+}
+
+// historyHasItemID 判断历史条目里是否已经存在指定 ID。
+func historyHasItemID(items []HistoryItem, id string) bool {
+	for _, item := range items {
+		if item.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// codexSkillUserMessage 把 Codex UserMessage 内容里的技能部分还原为 `/技能名 参数` 文本。
+func codexSkillUserMessage(parts []codexHistoryContent) (string, bool) {
+	name := ""
+	args := make([]string, 0, len(parts))
+	for _, part := range parts {
+		switch part.Type {
+		case "skill":
+			if name == "" {
+				name = strings.TrimSpace(part.Name)
+			}
+		case "text":
+			if strings.TrimSpace(part.Text) != "" {
+				args = append(args, part.Text)
+			}
+		}
+	}
+	if name == "" {
+		return "", false
+	}
+	display := "/" + name
+	if text := strings.TrimSpace(strings.Join(args, "\n")); text != "" {
+		display += " " + text
+	}
+	return display, true
 }
 
 // parseCodexHistory 把 rollout 解析成聊天条目，并合并同一 thread 的多个文件。
@@ -362,7 +429,7 @@ func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 					return nil
 				}
 				text := codexHistoryContentText(payload.Content)
-				if strings.TrimSpace(text) == "" || isCodexInjectedContextMessage(payload, text) {
+				if strings.TrimSpace(text) == "" || isCodexInjectedContextMessage(payload, text) || isCodexSkillExpansionMessage(text) {
 					return nil
 				}
 				itemID := payload.ID
@@ -467,6 +534,11 @@ func isCodexInjectedContextMessage(payload codexHistoryPayload, text string) boo
 	}
 	trimmed := strings.TrimSpace(text)
 	return strings.HasPrefix(trimmed, "# AGENTS.md instructions") || strings.HasPrefix(trimmed, "<environment_context>")
+}
+
+// isCodexSkillExpansionMessage 判断 Codex 写入记录里的技能展开正文，它不是用户输入。
+func isCodexSkillExpansionMessage(text string) bool {
+	return strings.HasPrefix(strings.TrimSpace(text), "<skill>")
 }
 
 func codexHistoryToolTitle(name, raw string) string {

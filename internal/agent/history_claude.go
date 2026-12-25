@@ -196,16 +196,55 @@ func readClaudeHistorySummary(path string) (ExternalSessionSummary, error) {
 
 func claudeHistoryUserText(raw json.RawMessage) string {
 	blocks, text := claudeHistoryBlocks(raw)
-	if text != "" {
-		return historyTitle(text)
-	}
-	parts := make([]string, 0, len(blocks))
-	for _, block := range blocks {
-		if block.Type == "text" && block.Text != "" {
-			parts = append(parts, block.Text)
+	if text == "" {
+		parts := make([]string, 0, len(blocks))
+		for _, block := range blocks {
+			if block.Type == "text" && block.Text != "" {
+				parts = append(parts, block.Text)
+			}
 		}
+		text = strings.Join(parts, "\n")
 	}
-	return historyTitle(strings.Join(parts, "\n"))
+	display, keep := claudeUserDisplayText(text)
+	if !keep {
+		return ""
+	}
+	return historyTitle(display)
+}
+
+// claudeUserDisplayText 把 Claude 本地命令记录还原为 `/命令 参数` 形式的用户输入，
+// 并过滤命令输出等非对话内容。
+func claudeUserDisplayText(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
+	}
+	if name := claudeCommandField(trimmed, "command-name"); name != "" {
+		if args := claudeCommandField(trimmed, "command-args"); args != "" {
+			return name + " " + args, true
+		}
+		return name, true
+	}
+	if strings.HasPrefix(trimmed, "<local-command-") || strings.HasPrefix(trimmed, "<command-message>") {
+		return "", false
+	}
+	return text, true
+}
+
+// claudeCommandField 提取 Claude 本地命令 XML 标签中的字段文本。
+func claudeCommandField(text, tag string) string {
+	start := "<" + tag + ">"
+	end := "</" + tag + ">"
+	begin := strings.Index(text, start)
+	if begin < 0 {
+		return ""
+	}
+	begin += len(start)
+	finish := strings.Index(text[begin:], end)
+	if finish < 0 {
+		return ""
+	}
+	return strings.TrimSpace(text[begin : begin+finish])
 }
 
 func claudeHistoryBlocks(raw json.RawMessage) ([]claudeHistoryBlock, string) {
@@ -260,7 +299,9 @@ func parseClaudeHistory(path string) ([]HistoryItem, error) {
 			}
 			messageIndex++
 			if text != "" {
-				items = append(items, HistoryItem{ID: userID, Kind: "user", Text: text})
+				if display, keep := claudeUserDisplayText(text); keep {
+					items = append(items, HistoryItem{ID: userID, Kind: "user", Text: display})
+				}
 				return nil
 			}
 			parts := make([]string, 0, len(blocks))
@@ -275,7 +316,9 @@ func parseClaudeHistory(path string) ([]HistoryItem, error) {
 				}
 			}
 			if len(parts) > 0 {
-				items = append(items, HistoryItem{ID: userID, Kind: "user", Text: strings.Join(parts, "\n")})
+				if display, keep := claudeUserDisplayText(strings.Join(parts, "\n")); keep {
+					items = append(items, HistoryItem{ID: userID, Kind: "user", Text: display})
+				}
 			}
 		case "assistant":
 			blocks, text := claudeHistoryBlocks(entry.Message.Content)

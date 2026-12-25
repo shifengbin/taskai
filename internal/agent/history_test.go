@@ -136,6 +136,152 @@ func TestParseClaudeHistoryMarksInterruptedTool(t *testing.T) {
 	}
 }
 
+func TestParseClaudeHistoryRestoresLocalCommandMessages(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "11111111-2222-4333-8444-777777777777"
+	path := filepath.Join(home, "projects", claudeProjectSlug(directory), sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"user","uuid":"u0","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>命令输出仅作为上下文</local-command-caveat>"}}`,
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":"<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"}}`,
+		`{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"text","text":"<command-message>openspec-explore</command-message>\n<command-name>/openspec-explore</command-name>\n<command-args>看看代码</command-args>"}]}}`,
+		`{"type":"user","uuid":"u3","message":{"role":"user","content":"<local-command-stdout>后台任务已启动</local-command-stdout>"}}`,
+		`{"type":"user","uuid":"u4","message":{"role":"user","content":[{"type":"text","text":"真实问题"}]}}`,
+		`{"type":"assistant","uuid":"a1","message":{"id":"msg-1","role":"assistant","content":[{"type":"text","text":"回复"}]}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "/clear" {
+		t.Fatalf("summaries = %#v", summaries)
+	}
+
+	page, err := ReadExternalHistory(directory, AgentClaude, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	want := []string{"/clear", "/openspec-explore 看看代码", "真实问题", "回复"}
+	for index, item := range page.Items {
+		if item.Text != want[index] {
+			t.Fatalf("items[%d] = %#v, want %q", index, item, want[index])
+		}
+	}
+}
+
+func TestParseCodexHistoryRestoresSkillCommands(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a2ac02-bf02-7bc3-83db-06418fad6a4f"
+	path := filepath.Join(home, "sessions", "2026", "12", "25", "rollout-2026-12-25T15-00-16-"+sessionRef+".jsonl")
+	args := "生成10-11周的前端学习文档"
+	writeHistoryFixture(t, path,
+		`{"type":"session_meta","timestamp":"2026-12-25T07:00:16Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-25T07:00:16Z"}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-u1","role":"user","content":[{"type":"input_text","text":"`+args+`"}]}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-uuid-1","content":[{"type":"skill","name":"openspec-explore","path":"/tmp/openspec-explore/SKILL.md"},{"type":"text","text":"`+args+`"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-skill","role":"user","content":[{"type":"input_text","text":"<skill>\n<name>openspec-explore</name>\n<path>/tmp/openspec-explore/SKILL.md</path>\n---\n详细技能正文\n</skill>"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-a1","role":"assistant","content":[{"type":"output_text","text":"回复"}]}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-empty","role":"user","content":[]}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-uuid-2","content":[{"type":"skill","name":"automate","path":"/tmp/automate/SKILL.md"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-skill-2","role":"user","content":[{"type":"input_text","text":"<skill>\n<name>automate</name>\n<path>/tmp/automate/SKILL.md</path>\n---\n技能正文\n</skill>"}]}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "/openspec-explore "+args {
+		t.Fatalf("summaries = %#v", summaries)
+	}
+
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 3 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	if page.Items[0].ID != "user-uuid-1" || page.Items[0].Kind != "user" || page.Items[0].Text != "/openspec-explore "+args {
+		t.Fatalf("skill 消息 = %#v", page.Items[0])
+	}
+	if page.Items[1].Kind != "assistant" || page.Items[1].Text != "回复" {
+		t.Fatalf("助手消息 = %#v", page.Items[1])
+	}
+	if page.Items[2].ID != "user-uuid-2" || page.Items[2].Kind != "user" || page.Items[2].Text != "/automate" {
+		t.Fatalf("纯 skill 消息 = %#v", page.Items[2])
+	}
+}
+
+func TestParseCodexHistoryRestoresCommandWithoutResponseItem(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a2ac02-bf02-7bc3-83db-06418fad6a50"
+	path := filepath.Join(home, "sessions", "2026", "12", "25", "rollout-2026-12-25T15-00-16-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"session_meta","timestamp":"2026-12-25T07:00:16Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-25T07:00:16Z"}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-uuid-1","content":[{"type":"text","text":"/init 使用中文初始化"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-a1","role":"assistant","content":[{"type":"output_text","text":"已初始化"}]}}`,
+	)
+
+	summaries, err := ListExternalSessions(directory)
+	if err != nil {
+		t.Fatalf("ListExternalSessions() error = %v", err)
+	}
+	if len(summaries) != 1 || summaries[0].Title != "/init 使用中文初始化" {
+		t.Fatalf("summaries = %#v", summaries)
+	}
+
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 2 || page.Items[0].ID != "user-uuid-1" || page.Items[0].Text != "/init 使用中文初始化" ||
+		page.Items[1].Text != "已初始化" {
+		t.Fatalf("items = %#v", page.Items)
+	}
+}
+
+func TestParseCodexHistoryKeepsDollarSkillCommandAndSkipsExpansion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a03be5-7dbd-71d3-8ea7-7a4bb8148b5c"
+	path := filepath.Join(home, "sessions", "2026", "8", "26", "rollout-2026-08-26T10-28-10-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"session_meta","timestamp":"2026-08-26T02:28:10Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-08-26T02:28:10Z"}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-u1","role":"user","content":[{"type":"input_text","text":"$openspec-explore 分析一下"}]}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"user-uuid-1","content":[{"type":"text","text":"$openspec-explore 分析一下"}]}}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"msg-skill","role":"user","content":[{"type":"input_text","text":"<skill>\n<name>openspec-explore</name>\n---\n详细正文\n</skill>"}]}}`,
+	)
+
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != "user-uuid-1" || page.Items[0].Text != "$openspec-explore 分析一下" {
+		t.Fatalf("items = %#v", page.Items)
+	}
+}
+
 func TestListAndParseCodexHistory(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
