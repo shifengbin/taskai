@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -191,21 +192,43 @@ func (tracker *claudePlanTracker) HandleToolResult(toolUseID string, isError boo
 		return true
 	}
 	text, _, _ := claudeToolResultContent(content)
+	newID, subject := parseClaudeTaskCreateResult(text)
+	if newID == "" || newID == pending.ToolUseID {
+		return true
+	}
+	if subject == "" {
+		subject = pending.Text
+	}
+	tracker.renameTask(pending.ToolUseID, newID, subject)
+	return true
+}
+
+var claudeTaskCreateTextPattern = regexp.MustCompile(`(?i)\bTask\s*#\s*([^\s:：,，]+)\s+created(?:\s+successfully)?(?:\s*[:：]\s*(.*))?`)
+
+// parseClaudeTaskCreateResult 解析 TaskCreate 结果，兼容 JSON 和纯文本提示格式。
+func parseClaudeTaskCreateResult(text string) (string, string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", ""
+	}
 	var output struct {
 		Task *struct {
 			ID      string `json:"id"`
 			Subject string `json:"subject"`
 		} `json:"task"`
 	}
-	if json.Unmarshal([]byte(strings.TrimSpace(text)), &output) != nil || output.Task == nil {
-		return true
+	if json.Unmarshal([]byte(trimmed), &output) == nil && output.Task != nil {
+		return strings.TrimSpace(output.Task.ID), strings.TrimSpace(output.Task.Subject)
 	}
-	newID := strings.TrimSpace(output.Task.ID)
-	if newID == "" || newID == pending.ToolUseID {
-		return true
+	match := claudeTaskCreateTextPattern.FindStringSubmatch(trimmed)
+	if len(match) < 2 {
+		return "", ""
 	}
-	tracker.renameTask(pending.ToolUseID, newID, strings.TrimSpace(output.Task.Subject))
-	return true
+	subject := ""
+	if len(match) > 2 {
+		subject = strings.TrimSpace(match[2])
+	}
+	return strings.TrimSpace(match[1]), subject
 }
 
 func (tracker *claudePlanTracker) removeTask(id string) {

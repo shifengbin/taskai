@@ -190,6 +190,23 @@ func TestClaudeTodoStateMachine(t *testing.T) {
 	}
 }
 
+func TestClaudeTaskCreatePlainTextResult(t *testing.T) {
+	session, events := newTestSession(AgentClaude)
+	session.handleClaudeLine(claudeToolUseLine(t, "call-create", "TaskCreate", map[string]any{"subject": "实现功能"}))
+	session.handleClaudeLine(claudeToolResultLine(t, "call-create", "Task #12 created successfully: 实现功能", false))
+	plans := planEvents(t, *events)
+	last := plans[len(plans)-1]
+	if len(last.Steps) != 1 || last.Steps[0].ID != "12" || last.Steps[0].Text != "实现功能" {
+		t.Fatalf("纯文本 TaskCreate 结果后计划 = %#v", last)
+	}
+	session.handleClaudeLine(claudeToolUseLine(t, "call-update", "TaskUpdate", map[string]any{"taskId": "12", "status": "completed"}))
+	plans = planEvents(t, *events)
+	last = plans[len(plans)-1]
+	if len(last.Steps) != 1 || last.Steps[0].Status != "completed" {
+		t.Fatalf("TaskUpdate 更新后计划 = %#v", last)
+	}
+}
+
 func TestClaudeTodoHistoryPlan(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", home)
@@ -228,6 +245,26 @@ func TestClaudeTodoHistoryPlan(t *testing.T) {
 	items, plan, err := parseClaudeHistory(path2)
 	if err != nil || plan == nil || len(plan.Steps) != 1 || plan.Steps[0].ID != "todo-1" || len(items) != 0 {
 		t.Fatalf("TodoWrite 历史解析 = items:%#v plan:%#v err:%v", items, plan, err)
+	}
+}
+
+func TestClaudeTodoHistoryPlainTextCreateAndUpdate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "11111111-2222-4333-8444-999999999999"
+	path := filepath.Join(home, "projects", claudeProjectSlug(directory), sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"assistant","uuid":"a1","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"TaskCreate","input":{"subject":"实现接口"}}]}}`,
+		`{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"Task #10 created successfully: 实现接口"}]}]}}`,
+		`{"type":"assistant","uuid":"a2","message":{"id":"m2","content":[{"type":"tool_use","id":"t2","name":"TaskUpdate","input":{"taskId":"10","status":"completed"}}]}}`,
+	)
+	_, plan, err := parseClaudeHistory(path)
+	if err != nil || plan == nil || len(plan.Steps) != 1 || plan.Steps[0].ID != "10" || plan.Steps[0].Status != "completed" {
+		t.Fatalf("纯文本任务结果历史计划 = %#v, err=%v", plan, err)
 	}
 }
 
