@@ -2,7 +2,10 @@ package com.taskai.remote.ui
 
 import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
+import android.view.View
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -57,6 +60,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 安卓端本地文件能力：解析、读取、下载和图片预览回调，由聊天页面提供。 */
 class AgentFileUiHandler(
@@ -239,6 +243,28 @@ private fun AgentLocalHtmlPreview(link: AgentFileLink, handler: AgentFileUiHandl
     }
 }
 
+/** 等 WebView 从窗口分离后，在主线程下一轮消息中销毁，避免在页面返回流程中释放原生绘制资源。 */
+private fun destroyWebViewAfterDetach(view: WebView) {
+    if (!view.isAttachedToWindow) {
+        Handler(Looper.getMainLooper()).post {
+            if (!view.isAttachedToWindow) {
+                view.removeAllViews()
+                view.destroy()
+            }
+        }
+        return
+    }
+    view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: android.view.View) = Unit
+
+        override fun onViewDetachedFromWindow(v: android.view.View) {
+            v.removeOnAttachStateChangeListener(this)
+            view.removeAllViews()
+            view.destroy()
+        }
+    })
+}
+
 private fun blockedWebResponse(): WebResourceResponse = WebResourceResponse(
     "text/plain",
     "utf-8",
@@ -256,13 +282,9 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
     val scope = rememberCoroutineScope()
     var retryToken by remember(link.url) { mutableStateOf(0) }
     var failed by remember(link.url, retryToken) { mutableStateOf(false) }
-    var webView by remember(link.url, retryToken) { mutableStateOf<WebView?>(null) }
-    DisposableEffect(link.url, retryToken, failed) {
-        onDispose {
-            webView?.stopLoading()
-            webView?.destroy()
-            webView = null
-        }
+    val released = remember(link.url, retryToken, previewUrl) { AtomicBoolean(false) }
+    DisposableEffect(link.url, retryToken, previewUrl) {
+        onDispose { released.set(true) }
     }
     // 主文档优先通过 WebView 请求拦截带 Cookie 加载；若主文档请求失败，再退回到读取后的 HTML 数据加载。
     if (previewUrl == null || failed) {
@@ -281,26 +303,30 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
         AndroidView(
             modifier = modifier,
             factory = { ctx ->
+                released.set(false)
                 var fallbackUsed = false
-                lateinit var view: WebView
+                val view = WebView(ctx)
                 fun useFallback(): Boolean {
-                    if (fallbackUsed) return false
+                    if (released.get() || fallbackUsed) return false
                     fallbackUsed = true
                     scope.launch {
                         val response = handler.loadPreview(link.url)
                         if (response == null || response.status !in 200..299) {
-                            failed = true
+                            if (!released.get()) failed = true
                             return@launch
                         }
                         val charset = response.encoding?.takeIf { it.isNotBlank() } ?: "utf-8"
                         val html = runCatching { String(response.bytes, java.nio.charset.Charset.forName(charset)) }
                             .getOrElse { String(response.bytes, Charsets.UTF_8) }
-                        view.loadDataWithBaseURL(previewUrl, html, "text/html", "utf-8", null)
+                        if (!released.get()) {
+                            view.loadDataWithBaseURL(previewUrl, html, "text/html", "utf-8", null)
+                        }
                     }
                     return true
                 }
-                view = WebView(ctx)
                 view.apply {
+                    // 华为 WebView 在返回移除页面时，硬件加速绘制层可能在 RenderThread 空指针崩溃，改用软件层规避。
+                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = false
                     settings.allowFileAccess = false
@@ -314,6 +340,7 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                     setBackgroundColor(android.graphics.Color.WHITE)
                     webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                            if (released.get()) return blockedWebResponse()
                             val requestUrl = request.url.toString()
                             if (AgentFileWebPolicy.isExternalResourceRequest(requestUrl, baseUrl)) {
                                 // 外部 CDN 或第三方接口交给 WebView 正常联网，避免本地预览页面因外链脚本空白。
@@ -337,7 +364,7 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                         }
 
                         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                            if (!request.isForMainFrame) return
+                            if (released.get() || !request.isForMainFrame) return
                             if (!useFallback()) failed = true
                         }
 
@@ -346,14 +373,19 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                             request: WebResourceRequest,
                             errorResponse: WebResourceResponse,
                         ) {
-                            if (!request.isForMainFrame || errorResponse.statusCode < 400) return
+                            if (released.get() || !request.isForMainFrame || errorResponse.statusCode < 400) return
                             if (!useFallback()) failed = true
                         }
                     }
                     loadUrl(previewUrl)
                 }
-                webView = view
                 view
+            },
+            onRelease = { view ->
+                released.set(true)
+                runCatching { view.stopLoading() }
+                runCatching { view.webViewClient = WebViewClient() }
+                destroyWebViewAfterDetach(view)
             },
             // 只在切换预览地址或重试时重建 WebView，避免每次重组重新加载页面。
             update = {},
