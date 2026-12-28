@@ -853,6 +853,29 @@ describe('App confirmation flows', () => {
     expect(bindings.SendAgentMessage).toHaveBeenCalledTimes(1)
   })
 
+  it('清空 Claude 会话后隐藏计划面板', async () => {
+    const user = userEvent.setup()
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current', title: '当前会话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-current'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '当前消息'}], nextCursor: '', hasMore: false,
+      plan: {steps: [{id: 'step-1', text: '待办任务', status: 'pending'}]},
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'current-session', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-current',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByTestId('agent-plan-panel')).toHaveTextContent('待办任务')
+    const input = screen.getByLabelText('代理聊天输入框')
+    await user.type(input, '/clear ')
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(screen.queryByTestId('agent-plan-panel')).not.toBeInTheDocument())
+  })
+
   it('恢复原生会话失败时保留只读历史', async () => {
     const user = userEvent.setup()
     saveAgentOpenState({

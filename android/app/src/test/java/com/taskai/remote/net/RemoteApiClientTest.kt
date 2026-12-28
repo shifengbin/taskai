@@ -1,5 +1,6 @@
 package com.taskai.remote.net
 
+import com.taskai.remote.model.AgentReviewTarget
 import com.taskai.remote.model.AppJson
 import com.taskai.remote.model.LoginResult
 import com.taskai.remote.model.TaskRecord
@@ -10,12 +11,15 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.UnknownHostException
 
@@ -100,6 +104,102 @@ class RemoteApiClientTest {
         assertEquals("taskai_remote_session=token-1", request.getHeader("Cookie"))
         assertEquals(api.originHeader(), request.getHeader("Origin"))
         assertEquals("""{"args":[]}""", request.body.readUtf8())
+    }
+
+    @Test
+    fun agentPermissionAndApprovalWrappersSendExpectedRpc() = withServer { server, baseUrl ->
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"result":null}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"result":null}"""))
+        val api = RemoteApiClient({ baseUrl }, MemorySessionCookieStorage("taskai_remote_session=token-1"))
+        runBlocking {
+            api.setAgentPermissionMode("t1", "s1", "acceptEdits")
+            api.respondAgentApproval("t1", "s1", "req-1", "plan-approve-manual")
+        }
+        val permissionRequest = server.takeRequest()
+        assertEquals("/api/remote/v1/rpc/SetAgentPermissionMode", permissionRequest.path)
+        val permissionBody = AppJson.parseToJsonElement(permissionRequest.body.readUtf8()) as JsonObject
+        assertEquals(listOf("t1", "s1", "acceptEdits"), (permissionBody["args"] as JsonArray).map { it.jsonPrimitive.content })
+        val approvalRequest = server.takeRequest()
+        assertEquals("/api/remote/v1/rpc/RespondAgentApproval", approvalRequest.path)
+        val approvalBody = AppJson.parseToJsonElement(approvalRequest.body.readUtf8()) as JsonObject
+        assertEquals(listOf("t1", "s1", "req-1", "plan-approve-manual"), (approvalBody["args"] as JsonArray).map { it.jsonPrimitive.content })
+    }
+
+    @Test
+    fun agentRewindMcpReviewGoalAndCompactWrappers() = withServer { server, baseUrl ->
+        fun ok(result: String = "null") = MockResponse().setResponseCode(200).setBody("""{"result":$result}""")
+        server.enqueue(ok("""{"canRewind":true,"filesChanged":["/work/a.go"],"insertions":2,"deletions":1,"skippedLinks":1}"""))
+        server.enqueue(ok("""[{"name":"fs","status":"connected","authStatus":"oAuth","toolCount":2}]"""))
+        repeat(9) { server.enqueue(ok()) }
+        val api = RemoteApiClient({ baseUrl }, MemorySessionCookieStorage("taskai_remote_session=token-1"))
+        runBlocking {
+            val rewind = api.rewindAgentChatFiles("t1", "s1", "u1")
+            assertTrue(rewind.canRewind)
+            assertEquals(listOf("/work/a.go"), rewind.filesChanged)
+            assertEquals(2, rewind.insertions)
+            assertEquals(1, rewind.skippedLinks)
+            val servers = api.refreshAgentChatMCP("t1", "s1")
+            assertEquals(1, servers.size)
+            assertEquals("fs", servers.first().name)
+            assertEquals(2, servers.first().toolCount)
+            api.respondAgentChatElicitation(
+                "t1", "s1", "el-1", "accept",
+                mapOf("name" to "demo", "age" to 3, "agree" to true, "tags" to listOf("a")),
+            )
+            api.startAgentChatReview("t1", "s1", AgentReviewTarget(type = "baseBranch", branch = "main"))
+            api.renameAgentChat("t1", "s1", "新名称")
+            api.archiveAgentChat("t1", "s1")
+            api.deleteAgentChat("t1", "s1")
+            api.setAgentChatGoal("t1", "s1", "完成重构")
+            api.clearAgentChatGoal("t1", "s1")
+            api.refreshAgentChatSkills("t1", "s1")
+            api.compactAgentChat("t1", "s1", "保留接口设计")
+        }
+        fun nextRequest(): Pair<String, JsonObject> {
+            val request = server.takeRequest()
+            val method = request.path.orEmpty().substringAfterLast('/')
+            val body = AppJson.parseToJsonElement(request.body.readUtf8()) as JsonObject
+            return method to body
+        }
+        fun args(body: JsonObject): JsonArray = body["args"] as JsonArray
+
+        var request = nextRequest()
+        assertEquals("RewindAgentChatFiles", request.first)
+        assertEquals(listOf("t1", "s1", "u1"), args(request.second).map { it.jsonPrimitive.content })
+        request = nextRequest()
+        assertEquals("RefreshAgentChatMCP", request.first)
+        assertEquals(listOf("t1", "s1"), args(request.second).map { it.jsonPrimitive.content })
+        request = nextRequest()
+        assertEquals("RespondAgentChatElicitation", request.first)
+        val elicitArgs = args(request.second)
+        assertEquals(listOf("t1", "s1", "el-1", "accept"), elicitArgs.take(4).map { it.jsonPrimitive.content })
+        val content = elicitArgs[4] as JsonObject
+        assertEquals("demo", content["name"]!!.jsonPrimitive.content)
+        assertEquals("3", content["age"]!!.jsonPrimitive.content)
+        assertEquals("true", content["agree"]!!.jsonPrimitive.content)
+        assertEquals("a", (content["tags"] as JsonArray).single().jsonPrimitive.content)
+        request = nextRequest()
+        assertEquals("StartAgentChatReview", request.first)
+        val target = args(request.second)[2] as JsonObject
+        assertEquals("baseBranch", target["type"]!!.jsonPrimitive.content)
+        assertEquals("main", target["branch"]!!.jsonPrimitive.content)
+        request = nextRequest()
+        assertEquals("RenameAgentChat", request.first)
+        assertEquals(listOf("t1", "s1", "新名称"), args(request.second).map { it.jsonPrimitive.content })
+        request = nextRequest()
+        assertEquals("ArchiveAgentChat", request.first)
+        request = nextRequest()
+        assertEquals("DeleteAgentChat", request.first)
+        request = nextRequest()
+        assertEquals("SetAgentChatGoal", request.first)
+        assertEquals(listOf("t1", "s1", "完成重构"), args(request.second).map { it.jsonPrimitive.content })
+        request = nextRequest()
+        assertEquals("ClearAgentChatGoal", request.first)
+        request = nextRequest()
+        assertEquals("RefreshAgentChatSkills", request.first)
+        request = nextRequest()
+        assertEquals("CompactAgentChat", request.first)
+        assertEquals(listOf("t1", "s1", "保留接口设计"), args(request.second).map { it.jsonPrimitive.content })
     }
 
     @Test
@@ -228,6 +328,131 @@ class RemoteApiClientTest {
             assertTrue(error.message.startsWith("网络请求失败："))
             assertTrue(error.message.contains("无法解析服务器地址"))
             assertFalse(error.message.contains("nomatch.invalid"))
+        }
+    }
+}
+
+
+class RemoteApiStopTaskTest {
+    @Test
+    fun stopBackgroundTaskRpcSendsExpectedMethodAndArgs() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"result":null}"""))
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val storage = MemorySessionCookieStorage("taskai_remote_session=token-1")
+            val api = RemoteApiClient({ baseUrl }, storage)
+            runBlocking {
+                api.callVoid(
+                    "StopAgentChatBackgroundTask",
+                    JsonPrimitive("task-1"),
+                    JsonPrimitive("session-1"),
+                    JsonPrimitive("bg-1"),
+                )
+            }
+            val request = server.takeRequest()
+            assertEquals("/api/remote/v1/rpc/StopAgentChatBackgroundTask", request.path)
+            val body = AppJson.parseToJsonElement(request.body.readUtf8()) as JsonObject
+            val args = body["args"] as JsonArray
+            assertEquals("task-1", args[0].jsonPrimitive.content)
+            assertEquals("session-1", args[1].jsonPrimitive.content)
+            assertEquals("bg-1", args[2].jsonPrimitive.content)
+        } finally {
+            server.shutdown()
+        }
+    }
+}
+
+
+class RemoteApiAgentFileTest {
+    private fun withServer(block: (MockWebServer, String) -> Unit) {
+        val server = MockWebServer()
+        server.start()
+        try {
+            block(server, server.url("/").toString().trimEnd('/'))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun resolveReadAndDownloadTaskFilesUseCookieAndExpectedPaths() = withServer { server, baseUrl ->
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"result":{"kind":"image","name":"截图.png","path":"截图.png","url":"/api/v1/agent-files/t1/%E6%88%AA%E5%9B%BE.png","size":3}}""",
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Type", "image/png; charset=binary")
+                .setBody("png"),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Content-Type", "application/pdf")
+                .setBody("pdfdata"),
+        )
+        val storage = MemorySessionCookieStorage("taskai_remote_session=token-1")
+        val api = RemoteApiClient({ baseUrl }, storage)
+        runBlocking {
+            val link = api.resolveAgentFileLink("t1", "截图.png")
+            assertEquals("image", link.kind)
+            assertEquals("截图.png", link.name)
+            assertEquals("/api/v1/agent-files/t1/%E6%88%AA%E5%9B%BE.png", link.url)
+            val resolveRequest = server.takeRequest()
+            assertEquals("/api/remote/v1/rpc/ResolveAgentFileLink", resolveRequest.path)
+            val resolveBody = AppJson.parseToJsonElement(resolveRequest.body.readUtf8()) as JsonObject
+            assertEquals(listOf("t1", "截图.png"), (resolveBody["args"] as JsonArray).map { it.jsonPrimitive.content })
+
+            val image = api.readAgentFile(link.url)
+            assertEquals(200, image.status)
+            assertEquals("image/png", image.contentType)
+            assertEquals("png", String(image.bytes))
+            val imageRequest = server.takeRequest()
+            assertEquals("/api/v1/agent-files/t1/%E6%88%AA%E5%9B%BE.png", imageRequest.path)
+            assertEquals("taskai_remote_session=token-1", imageRequest.getHeader("Cookie"))
+
+            val output = ByteArrayOutputStream()
+            api.downloadAgentFile("/api/v1/agent-files/t1/report.pdf", output)
+            assertEquals("pdfdata", output.toString(Charsets.UTF_8.name()))
+            val downloadRequest = server.takeRequest()
+            assertEquals("/api/v1/agent-files/t1/report.pdf", downloadRequest.path)
+            assertEquals("taskai_remote_session=token-1", downloadRequest.getHeader("Cookie"))
+        }
+    }
+
+    @Test
+    fun fetchSyncReturnsErrorStatusAndTriggersAuthFailure() = withServer { server, baseUrl ->
+        server.enqueue(
+            MockResponse().setResponseCode(401)
+                .setBody("""{"error":{"code":"unauthorized","message":"请先登录"}}"""),
+        )
+        var authFailures = 0
+        val api = RemoteApiClient({ baseUrl }, MemorySessionCookieStorage("taskai_remote_session=token-1"))
+        api.onAuthFailure = { authFailures += 1 }
+        val response = api.fetchAgentFileSync("/api/v1/agent-files/t1/a.png")
+        assertEquals(401, response.status)
+        assertEquals(1, authFailures)
+        assertTrue(String(response.bytes).contains("请先登录"))
+        assertEquals("taskai_remote_session=token-1", server.takeRequest().getHeader("Cookie"))
+    }
+
+    @Test
+    fun readAgentFileRejectsWrongOriginOrPath() = withServer { _server, baseUrl ->
+        val api = RemoteApiClient({ baseUrl }, MemorySessionCookieStorage("taskai_remote_session=token-1"))
+        try {
+            runBlocking { api.readAgentFile("https://evil.example/api/v1/agent-files/t1/a.png") }
+            fail("expected RemoteException")
+        } catch (error: RemoteException) {
+            assertEquals(400, error.status)
+            assertEquals("invalid_file_url", error.code)
+        }
+        try {
+            runBlocking { api.readAgentFile("/api/remote/v1/auth/me") }
+            fail("expected RemoteException")
+        } catch (error: RemoteException) {
+            assertEquals("invalid_file_url", error.code)
         }
     }
 }

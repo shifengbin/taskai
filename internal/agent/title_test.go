@@ -269,7 +269,6 @@ func newAsyncTitleSession(t *testing.T, agentKind string) (*Session, chan Event)
 		done:              make(chan struct{}),
 		pendingRPC:        make(map[string]chan rpcResponse),
 		pendingApprovals:  make(map[string]pendingApproval),
-		allowedTools:      make(map[string]bool),
 		questionToolUses:  make(map[string]bool),
 		pendingSteerUUIDs: make(map[string]bool),
 		publish: func(event Event) {

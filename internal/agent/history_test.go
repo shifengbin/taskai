@@ -127,7 +127,7 @@ func TestParseClaudeHistoryMarksInterruptedTool(t *testing.T) {
 	writeHistoryFixture(t, path,
 		`{"type":"assistant","message":{"id":"msg-1","role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"/tmp/a.txt"}}]}}`,
 	)
-	items, err := parseClaudeHistory(path)
+	items, _, err := parseClaudeHistory(path)
 	if err != nil {
 		t.Fatalf("parseClaudeHistory() error = %v", err)
 	}
@@ -549,5 +549,43 @@ func TestCanonicalHistoryDirectoryResolvesSymlink(t *testing.T) {
 	}
 	if !sameHistoryDirectory(canonicalHistoryDirectory(link), canonicalHistoryDirectory(target)) {
 		t.Fatalf("符号链接目录未规范化: %q vs %q", canonicalHistoryDirectory(link), canonicalHistoryDirectory(target))
+	}
+}
+
+func TestParseCodexHistoryExtendedItems(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	directory := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionRef := "01a2b000-0000-7000-8000-000000000001"
+	path := filepath.Join(home, "sessions", "2026", "12", "25", "rollout-2026-12-25T10-00-00-"+sessionRef+".jsonl")
+	writeHistoryFixture(t, path,
+		`{"type":"session_meta","timestamp":"2026-12-25T02:00:00Z","payload":{"session_id":"`+sessionRef+`","id":"`+sessionRef+`","cwd":"`+directory+`","timestamp":"2026-12-25T02:00:00Z"}}`,
+		`{"type":"response_item","payload":{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"看一下"}]}}`,
+		`{"type":"response_item","payload":{"type":"web_search_call","id":"ws-1","status":"completed","action":{"type":"search","queries":["golang"]}}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"img-1","path":"/tmp/a.png"}}}`,
+		`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"compact-1"}}}`,
+	)
+
+	page, err := ReadExternalHistory(directory, AgentCodex, sessionRef, "")
+	if err != nil {
+		t.Fatalf("ReadExternalHistory() error = %v", err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("items = %#v", page.Items)
+	}
+	search := page.Items[1]
+	if search.Kind != "tool" || search.Name != "web-search" || search.Title != "搜索：golang" {
+		t.Fatalf("搜索历史项 = %#v", search)
+	}
+	image := page.Items[2]
+	if image.Kind != "tool" || image.Name != "image-view" || image.FilePath != "/tmp/a.png" {
+		t.Fatalf("图片查看历史项 = %#v", image)
+	}
+	compaction := page.Items[3]
+	if compaction.Kind != "compaction" || compaction.Compaction == nil || compaction.Compaction.State != "completed" {
+		t.Fatalf("压缩历史项 = %#v", compaction)
 	}
 }

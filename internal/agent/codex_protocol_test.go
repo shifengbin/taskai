@@ -289,3 +289,53 @@ func TestCodexDeprecatedFileChangeOutputDeltaIgnored(t *testing.T) {
 		t.Fatalf("弃用的 fileChange outputDelta 不应产生工具更新事件: %v", eventTypes(*events))
 	}
 }
+
+func TestCodexServerRequestUnknownMethodReturnsJSONRPCError(t *testing.T) {
+	session, _ := newTestSession(AgentCodex)
+	buffer := &bufferWriteCloser{}
+	session.process = &process{stdin: buffer}
+	session.handleCodexLine([]byte(`{"id":9,"method":"unknown/method","params":{"value":1}}`))
+
+	output := buffer.String()
+	if !strings.Contains(output, `"error":{"code":-32601`) || !strings.Contains(output, `Method not supported: unknown/method`) {
+		t.Fatalf("未知请求应返回 JSON-RPC 错误，实际输出: %s", output)
+	}
+	if strings.Contains(output, `"result"`) {
+		t.Fatalf("未知请求不应返回空结果，实际输出: %s", output)
+	}
+	if session.badLines != 0 || session.badLineStreak != 0 {
+		t.Fatalf("未知请求不应计入坏行，badLines=%d badLineStreak=%d", session.badLines, session.badLineStreak)
+	}
+}
+
+func TestCodexServerRequestDynamicToolCallReturnsFailure(t *testing.T) {
+	session, _ := newTestSession(AgentCodex)
+	buffer := &bufferWriteCloser{}
+	session.process = &process{stdin: buffer}
+	session.handleCodexLine([]byte(`{"id":10,"method":"item/tool/call","params":{"callId":"call-1","tool":"demo","threadId":"t1","turnId":"turn-1","arguments":{}}}`))
+
+	output := buffer.String()
+	if !strings.Contains(output, `"success":false`) || !strings.Contains(output, `"errorMessage":"TaskAI 未声明可调用的动态工具"`) {
+		t.Fatalf("动态工具调用应返回失败结果，实际输出: %s", output)
+	}
+}
+
+func TestCodexServerRequestMcpElicitationCreatesPendingRequest(t *testing.T) {
+	session, events := newTestSession(AgentCodex)
+	buffer := &bufferWriteCloser{}
+	session.process = &process{stdin: buffer}
+	session.handleCodexLine([]byte(`{"id":11,"method":"mcpServer/elicitation/request","params":{"serverName":"demo","threadId":"t1","mode":"form","message":"confirm","requestedSchema":{"type":"object","properties":{}}}}`))
+
+	if output := buffer.String(); output != "" {
+		t.Fatalf("合法 MCP 授权请求不应自动回复: %s", output)
+	}
+	if _, found := session.pendingApprovals["11"]; !found {
+		t.Fatal("MCP 授权请求未记录为待处理")
+	}
+	if !containsString(eventTypes(*events), EventElicitation) {
+		t.Fatalf("事件类型 = %#v", eventTypes(*events))
+	}
+	if session.badLines != 0 {
+		t.Fatalf("MCP 授权响应不应计入坏行，badLines=%d", session.badLines)
+	}
+}

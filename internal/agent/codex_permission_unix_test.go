@@ -100,6 +100,10 @@ func TestCodexResumePermissionBehaviorIntegration(t *testing.T) {
 			name: "需要审批恢复后显示审批", mode: settings.AgentChatPermissionModeApproval,
 			approvalPolicy: "on-request", sandbox: "workspace-write", wantApproval: true,
 		},
+		{
+			name: "只读分析恢复后使用只读沙箱", mode: settings.AgentChatPermissionModeReadOnly,
+			approvalPolicy: "on-request", sandbox: "read-only", wantApproval: true,
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Setenv("CODEX_HOME", t.TempDir())

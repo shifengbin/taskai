@@ -156,7 +156,7 @@ func planClaudeTruncate(directory, sessionRef, targetNativeID string) (TruncateP
 	if err != nil {
 		return TruncatePlan{}, err
 	}
-	items, err := parseClaudeHistory(source.files[0])
+	items, _, err := parseClaudeHistory(source.files[0])
 	if err != nil {
 		return TruncatePlan{}, err
 	}
@@ -503,6 +503,8 @@ func (session *Session) restartClaudeInPlace() error {
 	session.pendingSteers = 0
 	session.pendingSteerUUIDs = make(map[string]bool)
 	session.pendingApprovals = make(map[string]pendingApproval)
+	session.pendingRewinds = make(map[string]chan rewindFilesOutcome)
+	session.pendingMCPStatus = make(map[string]chan claudeMCPStatusOutcome)
 	session.suppressAgentEvents = true
 	session.badLines = 0
 	session.badLineStreak = 0

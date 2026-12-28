@@ -1,12 +1,14 @@
-import {memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
+import {createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode} from 'react'
 import {createPortal} from 'react-dom'
 import ReactMarkdown, {type Components} from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {AlertCircle, Bell, Bot, ChevronDown, ChevronRight, ClipboardCopy, Copy, FileText, History, Image as ImageIcon, ListPlus, MessageSquarePlus, Paperclip, Pencil, Puzzle, RotateCcw, Send, Sparkles, Square, TextCursorInput, Trash2, X} from 'lucide-react'
 import {copyTextToClipboard, openExternalURL, readTextFromClipboard, subscribeFilePathDrop} from '../platform'
+import {api} from '../api'
+import {agentFileMarkdownUrlTransform, isLocalAgentFileTarget, normalizeLocalAgentFileTarget} from '../agent-file-links'
 
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentRequestError, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, AgentTruncatePlan, QueuedAgentMessage} from '../agent-chat'
-import {agentModelEffortLevels} from '../agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentElicitationData, AgentElicitationField, AgentFileLink, AgentFileRewindResult, AgentGoal, AgentHistorySummary, AgentInputPart, AgentMCPServer, AgentPlan, AgentQuestionAnswer, AgentRateLimit, AgentRequestError, AgentReviewTarget, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, AgentTaskEntry, AgentToolImage, AgentTruncatePlan, AgentUsage, QueuedAgentMessage} from '../agent-chat'
+import {agentModelEffortLevels, agentPermissionModeLabel, agentPermissionModeOptions} from '../agent-chat'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {PrivilegeCard} from './PrivilegeCard'
 import {AgentSelectionActions} from './AgentSelectionActions'
@@ -87,7 +89,18 @@ export interface AgentChatViewProps {
   onAddAttachmentPaths(paths: string[]): Promise<AgentAttachment[]>
   onAddAttachmentData(name: string, mediaType: string, data: string): Promise<AgentAttachment[]>
   onRemoveAttachment(attachmentId: string): void
-  onCompact(): void
+  onCompact(instruction?: string): void
+  onRewindFiles?(messageID: string): Promise<AgentFileRewindResult>
+  resolveAgentFileLink?(taskId: string, target: string): Promise<AgentFileLink>
+  saveAgentFile?(taskId: string, target: string): Promise<string>
+  onRefreshMCP?(): Promise<AgentMCPServer[]>
+  onRespondElicitation?(requestId: string, action: string, content?: Record<string, unknown>): Promise<boolean> | boolean
+  onStartReview?(target: AgentReviewTarget): Promise<boolean> | boolean
+  onRenameChat?(name: string): Promise<boolean> | boolean
+  onArchiveChat?(): Promise<boolean> | boolean
+  onDeleteChat?(): Promise<boolean> | boolean
+  onSetGoal?(objective: string): Promise<boolean> | boolean
+  onClearGoal?(): Promise<boolean> | boolean
   onSetModel(model: string): void
   onSetEffort?(effort: string): void
   externalSessions: AgentHistorySummary[]
@@ -123,6 +136,7 @@ export interface AgentChatViewProps {
   onDeleteSideQuestion?(entryID: string): void
   onClearSideQuestions?(): void
   onFork?(prompt: string): void
+  onStopTask?(backgroundTaskID: string): Promise<void> | void
 }
 
 function AgentChatViewImpl({
@@ -148,6 +162,17 @@ function AgentChatViewImpl({
   onAddAttachmentData,
   onRemoveAttachment,
   onCompact,
+  onRewindFiles,
+  resolveAgentFileLink,
+  saveAgentFile: saveAgentFileProp,
+  onRefreshMCP,
+  onRespondElicitation = async () => false,
+  onStartReview = async () => false,
+  onRenameChat = async () => false,
+  onArchiveChat = async () => false,
+  onDeleteChat = async () => false,
+  onSetGoal = async () => false,
+  onClearGoal = async () => false,
   onSetModel,
   onSetEffort,
   externalSessions,
@@ -183,6 +208,7 @@ function AgentChatViewImpl({
   onDeleteSideQuestion = () => {},
   onClearSideQuestions = () => {},
   onFork = () => {},
+  onStopTask,
 }: AgentChatViewProps) {
   const [showJump, setShowJump] = useState(false)
   const [effortPreview, setEffortPreview] = useState<string | undefined>()
@@ -194,6 +220,48 @@ function AgentChatViewImpl({
   const historyRequestRef = useRef(false)
   const [notesPanelOpen, setNotesPanelOpen] = useState(false)
   const [clearSideQuestionsDialogOpen, setClearSideQuestionsDialogOpen] = useState(false)
+  const [usageRefreshing, setUsageRefreshing] = useState(false)
+  const [stoppingTaskIDs, setStoppingTaskIDs] = useState<Record<string, boolean>>({})
+  const stopBackgroundTask = (backgroundTaskID: string) => {
+    if (!onStopTask || stoppingTaskIDs[backgroundTaskID]) {
+      return
+    }
+    setStoppingTaskIDs((current) => ({...current, [backgroundTaskID]: true}))
+    Promise.resolve(onStopTask(backgroundTaskID)).catch(() => {}).finally(() => {
+      setStoppingTaskIDs((current) => {
+        const next = {...current}
+        delete next[backgroundTaskID]
+        return next
+      })
+    })
+  }
+  const usage = session.usage
+  const usagePercent = usageContextPercentage(usage)
+  const hasUsage = Boolean(usage && (usage.contextUsed !== undefined || usage.contextMax !== undefined || usagePercent !== undefined || usage.last || usage.total || usage.costUsd !== undefined || usage.turns !== undefined || (usage.limits?.length ?? 0) > 0))
+  const usageContextSignature = `${usage?.contextUsed ?? ''}:${usage?.contextMax ?? ''}:${usage?.contextPercentage ?? ''}:${usage?.categories?.length ?? 0}`
+  const canRefreshUsage = session.agent === 'claude' && session.state === 'idle' && !session.readOnly && !usageRefreshing
+  const refreshUsage = () => {
+    if (!canRefreshUsage) {
+      return
+    }
+    setUsageRefreshing(true)
+    onSend([{type: 'text', text: '/context'}], '/context', [])
+  }
+  useEffect(() => {
+    setUsageRefreshing(false)
+  }, [usageContextSignature, session.id])
+  useEffect(() => {
+    if (session.status === 'error') {
+      setUsageRefreshing(false)
+    }
+  }, [session.status])
+  useEffect(() => {
+    if (!usageRefreshing) {
+      return
+    }
+    const timer = window.setTimeout(() => setUsageRefreshing(false), 45000)
+    return () => window.clearTimeout(timer)
+  }, [usageRefreshing])
   const [selectionNote, setSelectionNote] = useState<{original: string; left: number; top: number}>()
   const [noteDialogOpen, setNoteDialogOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
@@ -201,8 +269,70 @@ function AgentChatViewImpl({
   const [actionMessageID, setActionMessageID] = useState<string>()
   const [editingMessage, setEditingMessage] = useState<UserMessageEditState>()
   const [confirmMessageAction, setConfirmMessageAction] = useState<UserMessageConfirmAction>()
+  const [rewindFilesChecked, setRewindFilesChecked] = useState(false)
+  const [rewindSubmitting, setRewindSubmitting] = useState(false)
+  const [confirmError, setConfirmError] = useState<string>()
+  const [mcpRefreshing, setMcpRefreshing] = useState(false)
+  const [mcpError, setMcpError] = useState<string>()
+  const [mcpOverride, setMcpOverride] = useState<AgentMCPServer[]>()
   const [actionLoadingID, setActionLoadingID] = useState<string>()
+  useEffect(() => {
+    setRewindFilesChecked(false)
+    setConfirmError(undefined)
+    setRewindSubmitting(false)
+  }, [confirmMessageAction?.action, confirmMessageAction?.message.id])
+  const mcpServers = mcpOverride ?? session.mcpServers ?? []
+  useEffect(() => {
+    setMcpOverride(undefined)
+    setMcpError(undefined)
+  }, [session.id, session.mcpServers])
+  const refreshMCP = async () => {
+    if (!onRefreshMCP || mcpRefreshing) {
+      return
+    }
+    setMcpRefreshing(true)
+    setMcpError(undefined)
+    try {
+      const updated = await onRefreshMCP()
+      if (Array.isArray(updated)) {
+        setMcpOverride(updated)
+      }
+    } catch (error) {
+      setMcpError(viewErrorMessage(error))
+    } finally {
+      setMcpRefreshing(false)
+    }
+  }
   const [zoomedImage, setZoomedImage] = useState<{src: string; name: string}>()
+  const [fileNotice, setFileNotice] = useState<string>()
+  const fileLinkCacheRef = useRef(new Map<string, AgentFileCacheEntry>())
+  useEffect(() => {
+    fileLinkCacheRef.current.clear()
+  }, [session.id, session.taskId])
+  useEffect(() => {
+    if (!fileNotice) {
+      return
+    }
+    const timer = window.setTimeout(() => setFileNotice(undefined), 8000)
+    return () => window.clearTimeout(timer)
+  }, [fileNotice])
+  const resolveAgentFile = useMemo(
+    () => resolveAgentFileLink ?? ((taskId: string, target: string) => api.resolveAgentFileLink(taskId, target)),
+    [resolveAgentFileLink],
+  )
+  const saveAgentFile = useMemo(
+    () => saveAgentFileProp ?? ((taskId: string, target: string) => api.saveAgentFile(taskId, target)),
+    [saveAgentFileProp],
+  )
+  const fileMarkdownContext = useMemo<AgentFileMarkdownContextValue>(() => ({
+    taskId: session.taskId,
+    streaming: false,
+    cache: fileLinkCacheRef.current,
+    resolveFile: resolveAgentFile,
+    saveFile: saveAgentFile,
+    onOpenImage: (src: string, name: string) => setZoomedImage({src, name}),
+    onNotice: (message: string) => setFileNotice(message),
+  }), [session.taskId, resolveAgentFile, saveAgentFile])
   const [activityDurations, setActivityDurations] = useState<Record<string, number>>({})
   const activityStartsRef = useRef<Map<string, number>>(new Map())
   const pendingTurnStartRef = useRef<number>()
@@ -213,8 +343,8 @@ function AgentChatViewImpl({
     [chat.items, displayStyle],
   )
   // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
-  const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRetryLastMessage, onRespondPrivilege})
-  chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRetryLastMessage, onRespondPrivilege}
+  const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRespondElicitation, onRetryLastMessage, onRespondPrivilege})
+  chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRespondElicitation, onRetryLastMessage, onRespondPrivilege}
   const userMessageHandlersRef = useRef<UserMessageHandlers>({
     onSelect: () => {},
     onEdit: () => {},
@@ -227,6 +357,7 @@ function AgentChatViewImpl({
   const chatItemHandlers = useMemo(() => ({
     onRespondApproval: (requestId: string, decision: string) => chatHandlersRef.current.onRespondApproval(requestId, decision),
     onAnswerQuestion: (requestId: string, answers: AgentQuestionAnswer[]) => chatHandlersRef.current.onAnswerQuestion(requestId, answers),
+    onRespondElicitation: (requestId: string, action: string, content?: Record<string, unknown>) => chatHandlersRef.current.onRespondElicitation(requestId, action, content),
     onRespondPrivilege: (requestId: string, password: string, cancelled: boolean) => chatHandlersRef.current.onRespondPrivilege(requestId, password, cancelled),
     onRetryLastMessage: () => chatHandlersRef.current.onRetryLastMessage(),
     onSelectUserMessage: (item: AgentChatItem) => userMessageHandlersRef.current.onSelect(item),
@@ -237,6 +368,13 @@ function AgentChatViewImpl({
     onCancelEdit: () => userMessageHandlersRef.current.onCancelEdit(),
     onSubmitEdit: () => userMessageHandlersRef.current.onSubmitEdit(),
   }), [])
+  // 工具图片复用用户图片的放大预览，保持稳定引用以避免分组卡片重复渲染。
+  const openToolImage = useMemo(() => (image: AgentToolImage) => {
+    userMessageHandlersRef.current.onOpenImage({
+      id: `tool-image-${image.name ?? 'image'}`, name: image.name || '工具图片', path: '', kind: 'image', size: 0,
+      previewDataUrl: image.dataUrl, copied: true,
+    })
+  }, [])
 
   // 内容变化时在布局阶段同步跟随底部，避免旧滚动位置在高度增长后被误判成“用户向上滚动”。
   useLayoutEffect(() => {
@@ -663,7 +801,10 @@ function AgentChatViewImpl({
         setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: false} : item)
         return
       }
-      if (current.message.id !== lastUserMessageID || plan.adjustedForTurnBoundary) {
+      // Claude 实时会话即使编辑最后一条消息也弹出确认框，以提供“同时还原文件改动”选项。
+      const rewindCapable = Boolean(onRewindFiles) && session.agent === 'claude'
+        && !session.readOnly && session.state !== 'exited' && session.state !== 'starting'
+      if (current.message.id !== lastUserMessageID || plan.adjustedForTurnBoundary || rewindCapable) {
         setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: false} : item)
         setConfirmMessageAction({action: 'edit', message: current.message, plan, editText: text})
         return
@@ -705,19 +846,40 @@ function AgentChatViewImpl({
 
   const confirmUserMessageAction = () => {
     const pending = confirmMessageAction
-    if (!pending) {
+    if (!pending || rewindSubmitting) {
       return
     }
-    if (pending.action === 'delete') {
-      void executeDeleteUserMessage(pending.message)
-      return
+    const runAfterRewind = async (): Promise<boolean> => {
+      if (!rewindSupported || !rewindFilesChecked || !onRewindFiles) {
+        return true
+      }
+      setRewindSubmitting(true)
+      setConfirmError(undefined)
+      try {
+        await onRewindFiles(userMessageTargetID(pending.message))
+        return true
+      } catch (error) {
+        setConfirmError(`还原文件失败：${viewErrorMessage(error)}`)
+        return false
+      } finally {
+        setRewindSubmitting(false)
+      }
     }
-    const text = (pending.editText ?? editingMessage?.text ?? '').trim()
-    setConfirmMessageAction(undefined)
-    if (!text) {
-      return
-    }
-    void truncateAndResendEditedMessage(pending.message, text)
+    void (async () => {
+      if (!(await runAfterRewind())) {
+        return
+      }
+      setConfirmMessageAction(undefined)
+      if (pending.action === 'delete') {
+        void executeDeleteUserMessage(pending.message)
+        return
+      }
+      const text = (pending.editText ?? editingMessage?.text ?? '').trim()
+      if (!text) {
+        return
+      }
+      void truncateAndResendEditedMessage(pending.message, text)
+    })()
   }
 
   const confirmLaterCount = confirmMessageAction
@@ -727,7 +889,13 @@ function AgentChatViewImpl({
     ? `这条消息位于执行中的回合中间，实际会从完整回合边界开始删除${confirmMessageAction.plan.deleteCount > 0 ? `（共影响 ${confirmMessageAction.plan.deleteCount} 条内容）` : '，同一回合中更早的内容也会一起删除'}。`
     : ''
   const confirmWorkingNote = session.state === 'working' ? '正在回复的内容也会被停止并删除。' : ''
-  const confirmFileNote = '此操作只修改对话记录，不会还原 Agent 已经改动的文件。'
+  const rewindUnavailableReason = rewindMessageUnavailableReason(session, onRewindFiles, confirmMessageAction?.message)
+  const rewindSupported = rewindUnavailableReason === ''
+  const confirmFileNote = rewindSupported
+    ? '默认只修改对话记录；不勾选“同时还原文件改动”时不会还原 Agent 已经改动的文件。'
+    : '此操作只修改对话记录，不会还原 Agent 已经改动的文件。'
+  const permissionModeOptions = agentPermissionModeOptions(session.agent)
+  const permissionModeLabel = agentPermissionModeLabel(session.mode, session.agent)
 
   userMessageHandlersRef.current = {
     onSelect: selectUserMessage,
@@ -751,6 +919,7 @@ function AgentChatViewImpl({
       style={{'--wails-drop-target': 'drop'} as CSSProperties}
       onPaste={(event) => composerRef.current?.handlePaste(event)}
     >
+      <AgentFileMarkdownContext.Provider value={fileMarkdownContext}>
       {/* 内容层位于右侧内容区公共背景和遮罩之上。 */}
       <div className="relative z-10 flex h-full min-h-0 min-w-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -845,17 +1014,57 @@ function AgentChatViewImpl({
               disabled={session.readOnly}
               className="flex items-center gap-1 rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-50"
             >
-              <span>{session.mode === 'approval' ? '需要审批' : '跳过权限'}</span>
+              <span>{permissionModeLabel}</span>
               <ChevronDown className="h-3.5 w-3.5"/>
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => onSetMode(value === 'approval' ? 'approval' : 'bypass')}>
-              <DropdownMenuRadioItem value="bypass">跳过权限</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="approval">需要审批</DropdownMenuRadioItem>
+            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => onSetMode(value as AgentChatPermissionMode)}>
+              {permissionModeOptions.map((option) => (
+                <DropdownMenuRadioItem key={option.value} value={option.value} aria-label={option.label}>
+                  <span className="grid gap-0.5">
+                    <span className="font-bold">{option.label}</span>
+                    <span className="text-xs font-normal text-snap-muted">{option.description}</span>
+                  </span>
+                </DropdownMenuRadioItem>
+              ))}
             </DropdownMenuRadioGroup>
           </DropdownMenuContent>
         </DropdownMenu>
+        {mcpServers.length > 0 && (
+          <SnapPopover>
+            <SnapPopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label="MCP 服务"
+                data-testid="agent-mcp-button"
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink"
+              >
+                <span>MCP {mcpServers.length}</span>
+              </button>
+            </SnapPopoverTrigger>
+            <SnapPopoverContent align="end" className="w-96 p-3">
+              <AgentMCPPanel servers={mcpServers} refreshing={mcpRefreshing} error={mcpError} onRefresh={() => void refreshMCP()}/>
+            </SnapPopoverContent>
+          </SnapPopover>
+        )}
+        {hasUsage && usage && (
+          <SnapPopover>
+            <SnapPopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label="上下文与用量"
+                data-testid="agent-usage-button"
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-snap border-2 border-snap-outline bg-snap-surface px-2 py-1 text-xs font-bold text-snap-ink"
+              >
+                <span>{usageButtonLabel(usage, usagePercent)}</span>
+              </button>
+            </SnapPopoverTrigger>
+            <SnapPopoverContent align="end" className="w-80 p-3">
+              <AgentUsagePanel session={session} usage={usage} refreshing={usageRefreshing} onRefresh={refreshUsage}/>
+            </SnapPopoverContent>
+          </SnapPopover>
+        )}
         {displayStyle === 'detailed' && (
           <SnapPopover open={notesPanelOpen} onOpenChange={setNotesPanelOpen}>
             <SnapPopoverTrigger asChild>
@@ -904,7 +1113,7 @@ function AgentChatViewImpl({
           {onRetryRestore && <button type="button" className="shrink-0 font-bold underline" onClick={onRetryRestore}>重试恢复</button>}
         </div>
       )}
-      {session.agent === 'codex' && session.mode === 'approval' && (
+      {session.agent === 'codex' && (
         <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
       )}
 
@@ -948,13 +1157,13 @@ function AgentChatViewImpl({
           {entries.map((entry, entryIndex) => {
             if (entry.kind === 'compact-activity') {
               const live = entryIndex === entries.length - 1 && activeAgentSession && session.status !== 'question'
-              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live} durationMs={activityDurations[entry.key]} avatarSeed={agentAvatarSeed}/>
+              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live} durationMs={activityDurations[entry.key]} avatarSeed={agentAvatarSeed} onOpenImage={openToolImage}/>
             }
             if (entry.kind === 'thinking-tools') {
-              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
+              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle} onOpenImage={openToolImage}/>
             }
             if (entry.kind === 'tool-group') {
-              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle}/>
+              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle} onOpenImage={openToolImage}/>
             }
             const isEditingItem = editingMessage?.message.id === entry.item.id
             return <ChatItemView
@@ -963,6 +1172,7 @@ function AgentChatViewImpl({
               displayStyle={displayStyle}
               onRespondApproval={chatItemHandlers.onRespondApproval}
               onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
+              onRespondElicitation={chatItemHandlers.onRespondElicitation}
               onRespondPrivilege={chatItemHandlers.onRespondPrivilege}
               privilegeAgentLabel={agentLabel(session.agent)}
               privilegeSessionLabel={sessionTitle}
@@ -1082,6 +1292,25 @@ function AgentChatViewImpl({
         />
       )}
 
+      {session.tasks && session.tasks.length > 0 && (
+        <AgentTaskPanel tasks={session.tasks} displayStyle={displayStyle} stoppingIDs={stoppingTaskIDs} onStop={stopBackgroundTask}/>
+      )}
+      {session.goal && <AgentGoalPanel goal={session.goal} displayStyle={displayStyle}/>}
+      {chat.plan && <AgentPlanPanel plan={chat.plan} displayStyle={displayStyle}/>}
+      {fileNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="agent-file-notice"
+          className="flex min-w-0 shrink-0 items-center gap-2 border-t border-snap-outline/60 bg-snap-surface px-4 py-1.5 text-xs text-snap-ink"
+        >
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{fileNotice}</span>
+          <button type="button" aria-label="关闭文件提示" title="关闭" className="shrink-0 text-snap-muted hover:text-snap-ink" onClick={() => setFileNotice(undefined)}>
+            <X className="h-3.5 w-3.5"/>
+          </button>
+        </div>
+      )}
+
       {(session.status === 'question' || (displayStyle === 'detailed' && (session.state === 'working' || session.state === 'starting'))) && (
         <div
           className={cn('flex min-w-0 shrink-0 items-center gap-2 px-4 py-1.5 text-sm', session.status === 'question' ? 'text-snap-violet' : 'text-snap-cobalt')}
@@ -1133,6 +1362,12 @@ function AgentChatViewImpl({
         onStop={onStop}
         onNewSession={onNewSession}
         onCompact={onCompact}
+        onStartReview={onStartReview}
+        onRenameChat={onRenameChat}
+        onArchiveChat={onArchiveChat}
+        onDeleteChat={onDeleteChat}
+        onSetGoal={onSetGoal}
+        onClearGoal={onClearGoal}
         onSelectAttachments={onSelectAttachments}
         onAddAttachmentPaths={onAddAttachmentPaths}
         onAddAttachmentData={onAddAttachmentData}
@@ -1203,10 +1438,27 @@ function AgentChatViewImpl({
               {' '}{confirmBoundaryNote}{confirmWorkingNote}{confirmFileNote}
             </SnapDialogDescription>
           </SnapDialogHeader>
+          <div className="mt-3 grid gap-1 rounded-snap border border-snap-outline bg-snap-surface-2 p-2 text-xs">
+            <label htmlFor="agent-confirm-rewind-files" className="flex cursor-pointer items-center gap-2 font-bold text-snap-ink">
+              <SnapCheckbox
+                id="agent-confirm-rewind-files"
+                checked={rewindSupported && rewindFilesChecked}
+                disabled={!rewindSupported || rewindSubmitting}
+                onCheckedChange={(checked) => setRewindFilesChecked(checked === true)}
+              />
+              <span>同时还原文件改动</span>
+            </label>
+            {rewindSupported ? (
+              <p className="text-snap-muted">仅还原主对话中的 Write/Edit/NotebookEdit 文件改动，Bash 命令和子代理修改不在范围内。</p>
+            ) : (
+              <p className="text-snap-muted" data-testid="agent-rewind-unavailable">{rewindUnavailableReason}</p>
+            )}
+          </div>
+          {confirmError && <div role="alert" className="mt-2 text-xs font-bold text-snap-error">{confirmError}</div>}
           <SnapDialogFooter>
-            <SnapButton variant="secondary" onClick={() => setConfirmMessageAction(undefined)}>取消</SnapButton>
-            <SnapButton variant={confirmMessageAction?.action === 'delete' ? 'danger' : 'primary'} onClick={confirmUserMessageAction}>
-              {confirmMessageAction?.action === 'delete' ? '删除' : '保存并重发'}
+            <SnapButton variant="secondary" disabled={rewindSubmitting} onClick={() => setConfirmMessageAction(undefined)}>取消</SnapButton>
+            <SnapButton variant={confirmMessageAction?.action === 'delete' ? 'danger' : 'primary'} disabled={rewindSubmitting} onClick={confirmUserMessageAction}>
+              {rewindSubmitting ? '正在还原文件…' : confirmMessageAction?.action === 'delete' ? '删除' : '保存并重发'}
             </SnapButton>
           </SnapDialogFooter>
         </SnapDialogContent>
@@ -1230,6 +1482,7 @@ function AgentChatViewImpl({
       )}
       </div>
       </div>
+      </AgentFileMarkdownContext.Provider>
     </div>
   )
 }
@@ -1292,7 +1545,13 @@ type AgentComposerProps = {
   onSteerQueued(messageID: string): void
   onStop(): void
   onNewSession(): void
-  onCompact(): void
+  onCompact(instruction?: string): void
+  onStartReview?(target: AgentReviewTarget): Promise<boolean> | boolean
+  onRenameChat?(name: string): Promise<boolean> | boolean
+  onArchiveChat?(): Promise<boolean> | boolean
+  onDeleteChat?(): Promise<boolean> | boolean
+  onSetGoal?(objective: string): Promise<boolean> | boolean
+  onClearGoal?(): Promise<boolean> | boolean
   onSelectAttachments(): Promise<AgentAttachment[]>
   onAddAttachmentPaths(paths: string[]): Promise<AgentAttachment[]>
   onAddAttachmentData(name: string, mediaType: string, data: string): Promise<AgentAttachment[]>
@@ -1328,6 +1587,12 @@ function AgentComposer({
   onStop,
   onNewSession,
   onCompact,
+  onStartReview = async () => false,
+  onRenameChat = async () => false,
+  onArchiveChat = async () => false,
+  onDeleteChat = async () => false,
+  onSetGoal = async () => false,
+  onClearGoal = async () => false,
   onSelectAttachments,
   onAddAttachmentPaths,
   onAddAttachmentData,
@@ -1351,6 +1616,16 @@ function AgentComposer({
   const [paletteIndex, setPaletteIndex] = useState(0)
   const [paletteDismissed, setPaletteDismissed] = useState(false)
   const [resumeDialogOpen, setResumeDialogOpen] = useState(false)
+  const [reviewDialogOpen, setReviewDialogOpen] = useState(false)
+  const [reviewType, setReviewType] = useState<AgentReviewTarget['type']>('uncommittedChanges')
+  const [reviewBranch, setReviewBranch] = useState('')
+  const [reviewSha, setReviewSha] = useState('')
+  const [reviewInstructions, setReviewInstructions] = useState('')
+  const [reviewSubmitting, setReviewSubmitting] = useState(false)
+  const [reviewError, setReviewError] = useState<string>()
+  const [chatActionDialog, setChatActionDialog] = useState<'archive' | 'delete' | 'delete-final'>()
+  const [chatActionSubmitting, setChatActionSubmitting] = useState(false)
+  const [chatActionError, setChatActionError] = useState<string>()
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const paletteRef = useRef<HTMLDivElement | null>(null)
   const composingRef = useRef(false)
@@ -1413,9 +1688,19 @@ function AgentComposer({
       {name: 'clear', description: '清空当前对话', kind: 'command'},
       {name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command'},
       {name: 'fork', description: '复制当前会话到后台新会话', kind: 'command'},
+      {name: 'compact', description: '压缩上下文', argumentHint: '可附说明', kind: 'command'},
+      ...(session.agent === 'claude'
+        ? [{name: 'context', description: '查看上下文用量', kind: 'command' as const}]
+        : [
+            {name: 'review', description: '选择目标并启动代码审查', kind: 'command' as const},
+            {name: 'rename', description: '重命名当前会话', argumentHint: '新名称', kind: 'command' as const},
+            {name: 'archive', description: '归档并关闭当前会话', kind: 'command' as const},
+            {name: 'delete', description: '删除并关闭当前会话', kind: 'command' as const},
+            {name: 'goal', description: '设置、查看或清除会话目标', argumentHint: '目标文本 | clear', kind: 'command' as const},
+          ]),
     ]
     return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
-  }, [session.commands, session.skills])
+  }, [session.agent, session.commands, session.skills])
   const slashToken = slashQuery(input)
   const paletteOpen = slashToken !== undefined && !paletteDismissed
   const filteredPalette = slashToken !== undefined && paletteOpen
@@ -1543,8 +1828,13 @@ function AgentComposer({
         return
       }
       if (name === 'compact') {
-        onCompact()
+        const instruction = (commandMatch[2] ?? '').trim()
+        if (session.agent === 'codex' && instruction) {
+          setNotice('Codex 不支持压缩说明，将忽略说明并执行普通压缩')
+        }
+        onCompact(instruction)
         setInput('')
+        setAttachments([])
         return
       }
       if (name === 'stop') {
@@ -1578,6 +1868,61 @@ function AgentComposer({
         onFork?.((commandMatch[2] ?? '').trim())
         setInput('')
         setAttachments([])
+        return
+      }
+      if (name === 'review') {
+        setReviewError(undefined)
+        setReviewDialogOpen(true)
+        setInput('')
+        return
+      }
+      if (name === 'rename') {
+        const nextName = (commandMatch[2] ?? '').trim()
+        setInput('')
+        if (!nextName) {
+          setNotice('用法：/rename 新名称')
+          return
+        }
+        void (async () => {
+          const ok = await onRenameChat(nextName)
+          if (!ok) setNotice('重命名会话失败，请稍后重试')
+        })()
+        return
+      }
+      if (name === 'archive') {
+        setChatActionError(undefined)
+        setChatActionDialog('archive')
+        setInput('')
+        return
+      }
+      if (name === 'delete') {
+        setChatActionError(undefined)
+        setChatActionDialog('delete')
+        setInput('')
+        return
+      }
+      if (name === 'goal') {
+        const rest = (commandMatch[2] ?? '').trim()
+        setInput('')
+        if (!rest) {
+          if (session.goal) {
+            setNotice(`当前目标：${session.goal.objective}（${goalStatusLabel(session.goal.status)}）`)
+          } else {
+            setNotice('当前会话没有设置目标')
+          }
+          return
+        }
+        if (rest.toLowerCase() === 'clear') {
+          void (async () => {
+            const ok = await onClearGoal()
+            if (!ok) setNotice('清除会话目标失败')
+          })()
+          return
+        }
+        void (async () => {
+          const ok = await onSetGoal(rest)
+          if (!ok) setNotice('设置会话目标失败')
+        })()
         return
       }
     }
@@ -1752,6 +2097,78 @@ function AgentComposer({
     })()
   }
 
+  /** 校验审查目标并提交给后端。 */
+  const submitReview = async () => {
+    if (reviewSubmitting) return
+    let target: AgentReviewTarget
+    if (reviewType === 'baseBranch') {
+      const branch = reviewBranch.trim()
+      if (!branch) {
+        setReviewError('请填写基准分支')
+        return
+      }
+      target = {type: 'baseBranch', branch}
+    } else if (reviewType === 'commit') {
+      const sha = reviewSha.trim()
+      if (!sha) {
+        setReviewError('请填写提交 SHA')
+        return
+      }
+      target = {type: 'commit', sha}
+    } else if (reviewType === 'custom') {
+      const instructions = reviewInstructions.trim()
+      if (!instructions) {
+        setReviewError('请填写自定义审查说明')
+        return
+      }
+      target = {type: 'custom', instructions}
+    } else {
+      target = {type: 'uncommittedChanges'}
+    }
+    setReviewSubmitting(true)
+    setReviewError(undefined)
+    try {
+      const ok = await onStartReview(target)
+      if (!ok) {
+        setReviewError('启动代码审查失败，请稍后重试')
+        return
+      }
+      setReviewDialogOpen(false)
+      setReviewType('uncommittedChanges')
+      setReviewBranch('')
+      setReviewSha('')
+      setReviewInstructions('')
+    } catch (error) {
+      setReviewError(viewErrorMessage(error))
+    } finally {
+      setReviewSubmitting(false)
+    }
+  }
+
+  /** 处理归档/删除确认；删除需要经过二次确认。 */
+  const runChatAction = async () => {
+    if (!chatActionDialog || chatActionSubmitting) return
+    if (chatActionDialog === 'delete') {
+      setChatActionError(undefined)
+      setChatActionDialog('delete-final')
+      return
+    }
+    setChatActionSubmitting(true)
+    setChatActionError(undefined)
+    try {
+      const ok = chatActionDialog === 'archive' ? await onArchiveChat() : await onDeleteChat()
+      if (!ok) {
+        setChatActionError(chatActionDialog === 'archive' ? '归档会话失败，请稍后重试' : '删除会话失败，请稍后重试')
+        return
+      }
+      setChatActionDialog(undefined)
+    } catch (error) {
+      setChatActionError(viewErrorMessage(error))
+    } finally {
+      setChatActionSubmitting(false)
+    }
+  }
+
   // 把输入区的粘贴、插入和聚焦能力暴露给聊天窗口根节点、备注面板和引用卡片。
   useEffect(() => {
     apiRef.current = {
@@ -1919,6 +2336,104 @@ function AgentComposer({
           )}
         </SnapDialogContent>
       </SnapDialog>
+
+      <SnapDialog open={reviewDialogOpen} onOpenChange={(open) => {
+        if (reviewSubmitting) return
+        setReviewDialogOpen(open)
+        if (!open) setReviewError(undefined)
+      }}>
+        <SnapDialogContent className="max-w-md">
+          <SnapDialogHeader>
+            <SnapDialogTitle>代码审查</SnapDialogTitle>
+            <SnapDialogDescription>选择代码审查目标，确认后将在当前会话中启动审查。</SnapDialogDescription>
+          </SnapDialogHeader>
+          <div role="radiogroup" aria-label="审查目标" className="grid gap-2 text-sm">
+            {([
+              ['uncommittedChanges', '未提交变更'],
+              ['baseBranch', '基准分支'],
+              ['commit', '提交'],
+              ['custom', '自定义说明'],
+            ] as Array<[AgentReviewTarget['type'], string]>).map(([value, label]) => (
+              <label key={value} className="flex cursor-pointer items-center gap-2 rounded-snap border border-snap-outline px-2 py-1.5">
+                <input
+                  type="radio"
+                  name="agent-review-target"
+                  aria-label={label}
+                  value={value}
+                  checked={reviewType === value}
+                  disabled={reviewSubmitting}
+                  onChange={() => {
+                    setReviewType(value)
+                    setReviewError(undefined)
+                  }}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+          {reviewType === 'baseBranch' && (
+            <label className="mt-3 grid gap-1 text-xs text-snap-ink">
+              <span className="font-bold">基准分支</span>
+              <input aria-label="基准分支名称" className="rounded border border-snap-outline bg-snap-surface px-2 py-1 text-sm" value={reviewBranch} disabled={reviewSubmitting} onChange={(event) => setReviewBranch(event.target.value)}/>
+            </label>
+          )}
+          {reviewType === 'commit' && (
+            <label className="mt-3 grid gap-1 text-xs text-snap-ink">
+              <span className="font-bold">提交 SHA</span>
+              <input aria-label="提交 SHA" className="rounded border border-snap-outline bg-snap-surface px-2 py-1 text-sm" value={reviewSha} disabled={reviewSubmitting} onChange={(event) => setReviewSha(event.target.value)}/>
+            </label>
+          )}
+          {reviewType === 'custom' && (
+            <label className="mt-3 grid gap-1 text-xs text-snap-ink">
+              <span className="font-bold">自定义审查说明</span>
+              <SnapTextarea aria-label="自定义审查说明" rows={3} value={reviewInstructions} disabled={reviewSubmitting} onChange={(event) => setReviewInstructions(event.target.value)}/>
+            </label>
+          )}
+          {reviewError && <div role="alert" className="mt-2 text-xs font-bold text-snap-error">{reviewError}</div>}
+          <SnapDialogFooter>
+            <SnapButton variant="secondary" disabled={reviewSubmitting} onClick={() => setReviewDialogOpen(false)}>取消</SnapButton>
+            <SnapButton variant="primary" disabled={reviewSubmitting} onClick={() => void submitReview()}>
+              {reviewSubmitting ? '正在启动…' : '开始审查'}
+            </SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
+
+      <SnapDialog open={Boolean(chatActionDialog)} onOpenChange={(open) => {
+        if (chatActionSubmitting) return
+        if (!open) {
+          setChatActionDialog(undefined)
+          setChatActionError(undefined)
+        }
+      }}>
+        <SnapDialogContent className="max-w-md">
+          <SnapDialogHeader>
+            <SnapDialogTitle>
+              {chatActionDialog === 'archive' ? '归档当前会话？' : chatActionDialog === 'delete-final' ? '再次确认删除？' : '删除当前会话？'}
+            </SnapDialogTitle>
+            <SnapDialogDescription>
+              {chatActionDialog === 'archive'
+                ? '归档后将关闭当前会话并从会话列表移除。'
+                : chatActionDialog === 'delete-final'
+                  ? '会话历史与本地记录将被删除且无法恢复。'
+                  : '删除后将关闭当前会话；继续后会再次确认。'}
+            </SnapDialogDescription>
+          </SnapDialogHeader>
+          {chatActionError && <div role="alert" className="mt-2 text-xs font-bold text-snap-error">{chatActionError}</div>}
+          <SnapDialogFooter>
+            <SnapButton variant="secondary" disabled={chatActionSubmitting} onClick={() => { setChatActionDialog(undefined); setChatActionError(undefined) }}>取消</SnapButton>
+            <SnapButton
+              variant={chatActionDialog === 'archive' ? 'primary' : 'danger'}
+              disabled={chatActionSubmitting}
+              onClick={() => void runChatAction()}
+            >
+              {chatActionSubmitting
+                ? '处理中…'
+                : chatActionDialog === 'archive' ? '归档' : chatActionDialog === 'delete-final' ? '确认删除' : '继续删除'}
+            </SnapButton>
+          </SnapDialogFooter>
+        </SnapDialogContent>
+      </SnapDialog>
     </>
   )
 }
@@ -1969,6 +2484,7 @@ function ChatItemViewComponent({
   displayStyle,
   onRespondApproval,
   onAnswerQuestion,
+  onRespondElicitation,
   onRespondPrivilege,
   privilegeAgentLabel,
   privilegeSessionLabel,
@@ -1993,6 +2509,7 @@ function ChatItemViewComponent({
   displayStyle: AgentChatDisplayStyle
   onRespondApproval(requestId: string, decision: string): void
   onAnswerQuestion(requestId: string, answers: AgentQuestionAnswer[]): void
+  onRespondElicitation?(requestId: string, action: string, content?: Record<string, unknown>): Promise<boolean> | boolean
   onRespondPrivilege(requestId: string, password: string, cancelled: boolean): Promise<void>
   privilegeAgentLabel?: string
   privilegeSessionLabel?: string
@@ -2119,7 +2636,19 @@ function ChatItemViewComponent({
     )
   }
   if (item.kind === 'tool') {
-    return item.diff ? <DiffCard item={item} displayStyle={displayStyle}/> : <ToolCard item={item} displayStyle={displayStyle}/>
+    if (item.diff) {
+      return <DiffCard item={item} displayStyle={displayStyle}/>
+    }
+    return (
+      <ToolCard
+        item={item}
+        displayStyle={displayStyle}
+        onOpenImage={(image) => onOpenImage?.({
+          id: `tool-image-${item.id}-${image.name ?? 'image'}`, name: image.name || '工具图片', path: '',
+          kind: 'image', size: 0, previewDataUrl: image.dataUrl, copied: true,
+        })}
+      />
+    )
   }
   if (item.kind === 'error') {
     return (
@@ -2137,6 +2666,55 @@ function ChatItemViewComponent({
   }
   if (item.kind === 'question') {
     return <QuestionCard item={item} onAnswer={onAnswerQuestion}/>
+  }
+  if (item.kind === 'elicitation' && item.elicitation) {
+    return <ElicitationCard item={item} elicitation={item.elicitation} onRespond={onRespondElicitation ?? (async () => false)}/>
+  }
+  if (item.kind === 'compaction' && item.compaction) {
+    const {state, trigger, preTokens, error} = item.compaction
+    if (state === 'failed') {
+      return (
+        <div className="flex min-w-0 items-start gap-2 rounded-snap border-2 border-snap-error/50 bg-snap-error/5 px-3 py-2 text-xs text-snap-error" data-testid={`agent-compaction-${item.id}`}>
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0"/>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">上下文压缩失败{error ? `：${error}` : ''}</span>
+        </div>
+      )
+    }
+    const triggerLabel = trigger === 'manual' ? '手动' : trigger === 'auto' ? '自动' : ''
+    const details = [triggerLabel ? `${triggerLabel}压缩` : '', preTokens !== undefined ? `压缩前 ${preTokens} tokens` : ''].filter(Boolean).join(' · ')
+    return (
+      <div className="agent-compaction-divider flex min-w-0 items-center gap-2 py-1 text-xs text-snap-muted" data-testid={`agent-compaction-${item.id}`}>
+        <span className="h-px min-w-2 flex-1 bg-snap-outline/50"/>
+        <span className="shrink-0">上下文已压缩{details ? `（${details}）` : ''}</span>
+        <span className="h-px min-w-2 flex-1 bg-snap-outline/50"/>
+      </div>
+    )
+  }
+  if (item.kind === 'notice' && item.notice) {
+    const notice = item.notice
+    if (notice.kind === 'review') {
+      return (
+        <div className="agent-compaction-divider flex min-w-0 items-center gap-2 py-1 text-xs text-snap-muted" data-testid={`agent-review-${item.id}`}>
+          <span className="h-px min-w-2 flex-1 bg-snap-outline/50"/>
+          <span className="min-w-0 break-words text-center">{notice.text}{notice.details ? `（${notice.details}）` : ''}</span>
+          <span className="h-px min-w-2 flex-1 bg-snap-outline/50"/>
+        </div>
+      )
+    }
+    const tone = notice.level === 'error'
+      ? 'border-snap-error/50 bg-snap-error/5 text-snap-error'
+      : notice.level === 'info'
+        ? 'border-snap-outline/60 bg-snap-surface text-snap-muted'
+        : 'border-snap-amber/50 bg-snap-amber/5 text-snap-ink'
+    return (
+      <div className={cn('flex min-w-0 items-start gap-2 rounded-snap border-2 px-3 py-2 text-xs', tone)} data-testid={`agent-notice-${item.id}`}>
+        <Bell className="mt-0.5 h-4 w-4 shrink-0"/>
+        <div className="grid min-w-0 flex-1 gap-0.5">
+          <span className="break-words font-bold">{notice.text}</span>
+          {notice.details && <span className="whitespace-pre-wrap break-words opacity-80">{notice.details}</span>}
+        </div>
+      </div>
+    )
   }
   if (item.kind === 'privilege' && item.privilege) {
     return (
@@ -2302,7 +2880,7 @@ function ActivityShine({text}: {text: string}) {
   )
 }
 
-function CompactAgentStepsPanel({steps}: {steps: AgentChatItem[]}) {
+function CompactAgentStepsPanel({steps, onOpenImage}: {steps: AgentChatItem[]; onOpenImage?: (image: AgentToolImage) => void}) {
   return (
     <div className="agent-compact-steps-panel">
       <div className="agent-compact-steps-viewport">
@@ -2317,7 +2895,7 @@ function CompactAgentStepsPanel({steps}: {steps: AgentChatItem[]}) {
               ) : (
                 <>
                   <Puzzle className="agent-compact-step-icon" aria-hidden="true"/>
-                  {step.diff ? <DiffCard item={step} displayStyle="compact"/> : <ToolCard item={step} displayStyle="compact"/>}
+                  {step.diff ? <DiffCard item={step} displayStyle="compact"/> : <ToolCard item={step} displayStyle="compact" onOpenImage={onOpenImage}/>}
                 </>
               )}
             </li>
@@ -2360,7 +2938,7 @@ function formatCompactDuration(ms: number): string {
 }
 
 /** 精简样式的聚合代理活动指示器：执行中显示 openbot 风格活动行和流光文字，完成后显示可展开的步骤摘要。 */
-function CompactAgentActivity({steps, live, durationMs, avatarSeed}: {steps: AgentChatItem[]; live: boolean; durationMs?: number; avatarSeed: string}) {
+function CompactAgentActivity({steps, live, durationMs, avatarSeed, onOpenImage}: {steps: AgentChatItem[]; live: boolean; durationMs?: number; avatarSeed: string; onOpenImage?: (image: AgentToolImage) => void}) {
   const [expanded, setExpanded] = useState(false)
   const runningTool = [...steps].reverse().find((step) => step.kind === 'tool' && step.status === 'running')
   const failedCount = steps.filter((step) => step.kind === 'tool' && step.status === 'error').length
@@ -2424,7 +3002,7 @@ function CompactAgentActivity({steps, live, durationMs, avatarSeed}: {steps: Age
             <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
           </button>
         </div>
-        {expanded && <CompactAgentStepsPanel steps={steps}/>}
+        {expanded && <CompactAgentStepsPanel steps={steps} onOpenImage={onOpenImage}/>}
       </div>
     )
   }
@@ -2448,13 +3026,13 @@ function CompactAgentActivity({steps, live, durationMs, avatarSeed}: {steps: Age
             <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
           </button>
         </div>
-        {expanded && <CompactAgentStepsPanel steps={steps}/>}
+        {expanded && <CompactAgentStepsPanel steps={steps} onOpenImage={onOpenImage}/>}
       </div>
     </div>
   )
 }
 
-function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyle}: ToolExecutionCardProps) {
+function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyle, onOpenImage}: ToolExecutionCardProps) {
   const [expanded, setExpanded] = useState(false)
   const activeIndex = tools.length > 0 ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
   const shownIndex = tools.length > 0 ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
@@ -2527,7 +3105,7 @@ function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyl
       {expanded && (
         <div className={cn('grid min-w-0 gap-2 px-3 py-2', displayStyle === 'compact' ? 'border-t border-snap-outline/30' : 'border-t border-snap-outline/40')}>
           {truncated && <div className="whitespace-pre-wrap break-words text-xs text-snap-muted">{thinking?.text}</div>}
-          {tools.map((tool) => tool.diff ? <DiffCard key={tool.id} item={tool} displayStyle={displayStyle}/> : <ToolCard key={tool.id} item={tool} displayStyle={displayStyle}/>)}
+          {tools.map((tool) => tool.diff ? <DiffCard key={tool.id} item={tool} displayStyle={displayStyle}/> : <ToolCard key={tool.id} item={tool} displayStyle={displayStyle} onOpenImage={onOpenImage}/>)}
         </div>
       )}
     </div>
@@ -2539,6 +3117,7 @@ type ToolExecutionCardProps = {
   tools: AgentChatItem[]
   reducedMotion: boolean
   displayStyle: AgentChatDisplayStyle
+  onOpenImage?: (image: AgentToolImage) => void
 }
 
 // 分组每次都会生成新的 tools 数组，按元素引用比较，避免无关的工具组重渲染。
@@ -2546,6 +3125,7 @@ export function toolExecutionCardPropsEqual(previous: ToolExecutionCardProps, ne
   return previous.thinking === next.thinking
     && previous.reducedMotion === next.reducedMotion
     && previous.displayStyle === next.displayStyle
+    && previous.onOpenImage === next.onOpenImage
     && sameToolItems(previous.tools, next.tools)
 }
 
@@ -2605,16 +3185,28 @@ function toolEntryClassName(displayStyle: AgentChatDisplayStyle): string {
     : 'min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline'
 }
 
-function ToolCard({item, displayStyle}: {item: AgentChatItem; displayStyle: AgentChatDisplayStyle}) {
-  const [open, setOpen] = useState(item.status === 'error')
+function ToolCard({item, displayStyle, onOpenImage}: {item: AgentChatItem; displayStyle: AgentChatDisplayStyle; onOpenImage?: (image: AgentToolImage) => void}) {
+  const [open, setOpen] = useState(item.status === 'error' || item.status === 'failed')
+  const [subagentOpen, setSubagentOpen] = useState(false)
+  const subagentItems = item.subagentItems ?? []
+  const hasSubagentError = subagentItems.some((sub) => sub.kind === 'tool' && (sub.status === 'error' || sub.status === 'failed'))
   useEffect(() => {
-    if (item.status === 'error') {
+    if (item.status === 'error' || item.status === 'failed') {
       setOpen(true)
     }
   }, [item.status])
+  useEffect(() => {
+    if (hasSubagentError) {
+      setSubagentOpen(true)
+    }
+  }, [hasSubagentError])
   const input = item.input ? (typeof item.input === 'string' ? item.input : JSON.stringify(item.input, null, 2)) : ''
-  const status = item.status === 'error' ? '失败' : item.status === 'running' ? '执行中' : '完成'
-  const label = item.name === 'skill' ? '技能' : item.name === 'file-change' ? '文件修改' : item.name === 'plan' ? '计划' : '工具'
+  const statusLabel = item.status === 'error' || item.status === 'failed' ? '失败'
+    : item.status === 'running' || item.status === 'inProgress' ? '执行中'
+      : item.status === 'stopped' || item.status === 'interrupted' ? '已停止'
+        : '完成'
+  const status = item.status === 'running' && item.durationMs ? `${statusLabel} ${formatToolDuration(item.durationMs)}` : statusLabel
+  const label = item.name === 'skill' ? '技能' : item.name === 'file-change' ? '文件修改' : item.name === 'plan' ? '计划' : item.name === 'web-search' ? '搜索' : item.name === 'image-view' ? '图片' : item.name === 'subagent' ? '子代理' : '工具'
   const title = oneLine(item.title ?? '', 120)
   return (
     <div className={toolEntryClassName(displayStyle)} data-testid={`agent-tool-${item.id}`}>
@@ -2624,6 +3216,58 @@ function ToolCard({item, displayStyle}: {item: AgentChatItem; displayStyle: Agen
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={item.title}>{title}</span>
         <span className={cn('shrink-0 text-xs', item.status === 'error' ? 'text-snap-error' : item.status === 'running' ? 'text-snap-amber' : 'text-snap-muted')}>{status}</span>
       </button>
+      {subagentItems.length > 0 && (
+        <div className="border-t border-snap-outline/40" data-testid={`agent-subagent-${item.id}`}>
+          <button
+            type="button"
+            aria-expanded={subagentOpen}
+            data-testid={`agent-subagent-toggle-${item.id}`}
+            onClick={() => setSubagentOpen((current) => !current)}
+            className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-xs"
+          >
+            {subagentOpen ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
+            <span className="shrink-0 font-bold text-snap-ink">子代理过程（{subagentItems.length}）</span>
+            {hasSubagentError && <span className="shrink-0 text-snap-error">含失败步骤</span>}
+          </button>
+          {subagentOpen && (
+            <div className="grid min-w-0 gap-2 border-t border-snap-outline/30 px-3 py-2">
+              {subagentItems.map((sub) => {
+                if (sub.kind === 'assistant') {
+                  return <div key={sub.id} className="whitespace-pre-wrap break-words text-xs text-snap-ink">{sub.text}</div>
+                }
+                if (sub.kind === 'reasoning') {
+                  return <div key={sub.id} className="whitespace-pre-wrap break-words text-xs text-snap-muted">{sub.text}</div>
+                }
+                if (sub.kind === 'tool') {
+                  return sub.diff
+                    ? <DiffCard key={sub.id} item={sub} displayStyle={displayStyle}/>
+                    : <ToolCard key={sub.id} item={sub} displayStyle={displayStyle} onOpenImage={onOpenImage}/>
+                }
+                return null
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      {((item.images && item.images.length > 0) || (item.imagesOmitted ?? 0) > 0) && (
+        <div className="grid min-w-0 gap-2 px-3 pb-2" data-testid={`agent-tool-images-${item.id}`}>
+          {item.images?.map((image, index) => (
+            <button
+              key={`${item.id}-image-${index}`}
+              type="button"
+              aria-label={`查看图片 ${image.name || index + 1}`}
+              title={image.name || '查看图片'}
+              onClick={() => onOpenImage?.(image)}
+              className="block w-fit max-w-full overflow-hidden rounded border-2 border-snap-outline bg-snap-surface-2 text-left"
+            >
+              <img src={image.dataUrl} alt={image.name || '工具图片'} className="max-h-56 max-w-full object-contain"/>
+            </button>
+          ))}
+          {(item.imagesOmitted ?? 0) > 0 && (
+            <span className="text-xs text-snap-muted">另有 {item.imagesOmitted} 张图片已省略</span>
+          )}
+        </div>
+      )}
       {open && (
         <div className="grid min-w-0 gap-2 border-t border-snap-outline/40 px-3 py-2 text-xs">
           {input && <pre className="max-h-48 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 font-mono">{input}</pre>}
@@ -2734,20 +3378,500 @@ function diffLines(diff: string): Array<{kind: DiffLineKind; text: string}> {
   })
 }
 
-function ApprovalCard({item, onRespond}: {item: AgentChatItem; onRespond(requestId: string, decision: string): void}) {  const request = item.request!
+// viewErrorMessage 提取可读错误文案，供对话框和面板展示。
+function viewErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message
+  if (typeof error === 'string' && error) return error
+  return '操作失败，请重试'
+}
+
+// rewindMessageUnavailableReason 返回消息不能还原文件的原因；空字符串表示可用。
+function rewindMessageUnavailableReason(
+  session: AgentSessionRecord,
+  onRewindFiles: ((messageID: string) => Promise<AgentFileRewindResult>) | undefined,
+  message?: AgentChatItem,
+): string {
+  if (session.agent !== 'claude') return 'Codex 会话不支持还原文件改动。'
+  if (session.readOnly || session.state === 'exited' || session.state === 'starting') return '当前会话不是实时会话，无法还原文件改动。'
+  if (!onRewindFiles) return '当前窗口未提供文件还原能力。'
+  if (!message?.id) return '这条消息没有可用的检查点标识。'
+  return ''
+}
+
+// mcpStatusLabel 返回 MCP 连接状态的中文名称。
+function mcpStatusLabel(status: string): string {
+  switch (status) {
+    case 'connected': return '已连接'
+    case 'pending': return '连接中'
+    case 'failed': return '连接失败'
+    case 'needs-auth': return '需要认证'
+    case 'disabled': return '已停用'
+    case 'unknown': return '未知'
+    default: return status || '未知'
+  }
+}
+
+// mcpAuthStatusLabel 返回 MCP 认证状态的中文名称。
+function mcpAuthStatusLabel(status: string): string {
+  switch (status) {
+    case 'oAuth': return 'OAuth'
+    case 'bearerToken': return 'Bearer Token'
+    case 'notLoggedIn': return '未登录'
+    case 'unsupported': return '不支持认证'
+    case 'unknown': return '未知'
+    default: return status
+  }
+}
+
+function AgentMCPPanel({servers, refreshing, error, onRefresh}: {
+  servers: AgentMCPServer[]
+  refreshing: boolean
+  error?: string
+  onRefresh(): void
+}) {
+  return (
+    <div className="grid gap-2" data-testid="agent-mcp-panel">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-display text-sm font-bold text-snap-ink">MCP 服务</span>
+        <button
+          type="button"
+          aria-label="刷新 MCP 状态"
+          disabled={refreshing}
+          className="rounded-snap border-2 border-snap-outline px-2 py-0.5 text-xs font-bold text-snap-ink disabled:opacity-50"
+          onClick={onRefresh}
+        >
+          {refreshing ? '刷新中…' : '刷新'}
+        </button>
+      </div>
+      {error && <div role="alert" className="rounded-snap border border-snap-error/40 bg-snap-error/5 px-2 py-1 text-xs text-snap-error">刷新失败：{error}</div>}
+      <div className="grid gap-2">
+        {servers.map((server) => (
+          <div key={server.name} className="grid gap-0.5 rounded-snap border border-snap-outline bg-snap-surface-2 p-2 text-xs" data-testid={`agent-mcp-server-${server.name}`}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="min-w-0 truncate font-bold text-snap-ink">{server.name}</span>
+              <span className="shrink-0 text-snap-muted">{mcpStatusLabel(server.status)}</span>
+            </div>
+            {server.authStatus && <div className="text-snap-muted">认证：{mcpAuthStatusLabel(server.authStatus)}</div>}
+            {server.toolCount !== undefined && <div className="text-snap-muted">工具数：{server.toolCount}</div>}
+            {server.error && <div className="break-words text-snap-error">{server.error}</div>}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+// goalStatusLabel 返回 Codex 会话目标状态的中文名称。
+function goalStatusLabel(status: string): string {
+  switch (status) {
+    case 'active': return '进行中'
+    case 'paused': return '已暂停'
+    case 'blocked': return '受阻'
+    case 'usageLimited': return '用量受限'
+    case 'budgetLimited': return '预算受限'
+    case 'complete': return '已完成'
+    default: return status || '未知'
+  }
+}
+
+function formatGoalDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return ''
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  const rest = Math.floor(seconds % 60)
+  return rest > 0 ? `${minutes} 分 ${rest} 秒` : `${minutes} 分`
+}
+
+function AgentGoalPanel({goal, displayStyle}: {goal: AgentGoal; displayStyle: AgentChatDisplayStyle}) {
+  const tokenText = goal.tokensUsed !== undefined || goal.tokenBudget !== undefined
+    ? `${formatUsageTokens(goal.tokensUsed ?? 0)}${goal.tokenBudget !== undefined ? ` / ${formatUsageTokens(goal.tokenBudget)}` : ''} tokens`
+    : ''
+  const duration = goal.timeUsedSeconds !== undefined ? formatGoalDuration(goal.timeUsedSeconds) : ''
+  return (
+    <div
+      className={cn(
+        'flex min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 text-xs',
+        displayStyle === 'compact' ? 'border-b border-snap-outline/40' : 'border-b border-snap-outline/40 bg-snap-surface-2/60',
+      )}
+      data-testid="agent-goal-panel"
+    >
+      <span className="font-display font-bold text-snap-ink">会话目标</span>
+      <span className="min-w-0 flex-1 break-words text-snap-ink" data-testid="agent-goal-objective">{goal.objective}</span>
+      <span className="rounded-full border border-snap-outline px-2 py-0.5 font-bold text-snap-muted">{goalStatusLabel(goal.status)}</span>
+      {tokenText && <span className="text-snap-muted" data-testid="agent-goal-tokens">{tokenText}</span>}
+      {duration && <span className="text-snap-muted" data-testid="agent-goal-time">耗时 {duration}</span>}
+    </div>
+  )
+}
+
+// buildElicitationContent 校验表单字段并生成提交给 Codex 的 content 对象。
+function buildElicitationContent(fields: AgentElicitationField[], values: Record<string, unknown>): {content?: Record<string, unknown>; error?: string} {
+  const content: Record<string, unknown> = {}
+  for (const field of fields) {
+    const label = field.title?.trim() || field.name
+    const raw = values[field.name]
+    if (field.type === 'boolean') {
+      const boolValue = raw === true
+      if (field.required) content[field.name] = boolValue
+      else if (raw !== undefined) content[field.name] = boolValue
+      continue
+    }
+    if (field.type === 'multiSelect') {
+      const selected = Array.isArray(raw) ? raw.filter((entry): entry is string => typeof entry === 'string') : []
+      if (selected.length === 0) {
+        if (field.required) return {error: `请选择${label}`}
+        continue
+      }
+      const allowed = new Set((field.options ?? []).map((option) => option.value))
+      if (selected.some((entry) => allowed.size > 0 && !allowed.has(entry))) return {error: `${label}包含无效选项`}
+      content[field.name] = selected
+      continue
+    }
+    const text = typeof raw === 'string' ? raw.trim() : ''
+    if (!text) {
+      if (field.required) return {error: field.type === 'enum' ? `请选择${label}` : `请填写${label}`}
+      continue
+    }
+    switch (field.type) {
+      case 'number':
+      case 'integer': {
+        const numberValue = Number(text)
+        if (!Number.isFinite(numberValue)) return {error: `${label}必须是数字`}
+        if (field.type === 'integer' && !Number.isInteger(numberValue)) return {error: `${label}必须是整数`}
+        content[field.name] = numberValue
+        break
+      }
+      case 'enum': {
+        const allowed = new Set((field.options ?? []).map((option) => option.value))
+        if (allowed.size > 0 && !allowed.has(text)) return {error: `${label}包含无效选项`}
+        content[field.name] = text
+        break
+      }
+      default:
+        content[field.name] = text
+        break
+    }
+  }
+  return {content}
+}
+
+function ElicitationCard({item, elicitation, onRespond}: {
+  item: AgentChatItem
+  elicitation: AgentElicitationData
+  onRespond(requestId: string, action: string, content?: Record<string, unknown>): Promise<boolean> | boolean
+}) {
+  const [values, setValues] = useState<Record<string, unknown>>({})
+  const [error, setError] = useState<string>()
+  const [submitting, setSubmitting] = useState(false)
+  const [localResolved, setLocalResolved] = useState<string>()
+  const resolved = item.decision || localResolved
+  const fields = elicitation.schema?.fields ?? []
+
+  const updateValue = (name: string, value: unknown) => {
+    setValues((current) => ({...current, [name]: value}))
+  }
+  const submit = async (action: string) => {
+    if (submitting || resolved) return
+    setError(undefined)
+    let content: Record<string, unknown> | undefined
+    if (action === 'accept' && elicitation.mode === 'form') {
+      const built = buildElicitationContent(fields, values)
+      if (built.error) {
+        setError(built.error)
+        return
+      }
+      content = built.content
+    }
+    setSubmitting(true)
+    try {
+      const ok = await onRespond(elicitation.requestId, action, content)
+      if (ok === false) {
+        setError('提交失败，请重试')
+        return
+      }
+      setLocalResolved(action)
+    } catch (submitError) {
+      setError(viewErrorMessage(submitError))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const actionLabel = resolved === 'accept' ? '接受' : resolved === 'decline' ? '拒绝' : resolved === 'cancel' ? '取消' : ''
+  return (
+    <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-violet/50 bg-snap-violet/5 p-3 text-sm" data-testid={`agent-elicitation-${elicitation.requestId}`}>
+      <div className="flex items-start justify-between gap-2">
+        <div className="font-display text-sm font-bold text-snap-ink">MCP 授权请求</div>
+        {elicitation.serverName && <span className="shrink-0 text-xs font-bold text-snap-muted">{elicitation.serverName}</span>}
+      </div>
+      {elicitation.message && <div className="mt-1 whitespace-pre-wrap break-words text-xs text-snap-muted">{elicitation.message}</div>}
+      {elicitation.mode === 'form' && (
+        <div className="mt-2 grid gap-2">
+          {fields.map((field) => {
+            const label = field.title?.trim() || field.name
+            const value = values[field.name]
+            if (field.type === 'boolean') {
+              return (
+                <label key={field.name} className="flex items-center gap-2 text-xs text-snap-ink">
+                  <input type="checkbox" aria-label={label} checked={value === true} disabled={Boolean(resolved) || submitting} onChange={(event) => updateValue(field.name, event.target.checked)}/>
+                  <span>{label}{field.required ? ' *' : ''}</span>
+                </label>
+              )
+            }
+            if (field.type === 'enum') {
+              return (
+                <label key={field.name} className="grid gap-1 text-xs text-snap-ink">
+                  <span className="font-bold">{label}{field.required ? ' *' : ''}</span>
+                  <select
+                    aria-label={label}
+                    className="rounded border border-snap-outline bg-snap-surface px-2 py-1 text-sm"
+                    value={typeof value === 'string' ? value : ''}
+                    disabled={Boolean(resolved) || submitting}
+                    onChange={(event) => updateValue(field.name, event.target.value)}
+                  >
+                    <option value="">请选择</option>
+                    {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                  </select>
+                </label>
+              )
+            }
+            if (field.type === 'multiSelect') {
+              const selected = Array.isArray(value) ? value as string[] : []
+              return (
+                <fieldset key={field.name} className="grid gap-1 text-xs text-snap-ink">
+                  <legend className="font-bold">{label}{field.required ? ' *' : ''}</legend>
+                  <div className="flex flex-wrap gap-2">
+                    {(field.options ?? []).map((option) => {
+                      const checked = selected.includes(option.value)
+                      return (
+                        <label key={option.value} className="flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            aria-label={`${label} ${option.label}`}
+                            checked={checked}
+                            disabled={Boolean(resolved) || submitting}
+                            onChange={(event) => updateValue(field.name, event.target.checked ? [...selected, option.value] : selected.filter((entry) => entry !== option.value))}
+                          />
+                          <span>{option.label}</span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </fieldset>
+              )
+            }
+            return (
+              <label key={field.name} className="grid gap-1 text-xs text-snap-ink">
+                <span className="font-bold">{label}{field.required ? ' *' : ''}</span>
+                <input
+                  type={field.type === 'number' || field.type === 'integer' ? 'number' : 'text'}
+                  step={field.type === 'integer' ? 1 : field.type === 'number' ? 'any' : undefined}
+                  aria-label={label}
+                  className="rounded border border-snap-outline bg-snap-surface px-2 py-1 text-sm"
+                  value={typeof value === 'string' ? value : ''}
+                  disabled={Boolean(resolved) || submitting}
+                  onChange={(event) => updateValue(field.name, event.target.value)}
+                />
+              </label>
+            )
+          })}
+          {fields.length === 0 && <div className="text-xs text-snap-muted">该表单没有需要填写的字段，可直接接受。</div>}
+        </div>
+      )}
+      {elicitation.mode === 'url' && (
+        <div className="mt-2 grid gap-2 rounded bg-snap-surface-2 p-2 text-xs">
+          {elicitation.url && <div className="break-all text-snap-muted">{elicitation.url}</div>}
+          {elicitation.url && (
+            <div>
+              <button type="button" className="rounded-snap border-2 border-snap-outline px-2 py-1 font-bold text-snap-cobalt" onClick={() => void openExternalURL(elicitation.url ?? '')}>
+                打开链接
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {elicitation.mode === 'unsupported' && (
+        <div className="mt-2 text-xs text-snap-muted">当前授权表单格式不受支持，只能拒绝或取消。</div>
+      )}
+      {error && <div role="alert" className="mt-2 text-xs font-bold text-snap-error">{error}</div>}
+      <div className="mt-2 flex flex-wrap gap-2">
+        {elicitation.mode !== 'unsupported' && (
+          <button type="button" disabled={Boolean(resolved) || submitting} className="rounded-snap border-2 border-snap-cobalt bg-snap-cobalt px-2 py-1 text-xs font-bold text-white disabled:opacity-40" onClick={() => void submit('accept')}>
+            接受
+          </button>
+        )}
+        <button type="button" disabled={Boolean(resolved) || submitting} className="rounded-snap border-2 border-snap-outline px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-40" onClick={() => void submit('decline')}>
+          拒绝
+        </button>
+        <button type="button" disabled={Boolean(resolved) || submitting} className="rounded-snap border-2 border-snap-outline px-2 py-1 text-xs font-bold text-snap-ink disabled:opacity-40" onClick={() => void submit('cancel')}>
+          取消
+        </button>
+      </div>
+      {resolved && <div className="mt-2 text-xs text-snap-muted">已提交：{actionLabel || resolved}</div>}
+    </div>
+  )
+}
+
+type ApprovalAction = {label: string; value: string; variant: 'primary' | 'secondary' | 'danger'}
+
+// approvalActionsFor 按审批请求的可用操作生成按钮，缺省时兼容旧版四按钮请求。
+function approvalActionsFor(request: NonNullable<AgentChatItem['request']>): ApprovalAction[] {
+  const isPlan = request.kind === 'plan'
+  let values = request.options ?? []
+  if (values.length === 0) {
+    values = isPlan
+      ? ['plan-approve-auto', 'plan-approve-manual', 'plan-continue']
+      : ['allow-once', 'allow-session', 'deny', 'deny-interrupt']
+  }
+  if (!isPlan && request.allowSession === false) {
+    values = values.filter((value) => value !== 'allow-session')
+  }
+  const humanCommand = request.approvalKind === 'humanCommand'
+  const actions: ApprovalAction[] = []
+  for (const value of values) {
+    switch (value) {
+      case 'allow-once':
+        actions.push({label: humanCommand ? '允许' : '允许一次', value, variant: 'primary'})
+        break
+      case 'allow-session':
+        actions.push({label: '本次会话始终允许', value, variant: 'secondary'})
+        break
+      case 'deny':
+        actions.push({label: '拒绝并继续', value, variant: 'secondary'})
+        break
+      case 'deny-interrupt':
+        actions.push({label: '拒绝并中断', value, variant: 'danger'})
+        break
+      case 'allow-execpolicy':
+        actions.push({label: '以后允许同类命令', value, variant: 'secondary'})
+        break
+      case 'allow-network':
+        actions.push({label: '允许该主机', value, variant: 'secondary'})
+        break
+      case 'plan-approve-auto':
+        actions.push({label: '批准并自动接受编辑', value, variant: 'primary'})
+        break
+      case 'plan-approve-manual':
+        actions.push({label: '批准并逐项审批', value, variant: 'secondary'})
+        break
+      case 'plan-continue':
+        actions.push({label: '继续规划', value, variant: 'secondary'})
+        break
+      default:
+        break
+    }
+  }
+  return actions
+}
+
+// formatApprovalValue 把审批详情格式化为便于阅读的文本。
+function formatApprovalValue(value: unknown): string {
+  if (typeof value === 'string') {
+    return value
+  }
+  if (value === undefined || value === null) {
+    return ''
+  }
+  try {
+    return JSON.stringify(value, null, 2)
+  } catch {
+    return String(value)
+  }
+}
+
+// formatApprovalCommandActions 把 Codex 命令动作解析数组拼成一行一条的摘要。
+function formatApprovalCommandActions(actions: unknown): string {
+  if (!Array.isArray(actions)) {
+    return formatApprovalValue(actions)
+  }
+  return actions.map((entry) => {
+    if (typeof entry === 'string') {
+      return entry
+    }
+    if (!entry || typeof entry !== 'object') {
+      return formatApprovalValue(entry)
+    }
+    const action = entry as Record<string, unknown>
+    const parts: string[] = []
+    if (typeof action.name === 'string' && action.name) parts.push(action.name)
+    if (typeof action.command === 'string' && action.command) parts.push(action.command)
+    if (typeof action.path === 'string' && action.path) parts.push(action.path)
+    if (typeof action.query === 'string' && action.query) parts.push(action.query)
+    if (parts.length > 0) {
+      return parts.join(' · ')
+    }
+    return typeof action.type === 'string' ? action.type : formatApprovalValue(entry)
+  }).join('\n')
+}
+
+// approvalKindLabel 返回 Codex 审批类型的可读名称。
+function approvalKindLabel(kind: string): string {
+  switch (kind) {
+    case 'humanCommand':
+      return '受管人工命令'
+    case 'writeStdin':
+      return '终端输入'
+    case 'command':
+      return '命令'
+    default:
+      return kind
+  }
+}
+
+function ApprovalCard({item, onRespond}: {item: AgentChatItem; onRespond(requestId: string, decision: string): void}) {
+  const request = item.request!
   const [decision, setDecision] = useState(item.decision)
   useEffect(() => setDecision(item.decision), [item.decision])
-  const actions: Array<{label: string; value: string; variant: 'primary' | 'secondary' | 'danger'}> = [
-    {label: '允许一次', value: 'allow-once', variant: 'primary'},
-    {label: '本次会话始终允许', value: 'allow-session', variant: 'secondary'},
-    {label: '拒绝并继续', value: 'deny', variant: 'secondary'},
-    {label: '拒绝并中断', value: 'deny-interrupt', variant: 'danger'},
-  ]
+  const actions = approvalActionsFor(request)
+  const isPlan = request.kind === 'plan'
+  const planText = request.plan?.trim()
+  const details: Array<{label: string; text: string}> = []
+  if (request.cwd) details.push({label: '工作目录', text: request.cwd})
+  if (request.approvalKind) details.push({label: '审批类型', text: approvalKindLabel(request.approvalKind)})
+  if (request.commandActions !== undefined) {
+    const summary = formatApprovalCommandActions(request.commandActions)
+    if (summary) details.push({label: '命令动作', text: summary})
+  }
+  if (request.grantRoot) details.push({label: '授权根目录', text: request.grantRoot})
+  if (request.permissions !== undefined && request.permissions !== null) {
+    const permissions = formatApprovalValue(request.permissions)
+    if (permissions && permissions !== '{}') details.push({label: '申请权限', text: permissions})
+  }
+  if (request.blockedPath) details.push({label: '阻塞路径', text: request.blockedPath})
+  if (request.decisionReason) details.push({label: '决定原因', text: request.decisionReason})
+  if (request.agentId) details.push({label: '子代理', text: request.agentId})
+  if (request.toolUseId) details.push({label: '工具调用', text: request.toolUseId})
+  if (request.execPolicyAmendment && request.execPolicyAmendment.length > 0) {
+    details.push({label: '同类命令放行规则', text: request.execPolicyAmendment.join('\n')})
+  }
+  if (request.networkPolicyAmendments !== undefined && request.networkPolicyAmendments !== null) {
+    const network = formatApprovalValue(request.networkPolicyAmendments)
+    if (network && network !== '[]') details.push({label: '网络主机规则', text: network})
+  }
   return (
     <div className="min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-amber/60 bg-snap-amber/5 p-3 text-sm" data-testid={`agent-approval-${request.requestId}`}>
       <div className="font-display text-sm font-bold text-snap-ink">{request.title}</div>
       {request.description && <div className="mt-1 whitespace-pre-wrap break-words text-xs text-snap-muted">{request.description}</div>}
-      {request.input !== undefined && <pre className="mt-2 max-h-32 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 text-xs">{typeof request.input === 'string' ? request.input : JSON.stringify(request.input, null, 2)}</pre>}
+      {isPlan && (planText ? (
+        <div className="mt-2 max-h-64 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 text-xs" data-testid={`agent-approval-plan-${request.requestId}`}>
+          <Markdown text={request.plan ?? ''}/>
+        </div>
+      ) : (
+        <div className="mt-2 text-xs text-snap-muted">未提供计划正文，以下为原始输入。</div>
+      ))}
+      {details.length > 0 && (
+        <dl className="mt-2 grid gap-1 rounded bg-snap-surface-2 p-2 text-xs">
+          {details.map((detail) => (
+            <div key={detail.label} className="grid grid-cols-[auto_minmax(0,1fr)] gap-2">
+              <dt className="font-bold text-snap-muted">{detail.label}</dt>
+              <dd className="min-w-0 whitespace-pre-wrap break-words text-snap-ink">{detail.text}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {(!isPlan || !planText) && request.input !== undefined && (
+        <pre className="mt-2 max-h-32 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 text-xs">{formatApprovalValue(request.input)}</pre>
+      )}
       <div className="mt-2 flex flex-wrap gap-2">
         {actions.map((action) => (
           <button
@@ -2848,22 +3972,431 @@ function QuestionCard({item, onAnswer}: {item: AgentChatItem; onAnswer(requestId
 // 模块级常量：避免每次渲染都创建新的插件列表和组件类型，导致链接/代码块被卸载重建。
 const markdownRemarkPlugins = [remarkGfm]
 
+type AgentFileCacheEntry = {
+  promise: Promise<AgentFileLink>
+  link?: AgentFileLink
+}
+
+type AgentFileMarkdownContextValue = {
+  taskId?: string
+  streaming: boolean
+  cache?: Map<string, AgentFileCacheEntry>
+  resolveFile?: (taskId: string, target: string) => Promise<AgentFileLink>
+  saveFile?: (taskId: string, target: string) => Promise<string>
+  onOpenImage?: (src: string, name: string) => void
+  onNotice?: (message: string) => void
+}
+
+const AgentFileMarkdownContext = createContext<AgentFileMarkdownContextValue>({streaming: false})
+
+type AgentFileResolveState = {
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  link?: AgentFileLink
+  error?: string
+}
+
+/** 返回元素引用与是否进入可视区域，用于本地图片和 HTML 预览的按需加载。 */
+function useElementVisibility() {
+  const elementRef = useRef<HTMLElement | null>(null)
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    if (visible) {
+      return
+    }
+    const element = elementRef.current
+    if (!element) {
+      return
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      setVisible(true)
+      return
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setVisible(true)
+        observer.disconnect()
+      }
+    }, {rootMargin: '200px'})
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [visible])
+  const setElement = (element: HTMLElement | null) => {
+    elementRef.current = element
+  }
+  return {setElement, visible}
+}
+
+/** 按任务和原始目标解析本地文件信息，同一条消息重复渲染时复用同一个解析请求。 */
+function useResolvedAgentFile(target: string, context: AgentFileMarkdownContextValue, visible: boolean): AgentFileResolveState {
+  const [state, setState] = useState<AgentFileResolveState>({status: 'idle'})
+  const taskId = context.taskId
+  const streaming = context.streaming
+  const resolveFile = context.resolveFile
+  const cache = context.cache
+  const key = taskId ? `${taskId}\u0000${target}` : ''
+  const cachedEntry = key ? cache?.get(key) : undefined
+  useEffect(() => {
+    if (!taskId || !resolveFile || streaming || !visible) {
+      return
+    }
+    const existingEntry = cache?.get(key)
+    if (existingEntry?.link) {
+      setState({status: 'ready', link: existingEntry.link})
+      return
+    }
+    let active = true
+    setState({status: 'loading'})
+    let entry = existingEntry
+    if (!entry) {
+      let promise: Promise<AgentFileLink>
+      try {
+        promise = Promise.resolve(resolveFile(taskId, target))
+      } catch (error) {
+        promise = Promise.reject(error)
+      }
+      entry = {promise}
+      cache?.set(key, entry)
+    }
+    entry.promise.then((link) => {
+      entry.link = link
+      if (active) {
+        setState({status: 'ready', link})
+      }
+    }).catch((error: unknown) => {
+      if (active) {
+        setState({status: 'error', error: viewErrorMessage(error)})
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [cache, key, resolveFile, streaming, target, taskId, visible])
+  if (streaming) {
+    return {status: 'idle'}
+  }
+  if (cachedEntry?.link) {
+    return {status: 'ready', link: cachedEntry.link}
+  }
+  return state
+}
+
+function agentFileFallbackName(target: string): string {
+  const value = target.replace(/^<|>$/g, '').replace(/^file:\/\//i, '').split(/[?#]/)[0]
+  const segment = value.split(/[\\/]/).filter(Boolean).pop()
+  if (!segment) {
+    return value || target
+  }
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+function reactNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') {
+    return String(node)
+  }
+  if (Array.isArray(node)) {
+    return node.map(reactNodeText).join('')
+  }
+  return ''
+}
+
+/** 本地文件处理失败时回退到原链接文字，点击时尝试另存为。 */
+function LocalAgentFileFallbackLink({target, label, saving, onSave}: {
+  target: string
+  label: ReactNode
+  saving: boolean
+  onSave(): void
+}) {
+  return (
+    <a
+      href={target}
+      aria-busy={saving}
+      onClick={(event) => {
+        event.preventDefault()
+        onSave()
+      }}
+    >
+      {label}
+    </a>
+  )
+}
+
+/** 本地图片：加载失败时退回原链接文字。 */
+function LocalAgentFileImage({link, target, alt, label, saving, onSave, context}: {
+  link: AgentFileLink
+  target: string
+  alt: string
+  label: ReactNode
+  saving: boolean
+  onSave(): void
+  context: AgentFileMarkdownContextValue
+}) {
+  const [failed, setFailed] = useState(false)
+  if (failed) {
+    return <LocalAgentFileFallbackLink target={target} label={label} saving={saving} onSave={onSave}/>
+  }
+  const openImage = () => {
+    context.onOpenImage?.(link.url, alt || link.name)
+  }
+  return (
+    <button
+      type="button"
+      aria-label={`放大查看图片 ${alt || link.name}`}
+      title="点击放大查看"
+      className="agent-local-file-image block max-w-full cursor-zoom-in overflow-hidden rounded-snap border border-snap-outline bg-snap-surface p-0 text-left"
+      onClick={openImage}
+    >
+      <img
+        src={link.url}
+        alt={alt || link.name}
+        loading="lazy"
+        className="max-h-80 max-w-full object-contain"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  )
+}
+
+/** 本地 HTML 沙箱 iframe，同时监听原生 error 以便测试和加载失败时回退。 */
+function LocalAgentHtmlFrame({link, fullscreen, retryToken, onError}: {
+  link: AgentFileLink
+  fullscreen: boolean
+  retryToken: number
+  onError(): void
+}) {
+  const frameRef = useRef<HTMLIFrameElement | null>(null)
+  const errorHandlerRef = useRef(onError)
+  errorHandlerRef.current = onError
+  useEffect(() => {
+    const frame = frameRef.current
+    if (!frame) {
+      return
+    }
+    const handleError = () => errorHandlerRef.current()
+    frame.addEventListener('error', handleError)
+    return () => frame.removeEventListener('error', handleError)
+  }, [fullscreen, retryToken])
+  return (
+    <iframe
+      ref={frameRef}
+      title={`页面预览 ${link.name}`}
+      src={link.url}
+      sandbox="allow-scripts allow-forms allow-popups allow-modals"
+      referrerPolicy="unsafe-url"
+      className={fullscreen ? 'h-full w-full border-0 bg-white' : 'h-64 w-full border-0 bg-white'}
+      onError={() => errorHandlerRef.current()}
+    />
+  )
+}
+
+/** 本地 HTML 隔离预览：沙箱 iframe 限制权限，支持放大查看与失败重试。 */
+function LocalAgentHtmlPreview({link, label, context}: {
+  link: AgentFileLink
+  label: ReactNode
+  context: AgentFileMarkdownContextValue
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [retryToken, setRetryToken] = useState(0)
+  const title = typeof label === 'string' && label.trim() ? label.trim() : link.name
+  const retry = () => {
+    setFailed(false)
+    setRetryToken((current) => current + 1)
+  }
+  const renderFrame = (fullscreen: boolean) => (
+    <LocalAgentHtmlFrame
+      key={`${retryToken}-${fullscreen ? 'full' : 'inline'}`}
+      link={link}
+      fullscreen={fullscreen}
+      retryToken={retryToken}
+      onError={() => setFailed(true)}
+    />
+  )
+  const renderFailure = () => (
+    <div role="alert" data-testid="agent-html-preview-error" className="flex h-64 flex-col items-center justify-center gap-2 bg-snap-surface text-xs text-snap-muted">
+      <span>页面无法预览</span>
+      <button type="button" className="rounded-snap border border-snap-outline px-2 py-1 font-bold text-snap-ink hover:border-snap-cobalt" onClick={retry}>
+        重试
+      </button>
+    </div>
+  )
+  return (
+    <div data-testid="agent-html-preview" className="agent-local-file-html my-2 w-full overflow-hidden rounded-snap border border-snap-outline bg-snap-surface">
+      <div className="flex items-center justify-between gap-2 border-b border-snap-outline/60 px-2 py-1 text-xs">
+        <span className="min-w-0 flex-1 truncate font-bold text-snap-ink">{title}</span>
+        <button
+          type="button"
+          aria-label={`放大预览 ${title}`}
+          title="全屏查看"
+          className="shrink-0 rounded-snap border border-snap-outline px-2 py-0.5 font-bold text-snap-cobalt hover:border-snap-cobalt"
+          onClick={() => setExpanded(true)}
+        >
+          放大
+        </button>
+      </div>
+      {expanded ? <div className="flex h-64 items-center justify-center text-xs text-snap-muted">正在全屏预览…</div> : failed ? renderFailure() : renderFrame(false)}
+      {expanded && createPortal(
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`页面预览 ${title}`}
+          data-testid="agent-html-lightbox"
+          className="fixed inset-0 z-[100] flex flex-col bg-black/70 p-4"
+          onClick={(event) => { if (event.target === event.currentTarget) setExpanded(false) }}
+        >
+          <div className="mb-2 flex items-center justify-between gap-2 rounded-snap bg-snap-surface px-3 py-2 text-sm">
+            <span className="min-w-0 flex-1 truncate font-bold text-snap-ink">{title}</span>
+            <button
+              type="button"
+              aria-label="关闭页面预览"
+              title="关闭"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-snap-outline text-snap-ink hover:border-snap-cobalt"
+              onClick={() => setExpanded(false)}
+            >
+              <X className="h-4 w-4"/>
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden rounded-snap bg-white">
+            {failed ? renderFailure() : renderFrame(true)}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  )
+}
+
+/** Markdown 中的本地文件链接或图片入口：按需解析并渲染图片、HTML 预览或下载链接。 */
+function LocalAgentFileEntry({target, label, alt, mode}: {
+  target: string
+  label?: ReactNode
+  alt?: string
+  mode: 'link' | 'image'
+}) {
+  const context = useContext(AgentFileMarkdownContext)
+  const fileTarget = normalizeLocalAgentFileTarget(target)
+  const {setElement, visible} = useElementVisibility()
+  const resolved = useResolvedAgentFile(fileTarget, context, visible)
+  const [saving, setSaving] = useState(false)
+  const fallbackName = alt || reactNodeText(label) || agentFileFallbackName(fileTarget)
+  const fallbackLabel = label ?? fallbackName
+  const save = async () => {
+    if (saving) {
+      return
+    }
+    if (!context.taskId || !context.saveFile) {
+      context.onNotice?.('当前环境不支持另存为')
+      return
+    }
+    setSaving(true)
+    try {
+      const saved = await context.saveFile(context.taskId, fileTarget)
+      if (saved) {
+        context.onNotice?.(`已保存文件：${saved}`)
+      }
+    } catch (error) {
+      context.onNotice?.(`保存文件失败：${viewErrorMessage(error)}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+  const linkLabel = typeof fallbackLabel === 'string' ? fallbackLabel : fallbackName
+  const wrapperClass = mode === 'image' || resolved.link?.kind === 'image' || resolved.link?.kind === 'html' ? 'block max-w-full' : 'inline'
+  let content: ReactNode
+  if (context.streaming || !context.taskId) {
+    content = (
+      <a href={target} onClick={(event) => { event.preventDefault(); openExternalURL(target) }}>
+        {fallbackLabel}
+      </a>
+    )
+  } else if (resolved.status === 'ready' && resolved.link) {
+    const link = resolved.link
+    if (link.kind === 'image') {
+      content = (
+        <LocalAgentFileImage
+          link={link}
+          target={fileTarget}
+          alt={alt || reactNodeText(fallbackLabel) || link.name}
+          label={fallbackLabel}
+          saving={saving}
+          onSave={() => void save()}
+          context={context}
+        />
+      )
+    } else if (link.kind === 'html') {
+      content = <LocalAgentHtmlPreview link={link} label={fallbackLabel} context={context}/>
+    } else {
+      content = (
+        <a
+          href={target}
+          aria-busy={saving}
+          onClick={(event) => {
+            event.preventDefault()
+            void save()
+          }}
+        >
+          {saving ? '正在保存…' : fallbackLabel}
+        </a>
+      )
+    }
+  } else if (resolved.status === 'error') {
+    content = <LocalAgentFileFallbackLink target={target} label={fallbackLabel} saving={saving} onSave={() => void save()}/>
+  } else if (!visible) {
+    content = <span className="agent-local-file-placeholder text-snap-muted" data-testid="agent-local-file-placeholder">{fallbackLabel}</span>
+  } else {
+    const loadingText = mode === 'image' ? '正在加载图片…' : '正在加载文件…'
+    content = <span className="agent-local-file-placeholder text-snap-muted" data-testid="agent-local-file-loading">{loadingText}</span>
+  }
+  if (mode === 'image') {
+    return <span ref={setElement} className={wrapperClass} data-agent-local-file={target}>{content}</span>
+  }
+  return <span ref={setElement} className={wrapperClass} data-agent-local-file={target}>{content}</span>
+}
+
+function MarkdownLink({href, children}: {href?: string; children?: ReactNode}) {
+  if (!href) {
+    return <span>{children}</span>
+  }
+  if (isLocalAgentFileTarget(href)) {
+    return <LocalAgentFileEntry target={href} label={children} mode="link"/>
+  }
+  return (
+    <a href={href} onClick={(event) => { event.preventDefault(); openExternalURL(href) }}>{children}</a>
+  )
+}
+
+function MarkdownImage({src, alt}: {src?: string; alt?: string}) {
+  if (!src) {
+    return null
+  }
+  if (isLocalAgentFileTarget(src)) {
+    return <LocalAgentFileEntry target={src} alt={alt ?? ''} mode="image"/>
+  }
+  return <img src={src} alt={alt ?? ''} loading="lazy" className="max-w-full rounded-snap"/>
+}
+
 const markdownComponents: Components = {
-  a: ({href, children}) => (
-    <a href={href} onClick={(event) => { event.preventDefault(); if (href) openExternalURL(href) }}>{children}</a>
-  ),
+  a: MarkdownLink,
+  img: MarkdownImage,
   pre: ({children}) => <CodeBlock>{children}</CodeBlock>,
   table: ({children}) => <div className="agent-table-wrap"><table>{children}</table></div>,
 }
 
 // 文本未变化时跳过 Markdown 解析，长对话中只有正在流式输出的那一条会重新解析。
-const Markdown = memo(function Markdown({text}: {text: string}) {
+const Markdown = memo(function Markdown({text, streaming = false}: {text: string; streaming?: boolean}) {
+  const parentContext = useContext(AgentFileMarkdownContext)
+  const context = useMemo(() => ({...parentContext, streaming}), [parentContext, streaming])
   return (
-    <div className="agent-markdown">
-      <ReactMarkdown remarkPlugins={markdownRemarkPlugins} components={markdownComponents}>
-        {text}
-      </ReactMarkdown>
-    </div>
+    <AgentFileMarkdownContext.Provider value={context}>
+      <div className="agent-markdown">
+        <ReactMarkdown remarkPlugins={markdownRemarkPlugins} components={markdownComponents} urlTransform={agentFileMarkdownUrlTransform}>
+          {text}
+        </ReactMarkdown>
+      </div>
+    </AgentFileMarkdownContext.Provider>
   )
 })
 
@@ -2967,7 +4500,7 @@ function StreamingMarkdown({text, streaming}: {text: string; streaming: boolean}
     return () => window.clearTimeout(timer)
   }, [streaming])
 
-  return <Markdown text={streaming ? displayText : text}/>
+  return <Markdown text={streaming ? displayText : text} streaming={streaming}/>
 }
 
 function CodeBlock({children}: {children: ReactNode}) {
@@ -3013,10 +4546,10 @@ function slashQuery(value: string): string | undefined {
 
 /** 判断斜杠命令是否由聊天窗口自己处理，而不是作为消息发给代理。 */
 function isAppLevelCommand(agent: AgentSessionRecord['agent'], name: string): boolean {
-  if (name === 'resume' || name === 'clear' || name === 'fork' || name === 'btw') {
+  if (name === 'resume' || name === 'clear' || name === 'fork' || name === 'btw' || name === 'compact') {
     return true
   }
-  return agent === 'codex' && (name === 'new' || name === 'compact' || name === 'stop')
+  return agent === 'codex' && (name === 'new' || name === 'stop' || name === 'review' || name === 'rename' || name === 'archive' || name === 'delete' || name === 'goal')
 }
 
 function sessionStatusLabel(session: AgentSessionRecord): string {
@@ -3042,6 +4575,16 @@ function decisionLabel(decision: string): string {
       return '拒绝并继续'
     case 'deny-interrupt':
       return '拒绝并中断'
+    case 'allow-execpolicy':
+      return '以后允许同类命令'
+    case 'allow-network':
+      return '允许该主机'
+    case 'plan-approve-auto':
+      return '批准并自动接受编辑'
+    case 'plan-approve-manual':
+      return '批准并逐项审批'
+    case 'plan-continue':
+      return '继续规划'
     default:
       return decision
   }
@@ -3122,8 +4665,386 @@ function agentLabel(agent: AgentSessionRecord['agent']): string {
   return agent === 'codex' ? 'Codex' : 'Claude'
 }
 
+function formatToolDuration(ms: number): string {
+  if (ms < 1000) {
+    return `${Math.round(ms)}ms`
+  }
+  return `${Math.round(ms / 100) / 10}s`
+}
+
+function taskStatusLabel(status?: string): string {
+  switch (status) {
+    case 'pending':
+      return '等待中'
+    case 'running':
+      return '运行中'
+    case 'stopping':
+      return '停止中'
+    case 'completed':
+      return '已完成'
+    case 'failed':
+      return '失败'
+    case 'stopped':
+      return '已停止'
+    default:
+      return status || '运行中'
+  }
+}
+
+function taskStatusSymbol(status?: string): string {
+  switch (status) {
+    case 'completed':
+      return '✓'
+    case 'failed':
+      return '✕'
+    case 'stopped':
+      return '■'
+    case 'stopping':
+      return '…'
+    case 'pending':
+      return '○'
+    default:
+      return '◐'
+  }
+}
+
+function AgentTaskPanel({tasks, displayStyle, stoppingIDs, onStop}: {
+  tasks: AgentTaskEntry[]
+  displayStyle: AgentChatDisplayStyle
+  stoppingIDs: Record<string, boolean>
+  onStop(backgroundTaskID: string): void
+}) {
+  const [collapsed, setCollapsed] = useState(false)
+  if (tasks.length === 0) {
+    return null
+  }
+  const running = tasks.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping').length
+  const completed = tasks.filter((task) => task.status === 'completed').length
+  return (
+    <div
+      className={cn(
+        'agent-task-panel shrink-0 px-3 py-2 text-sm',
+        displayStyle === 'compact' ? 'border-t border-snap-outline/60' : 'border-t-2 border-snap-outline bg-snap-surface',
+      )}
+      data-testid="agent-task-panel"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? '展开后台任务' : '折叠后台任务'}
+          data-testid="agent-task-toggle"
+          onClick={() => setCollapsed((current) => !current)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          {collapsed ? <ChevronRight className="h-4 w-4 shrink-0"/> : <ChevronDown className="h-4 w-4 shrink-0"/>}
+          <span className="shrink-0 font-display text-xs font-extrabold uppercase tracking-wide text-snap-muted">后台任务</span>
+          <span className="shrink-0 text-xs font-bold text-snap-ink" data-testid="agent-task-running-count">运行中 {running}</span>
+          <span className="shrink-0 text-xs text-snap-muted" data-testid="agent-task-completed-count">完成 {completed}</span>
+        </button>
+      </div>
+      {!collapsed && (
+        <div className="mt-2 grid max-h-56 min-w-0 gap-2 overflow-y-auto">
+          {tasks.map((task) => {
+            const stopping = stoppingIDs[task.id] || task.status === 'stopping'
+            const stoppable = task.stoppable && (task.status === 'running' || task.status === 'pending' || task.status === 'stopping')
+            const progress = [
+              task.tokens !== undefined ? `${formatUsageTokens(task.tokens)} tokens` : '',
+              task.toolUses !== undefined ? `${task.toolUses} 个工具` : '',
+              task.lastToolName ? `最近：${task.lastToolName}` : '',
+            ].filter(Boolean).join(' · ')
+            const duration = task.durationMs !== undefined ? formatCompactDuration(task.durationMs) : ''
+            return (
+              <div
+                key={task.id}
+                className={cn('grid min-w-0 gap-1 rounded-snap border px-2 py-1.5 text-xs', displayStyle === 'compact' ? 'border-snap-outline/40' : 'border-snap-outline/70')}
+                data-testid={`agent-task-${task.id}`}
+                data-status={task.status}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span aria-hidden className={cn('shrink-0', task.status === 'failed' ? 'text-snap-error' : task.status === 'running' || task.status === 'stopping' ? 'text-snap-amber' : 'text-snap-muted')}>
+                    {taskStatusSymbol(task.status)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-bold text-snap-ink" title={task.description}>{task.description || task.id}</span>
+                  {task.subagentType && <span className="shrink-0 rounded bg-snap-surface-2 px-1 text-[10px] font-bold text-snap-muted">{task.subagentType}</span>}
+                  <span className={cn('shrink-0', task.status === 'failed' ? 'text-snap-error' : task.status === 'running' || task.status === 'stopping' ? 'text-snap-amber' : 'text-snap-muted')}>
+                    {taskStatusLabel(task.status)}
+                  </span>
+                  {duration && <span className="shrink-0 tabular-nums text-snap-muted">{duration}</span>}
+                  {stoppable && (
+                    <button
+                      type="button"
+                      data-testid={`agent-task-stop-${task.id}`}
+                      disabled={stopping}
+                      onClick={() => onStop(task.id)}
+                      className="shrink-0 rounded border border-snap-outline px-1.5 py-0.5 text-[11px] font-bold text-snap-ink disabled:opacity-50"
+                    >
+                      {stopping ? '停止中…' : '停止'}
+                    </button>
+                  )}
+                </div>
+                {progress && <span className="min-w-0 break-words text-snap-muted">{progress}</span>}
+                {(task.error || task.summary) && (
+                  <span className={cn('min-w-0 break-words', task.error ? 'text-snap-error' : 'text-snap-muted')}>{task.error || task.summary}</span>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function AgentPlanPanel({plan, displayStyle}: {plan: AgentPlan; displayStyle: AgentChatDisplayStyle}) {
+  const [collapsed, setCollapsed] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const steps = plan.steps ?? []
+  const explanation = plan.explanation?.trim() ?? ''
+  const text = plan.text?.trim() ?? ''
+  const completed = steps.filter((step) => step.status === 'completed').length
+  if (steps.length === 0 && !explanation && !plan.text) {
+    return null
+  }
+  return (
+    <div
+      className={cn(
+        'agent-plan-panel shrink-0 px-3 py-2 text-sm',
+        displayStyle === 'compact' ? 'border-t border-snap-outline/60' : 'border-t-2 border-snap-outline bg-snap-surface',
+      )}
+      data-testid="agent-plan-panel"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? '展开计划' : '折叠计划'}
+          data-testid="agent-plan-toggle"
+          onClick={() => setCollapsed((current) => !current)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          {collapsed ? <ChevronRight className="h-4 w-4 shrink-0"/> : <ChevronDown className="h-4 w-4 shrink-0"/>}
+          <span className="shrink-0 font-display text-xs font-extrabold uppercase tracking-wide text-snap-muted">计划</span>
+          {steps.length > 0 && <span className="shrink-0 text-xs font-bold text-snap-ink" data-testid="agent-plan-progress">{completed}/{steps.length}</span>}
+          {plan.draft && <span className="shrink-0 text-xs text-snap-muted">生成中</span>}
+        </button>
+      </div>
+      {!collapsed && (
+        <div className="mt-2 grid max-h-48 min-w-0 gap-1 overflow-y-auto">
+          {explanation && <p className="whitespace-pre-wrap break-words text-xs text-snap-muted">{explanation}</p>}
+          {steps.map((step) => (
+            <div
+              key={step.id}
+              className="flex min-w-0 items-start gap-2 text-xs"
+              data-testid={`agent-plan-step-${step.id}`}
+              data-status={step.status}
+            >
+              <span aria-hidden className={cn('mt-0.5 shrink-0 leading-none', step.status === 'completed' ? 'text-snap-cobalt' : step.status === 'in_progress' ? 'text-snap-amber' : 'text-snap-muted')}>
+                {step.status === 'completed' ? '✓' : step.status === 'in_progress' ? '◐' : '○'}
+              </span>
+              <span className={cn('min-w-0 break-words', step.status === 'completed' ? 'text-snap-muted line-through' : 'text-snap-ink')}>{step.text}</span>
+            </div>
+          ))}
+          {plan.text && (
+            <div data-testid="agent-plan-text" className="grid gap-1">
+              {steps.length > 0 ? (
+                <>
+                  <button type="button" className="w-fit text-xs font-bold text-snap-cobalt underline" onClick={() => setDetailsOpen((current) => !current)}>
+                    {detailsOpen ? '收起计划正文' : '展开计划正文'}
+                  </button>
+                  {detailsOpen && <div className="whitespace-pre-wrap break-words text-xs text-snap-ink">{text || plan.text}</div>}
+                </>
+              ) : (
+                <div className="whitespace-pre-wrap break-words text-xs text-snap-ink">{plan.text}</div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function usageContextPercentage(usage?: AgentUsage): number | undefined {
+  if (!usage) {
+    return undefined
+  }
+  if (typeof usage.contextPercentage === 'number' && Number.isFinite(usage.contextPercentage)) {
+    return usage.contextPercentage
+  }
+  if (typeof usage.contextUsed === 'number' && typeof usage.contextMax === 'number' && usage.contextMax > 0) {
+    return usage.contextUsed / usage.contextMax * 100
+  }
+  return undefined
+}
+
+function formatUsageTokens(value?: number): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return ''
+  }
+  if (Math.abs(value) >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  }
+  if (Math.abs(value) >= 10_000) {
+    return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  }
+  return String(Math.round(value))
+}
+
+function formatUsagePercent(value: number): string {
+  const rounded = Math.round(value * 10) / 10
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`
+}
+
+function formatUsageReset(value?: number): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return ''
+  }
+  const milliseconds = value > 1e12 ? value : value * 1000
+  const date = new Date(milliseconds)
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
+  return date.toLocaleString()
+}
+
+function usageLimitScopeLabel(limit: AgentRateLimit): string {
+  const name = limit.name?.trim()
+  if (name) {
+    return name
+  }
+  if (limit.scope === 'primary') {
+    return '主窗口'
+  }
+  if (limit.scope === 'secondary') {
+    return '次窗口'
+  }
+  if (limit.kind === 'claude') {
+    return 'Claude 用量'
+  }
+  if (limit.kind === 'codex') {
+    return 'Codex 限额'
+  }
+  return '限额'
+}
+
+function usageButtonLabel(usage: AgentUsage, percentage?: number): string {
+  if (percentage !== undefined) {
+    return `上下文 ${formatUsagePercent(percentage)}`
+  }
+  if (usage.contextUsed !== undefined) {
+    return '上下文'
+  }
+  return '用量'
+}
+
+function AgentUsagePanel({session, usage, refreshing, onRefresh}: {session: AgentSessionRecord; usage: AgentUsage; refreshing: boolean; onRefresh(): void}) {
+  const percentage = usageContextPercentage(usage)
+  const categories = [...(usage.categories ?? [])]
+    .filter((entry) => entry.name)
+    .sort((left, right) => right.tokens - left.tokens)
+    .slice(0, 6)
+  const last = usage.last
+  const total = usage.total
+  const limits = usage.limits ?? []
+  const canRefresh = session.agent === 'claude'
+  const refreshDisabled = session.state !== 'idle' || session.readOnly || refreshing
+  const totalTokens = total?.totalTokens ?? (total && (total.inputTokens !== undefined || total.outputTokens !== undefined)
+    ? (total.inputTokens ?? 0) + (total.outputTokens ?? 0)
+    : undefined)
+  return (
+    <div className="grid gap-3" data-testid="agent-usage-panel">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-display text-sm font-bold text-snap-ink">上下文与用量</span>
+        {canRefresh && (
+          <SnapButton variant="secondary" size="sm" disabled={refreshDisabled} onClick={onRefresh} data-testid="agent-usage-refresh">
+            {refreshing ? '刷新中…' : '刷新'}
+          </SnapButton>
+        )}
+      </div>
+      {canRefresh && session.state !== 'idle' && (
+        <p className="text-xs text-snap-muted" data-testid="agent-usage-refresh-hint">会话执行中，暂不能刷新</p>
+      )}
+      {(percentage !== undefined || usage.contextUsed !== undefined) && (
+        <div className="grid gap-1" data-testid="agent-usage-context">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-snap-ink">上下文</span>
+            <span className="text-snap-muted">
+              {usage.contextUsed !== undefined && usage.contextMax !== undefined
+                ? `${formatUsageTokens(usage.contextUsed)} / ${formatUsageTokens(usage.contextMax)}`
+                : formatUsageTokens(usage.contextUsed)}
+              {percentage !== undefined ? ` · ${formatUsagePercent(percentage)}` : ''}
+            </span>
+          </div>
+          {percentage !== undefined && (
+            <div className="h-2 w-full overflow-hidden rounded-full bg-snap-surface-2">
+              <div className="h-full rounded-full bg-snap-cobalt" style={{width: `${Math.min(100, Math.max(0, percentage))}%`}}/>
+            </div>
+          )}
+        </div>
+      )}
+      {categories.length > 0 && (
+        <div className="grid gap-1 text-xs" data-testid="agent-usage-categories">
+          <span className="font-bold text-snap-ink">上下文分类</span>
+          {categories.map((category) => (
+            <div key={category.name} className="flex items-center justify-between gap-2">
+              <span className="min-w-0 truncate text-snap-muted">{category.name}</span>
+              <span className="shrink-0 tabular-nums text-snap-ink">{formatUsageTokens(category.tokens)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {last && (last.inputTokens !== undefined || last.outputTokens !== undefined || last.cachedInputTokens !== undefined || last.cacheCreationInputTokens !== undefined) && (
+        <div className="grid gap-1 text-xs" data-testid="agent-usage-last">
+          <span className="font-bold text-snap-ink">最近一轮</span>
+          {last.inputTokens !== undefined && <div className="flex justify-between gap-2"><span className="text-snap-muted">输入</span><span>{formatUsageTokens(last.inputTokens)}</span></div>}
+          {last.outputTokens !== undefined && <div className="flex justify-between gap-2"><span className="text-snap-muted">输出</span><span>{formatUsageTokens(last.outputTokens)}</span></div>}
+          {(last.cachedInputTokens !== undefined || last.cacheCreationInputTokens !== undefined) && (
+            <div className="flex justify-between gap-2"><span className="text-snap-muted">缓存</span><span>{formatUsageTokens((last.cachedInputTokens ?? 0) + (last.cacheCreationInputTokens ?? 0))}</span></div>
+          )}
+        </div>
+      )}
+      {(totalTokens !== undefined || usage.costUsd !== undefined || usage.turns !== undefined || usage.durationMs !== undefined) && (
+        <div className="grid gap-1 text-xs" data-testid="agent-usage-total">
+          <span className="font-bold text-snap-ink">会话累计</span>
+          {totalTokens !== undefined && <div className="flex justify-between gap-2"><span className="text-snap-muted">Token</span><span>{formatUsageTokens(totalTokens)}</span></div>}
+          {usage.costUsd !== undefined && <div className="flex justify-between gap-2"><span className="text-snap-muted">估算费用</span><span>${usage.costUsd.toFixed(4)}</span></div>}
+          {(usage.turns !== undefined || usage.durationMs !== undefined) && (
+            <div className="flex justify-between gap-2">
+              <span className="text-snap-muted">轮次 / 耗时</span>
+              <span>{[usage.turns !== undefined ? `${usage.turns} 轮` : '', usage.durationMs !== undefined ? formatCompactDuration(usage.durationMs) : ''].filter(Boolean).join(' · ')}</span>
+            </div>
+          )}
+        </div>
+      )}
+      {limits.length > 0 && (
+        <div className="grid gap-1 text-xs" data-testid="agent-usage-limits">
+          <span className="font-bold text-snap-ink">限额</span>
+          {limits.map((limit, index) => {
+            const reset = formatUsageReset(limit.resetsAt)
+            return (
+              <div key={`${limit.kind ?? ''}-${limit.scope ?? ''}-${limit.name ?? ''}-${index}`} className="grid gap-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-snap-muted">{usageLimitScopeLabel(limit)}</span>
+                  <span className={cn('shrink-0 tabular-nums', limit.status === 'reached' ? 'text-snap-error' : 'text-snap-ink')}>
+                    {limit.usedPercent !== undefined ? formatUsagePercent(limit.usedPercent) : limit.status === 'reached' ? '已用尽' : ''}
+                  </span>
+                </div>
+                {reset && <span className="text-[11px] text-snap-muted">重置时间：{reset}</span>}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function workingActivity(session: AgentSessionRecord, chat: AgentChatState): string {  if (session.state === 'starting') {
     return '正在启动代理…'
+  }
+  if (chat.compacting) {
+    return '正在压缩上下文…'
   }
   const runningTool = [...chat.items].reverse().find((item) => item.kind === 'tool' && item.status === 'running')
   if (runningTool) {

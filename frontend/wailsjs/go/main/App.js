@@ -14,6 +14,10 @@ export function AnswerAgentQuestion(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['AnswerAgentQuestion'](arg1, arg2, arg3, arg4);
 }
 
+export function ArchiveAgentChat(arg1, arg2) {
+  return window['go']['main']['App']['ArchiveAgentChat'](arg1, arg2);
+}
+
 export function AskAgentSideQuestion(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['AskAgentSideQuestion'](arg1, arg2, arg3, arg4);
 }
@@ -24,6 +28,10 @@ export function BeginRemoteAccessTOTPBinding() {
 
 export function CheckAgentAttachmentPaths(arg1) {
   return window['go']['main']['App']['CheckAgentAttachmentPaths'](arg1);
+}
+
+export function ClearAgentChatGoal(arg1, arg2) {
+  return window['go']['main']['App']['ClearAgentChatGoal'](arg1, arg2);
 }
 
 export function ClearSelectedTerminal() {
@@ -46,8 +54,8 @@ export function CommitTaskGitRepository(arg1, arg2, arg3) {
   return window['go']['main']['App']['CommitTaskGitRepository'](arg1, arg2, arg3);
 }
 
-export function CompactAgentChat(arg1, arg2) {
-  return window['go']['main']['App']['CompactAgentChat'](arg1, arg2);
+export function CompactAgentChat(arg1, arg2, arg3) {
+  return window['go']['main']['App']['CompactAgentChat'](arg1, arg2, arg3);
 }
 
 export function ConfirmRemoteAccessTOTPBinding(arg1) {
@@ -88,6 +96,10 @@ export function CreateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(arg1, ar
 
 export function CreateTerminal(arg1, arg2, arg3) {
   return window['go']['main']['App']['CreateTerminal'](arg1, arg2, arg3);
+}
+
+export function DeleteAgentChat(arg1, arg2) {
+  return window['go']['main']['App']['DeleteAgentChat'](arg1, arg2);
 }
 
 export function DeleteExtraInfo(arg1) {
@@ -278,8 +290,20 @@ export function ReadAgentSessionHistory(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['ReadAgentSessionHistory'](arg1, arg2, arg3, arg4);
 }
 
+export function RefreshAgentChatMCP(arg1, arg2) {
+  return window['go']['main']['App']['RefreshAgentChatMCP'](arg1, arg2);
+}
+
+export function RefreshAgentChatSkills(arg1, arg2) {
+  return window['go']['main']['App']['RefreshAgentChatSkills'](arg1, arg2);
+}
+
 export function RemoveAgentAttachment(arg1, arg2, arg3) {
   return window['go']['main']['App']['RemoveAgentAttachment'](arg1, arg2, arg3);
+}
+
+export function RenameAgentChat(arg1, arg2, arg3) {
+  return window['go']['main']['App']['RenameAgentChat'](arg1, arg2, arg3);
 }
 
 export function ReorderQuickInputs(arg1) {
@@ -302,8 +326,16 @@ export function ResizeTerminal(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['ResizeTerminal'](arg1, arg2, arg3, arg4);
 }
 
+export function ResolveAgentFileLink(arg1, arg2) {
+  return window['go']['main']['App']['ResolveAgentFileLink'](arg1, arg2);
+}
+
 export function RespondAgentApproval(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['RespondAgentApproval'](arg1, arg2, arg3, arg4);
+}
+
+export function RespondAgentChatElicitation(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['RespondAgentChatElicitation'](arg1, arg2, arg3, arg4, arg5);
 }
 
 export function RespondPrivilegeRequest(arg1, arg2, arg3) {
@@ -326,8 +358,16 @@ export function RevokeRemoteAccessDevice(arg1) {
   return window['go']['main']['App']['RevokeRemoteAccessDevice'](arg1);
 }
 
+export function RewindAgentChatFiles(arg1, arg2, arg3) {
+  return window['go']['main']['App']['RewindAgentChatFiles'](arg1, arg2, arg3);
+}
+
 export function RunTaskCommand(arg1, arg2, arg3) {
   return window['go']['main']['App']['RunTaskCommand'](arg1, arg2, arg3);
+}
+
+export function SaveAgentFile(arg1, arg2) {
+  return window['go']['main']['App']['SaveAgentFile'](arg1, arg2);
 }
 
 export function SaveDefaultLifecyclePreset(arg1) {
@@ -390,6 +430,10 @@ export function SendAgentMessage(arg1, arg2, arg3) {
   return window['go']['main']['App']['SendAgentMessage'](arg1, arg2, arg3);
 }
 
+export function SetAgentChatGoal(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SetAgentChatGoal'](arg1, arg2, arg3);
+}
+
 export function SetAgentEffort(arg1, arg2, arg3) {
   return window['go']['main']['App']['SetAgentEffort'](arg1, arg2, arg3);
 }
@@ -414,6 +458,10 @@ export function StartAgentChat(arg1, arg2, arg3) {
   return window['go']['main']['App']['StartAgentChat'](arg1, arg2, arg3);
 }
 
+export function StartAgentChatReview(arg1, arg2, arg3) {
+  return window['go']['main']['App']['StartAgentChatReview'](arg1, arg2, arg3);
+}
+
 export function StartTask(arg1) {
   return window['go']['main']['App']['StartTask'](arg1);
 }
@@ -424,6 +472,10 @@ export function StartUpdateDownload() {
 
 export function SteerAgentMessage(arg1, arg2, arg3) {
   return window['go']['main']['App']['SteerAgentMessage'](arg1, arg2, arg3);
+}
+
+export function StopAgentChatBackgroundTask(arg1, arg2, arg3) {
+  return window['go']['main']['App']['StopAgentChatBackgroundTask'](arg1, arg2, arg3);
 }
 
 export function StoreAgentChatBackground(arg1) {

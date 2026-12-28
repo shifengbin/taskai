@@ -60,6 +60,8 @@ import {
 	appendUserMessage,
 	applyAgentEvent,
 	applyAgentReplay,
+	replayAgentSessionState,
+	replayAgentTasks,
 	applyAgentSessionEventToSessions,
 	createAgentChatState,
 	createAgentSessionRecord,
@@ -71,10 +73,13 @@ import {
 	type AgentChatItem,
 	type AgentChatState,
 	type AgentAttachment,
+	type AgentFileRewindResult,
 	type AgentHistoryPage,
 	type AgentHistorySummary,
 	type AgentInputPart,
+	type AgentMCPServer,
 	type AgentQuestionAnswer,
+	type AgentReviewTarget,
 	type AgentSessionRecord,
 	type AgentSideQuestionEntry,
 	type AgentSideQuestionHistory,
@@ -1564,7 +1569,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       const page = await api.truncateAgentChat(session.taskId, session.id, messageID)
       setAgentChatStates((current) => ({
         ...current,
-        [session.id]: {...createAgentChatState(), items: page.items ?? []},
+        [session.id]: {...createAgentChatState(), items: page.items ?? [], plan: page.plan},
       }))
       setAgentHistoryPages((current) => ({
         ...current,
@@ -1761,7 +1766,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     try {
       await api.setAgentPermissionMode(session.taskId, session.id, mode)
     } catch (error) {
-      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, mode: previous} : item))
+      setAgentSessions((current) => current.map((item) => item.id === session.id && item.mode === mode ? {...item, mode: previous} : item))
       showError(error, setMessage)
     }
   }
@@ -1914,27 +1919,34 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     let historyItems: AgentChatItem[] = []
     let historyCursor = ''
     let historyHasMore = false
+    let historyPlan: AgentChatState['plan']
     if (snapshot.info.sessionRef) {
       try {
         const page = await api.readAgentSessionHistory(entry.taskId, snapshot.info.agent, snapshot.info.sessionRef)
         historyItems = page.items ?? []
         historyCursor = page.nextCursor ?? ''
         historyHasMore = Boolean(page.hasMore)
+        historyPlan = page.plan
       } catch {
         // 历史记录不可用时仍使用当前回合回放。
       }
     }
-    const chatState = applyAgentReplay(historyItems, snapshot.events ?? [])
+    const replayed = applyAgentReplay(historyItems, snapshot.events ?? [])
+    const chatState: AgentChatState = replayed.plan ? replayed : {...replayed, plan: historyPlan}
     const hasPending = chatState.pendingApprovals.length > 0
     const status: AgentSessionRecord['status'] = snapshot.info.state === 'exited'
       ? 'error'
       : snapshot.info.state === 'working'
         ? (hasPending ? 'question' : 'working')
         : (hasPending ? 'question' : 'idle')
+    const sessionExtras = replayAgentSessionState(snapshot.events ?? [])
     const record: AgentSessionRecord = {
       ...createAgentSessionRecord(snapshot.info),
       title: snapshot.info.title?.trim() || entry.name || '',
       status,
+      tasks: replayAgentTasks(snapshot.events ?? []),
+      mcpServers: sessionExtras.mcpServers,
+      goal: sessionExtras.goal,
     }
     agentSnapshotSeqRef.current.set(entry.sessionId, snapshot.seq)
     setAgentSessions((current) => [...current.filter((session) => session.id !== record.id), record])
@@ -2159,7 +2171,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
           )) ? current : [...current, record])
           setAgentChatStates((current) => ({
             ...current,
-            [record.id]: {...(current[record.id] ?? createAgentChatState()), items: page.items},
+            [record.id]: {...(current[record.id] ?? createAgentChatState()), items: page.items, plan: page.plan},
           }))
           setAgentHistoryPages((current) => ({
             ...current,
@@ -2230,7 +2242,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       ])
       setAgentChatStates((current) => ({
         ...current,
-        [record.id]: {...createAgentChatState(), items: page.items},
+        [record.id]: {...createAgentChatState(), items: page.items, plan: page.plan},
       }))
       setAgentHistoryPages((current) => ({
         ...current,
@@ -2257,7 +2269,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
       setAgentSessions((current) => current.some((session) => session.id === record.id) ? current : [...current, record])
       setAgentChatStates((current) => ({
         ...current,
-        [record.id]: {...createAgentChatState(), items: page.items},
+        [record.id]: {...createAgentChatState(), items: page.items, plan: page.plan},
       }))
       setAgentHistoryPages((current) => ({
         ...current,
@@ -2397,9 +2409,120 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
     }
   }
 
-  const compactAgentChat = async (session: AgentSessionRecord) => {
+  const compactAgentChat = async (session: AgentSessionRecord, instruction = '') => {
     try {
-      await api.compactAgentChat(session.taskId, session.id)
+      await api.compactAgentChat(session.taskId, session.id, instruction)
+    } catch (error) {
+      showError(error, setMessage)
+    }
+  }
+
+  /** 还原 Claude 文件改动；失败时向确认对话框抛出可读错误并中止截断。 */
+  const rewindAgentFiles = async (session: AgentSessionRecord, messageID: string): Promise<AgentFileRewindResult> => {
+    try {
+      return await api.rewindAgentChatFiles(session.taskId, session.id, messageID)
+    } catch (error) {
+      showError(error, setMessage)
+      throw error
+    }
+  }
+
+  /** 刷新 MCP 服务状态；失败时由 MCP 面板保留旧数据并显示错误。 */
+  const refreshAgentMCP = async (session: AgentSessionRecord): Promise<AgentMCPServer[]> => {
+    const servers = await api.refreshAgentChatMCP(session.taskId, session.id)
+    setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, mcpServers: servers} : item))
+    return servers
+  }
+
+  const respondAgentElicitation = async (session: AgentSessionRecord, requestID: string, action: string, content?: Record<string, unknown>): Promise<boolean> => {
+    try {
+      await api.respondAgentChatElicitation(session.taskId, session.id, requestID, action, content)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  const startAgentReview = async (session: AgentSessionRecord, target: AgentReviewTarget): Promise<boolean> => {
+    try {
+      await api.startAgentChatReview(session.taskId, session.id, target)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  const renameAgentChatThread = async (session: AgentSessionRecord, name: string): Promise<boolean> => {
+    const trimmed = name.trim()
+    if (!trimmed) {
+      return false
+    }
+    try {
+      await api.renameAgentChat(session.taskId, session.id, trimmed)
+      setAgentSessions((current) => current.map((item) => item.id === session.id ? {...item, title: trimmed} : item))
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  /** 归档/删除成功后从本地会话列表与历史记录中移除会话。 */
+  const detachArchivedAgentSession = (session: AgentSessionRecord) => {
+    removeAgentSession(session, false)
+    if (session.sessionRef) {
+      removeAgentHistory(session.taskId, session.agent, session.sessionRef)
+      setAgentHistories((current) => current.filter((history) => !(history.taskId === session.taskId && history.agent === session.agent && history.sessionRef === session.sessionRef)))
+    }
+  }
+
+  const archiveAgentChat = async (session: AgentSessionRecord): Promise<boolean> => {
+    try {
+      await api.archiveAgentChat(session.taskId, session.id)
+      detachArchivedAgentSession(session)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  const deleteAgentChat = async (session: AgentSessionRecord): Promise<boolean> => {
+    try {
+      await api.deleteAgentChat(session.taskId, session.id)
+      detachArchivedAgentSession(session)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  const setAgentChatGoal = async (session: AgentSessionRecord, objective: string): Promise<boolean> => {
+    try {
+      await api.setAgentChatGoal(session.taskId, session.id, objective)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  const clearAgentChatGoal = async (session: AgentSessionRecord): Promise<boolean> => {
+    try {
+      await api.clearAgentChatGoal(session.taskId, session.id)
+      return true
+    } catch (error) {
+      showError(error, setMessage)
+      return false
+    }
+  }
+
+  const stopAgentChatBackgroundTask = async (session: AgentSessionRecord, backgroundTaskID: string) => {
+    try {
+      await api.stopAgentChatBackgroundTask(session.taskId, session.id, backgroundTaskID)
     } catch (error) {
       showError(error, setMessage)
     }
@@ -3009,7 +3132,17 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     onAddAttachmentPaths={(paths) => addAgentAttachmentPaths(session, paths)}
                     onAddAttachmentData={(name, mediaType, data) => addAgentAttachmentData(session, name, mediaType, data)}
                     onRemoveAttachment={(attachmentID) => void removeAgentAttachment(session, attachmentID)}
-                    onCompact={() => void compactAgentChat(session)}
+                    onCompact={(instruction) => void compactAgentChat(session, instruction)}
+                    onRewindFiles={(messageID) => rewindAgentFiles(session, messageID)}
+                    onRefreshMCP={() => refreshAgentMCP(session)}
+                    onRespondElicitation={(requestID, action, content) => respondAgentElicitation(session, requestID, action, content)}
+                    onStartReview={(target) => startAgentReview(session, target)}
+                    onRenameChat={(name) => renameAgentChatThread(session, name)}
+                    onArchiveChat={() => archiveAgentChat(session)}
+                    onDeleteChat={() => deleteAgentChat(session)}
+                    onSetGoal={(objective) => setAgentChatGoal(session, objective)}
+                    onClearGoal={() => clearAgentChatGoal(session)}
+                    onStopTask={(backgroundTaskID) => stopAgentChatBackgroundTask(session, backgroundTaskID)}
                     notes={active ? selectedAgentNotes : EMPTY_TERMINAL_NOTES}
                     noteTemplate={settings?.terminalNoteTemplate ?? defaultTerminalNoteTemplate}
                     clearNotesAfterAction={active && noteKey ? terminalNoteClearAfterActionForSession(terminalNoteClearPreferences, noteKey) : true}

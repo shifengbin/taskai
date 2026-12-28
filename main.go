@@ -49,7 +49,7 @@ func applicationOptions(app *App, dataDirectory string) *options.App {
 		Height: 768,
 		AssetServer: &assetserver.Options{
 			Assets:  assets,
-			Handler: desktopapi.NewAgentChatBackgroundHandler(dataDirectory),
+			Handler: desktopapi.NewAgentAssetHandler(app.App, dataDirectory),
 		},
 		BackgroundColour: &options.RGBA{R: 248, G: 250, B: 252, A: 1},
 		SingleInstanceLock: &options.SingleInstanceLock{

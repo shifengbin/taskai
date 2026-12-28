@@ -310,6 +310,20 @@ func rpcVoidClient4[A, B, C, D any](clientID string, fn func(string, A, B, C, D)
 	}
 }
 
+func rpcVoidClient5[A, B, C, D, E any](clientID string, fn func(string, A, B, C, D, E) error) rpcHandler {
+	return func(raw json.RawMessage) (any, error) {
+		var a A
+		var b B
+		var c C
+		var d D
+		var e E
+		if err := decodeRPCArgs(raw, &a, &b, &c, &d, &e); err != nil {
+			return nil, err
+		}
+		return nil, fn(clientID, a, b, c, d, e)
+	}
+}
+
 // invokeRemoteRPC 是远程服务的方法白名单调度入口。
 func (app *App) invokeRemoteRPC(_ context.Context, client remote.Client, method string, args json.RawMessage) (any, error) {
 	clientID := client.DeviceID
@@ -413,8 +427,20 @@ func (app *App) invokeRemoteRPC(_ context.Context, client remote.Client, method 
 		"ValidateAgentMessageAttachments": rpcVoidClient3(clientID, app.validateAgentMessageAttachmentsAs),
 		"AddAgentAttachmentData":          rpcClient5(clientID, app.addAgentAttachmentDataAs),
 		"RemoveAgentAttachment":           rpcVoidClient3(clientID, app.removeAgentAttachmentAs),
-		"CompactAgentChat":                rpcVoidClient2(clientID, app.compactAgentChatAs),
+		"CompactAgentChat":                rpcVoidClient3(clientID, app.compactAgentChatAs),
+		"StopAgentChatBackgroundTask":     rpcVoidClient3(clientID, app.stopAgentChatBackgroundTaskAs),
 		"GetAgentSessionSnapshot":         rpcClient2(clientID, app.getAgentSessionSnapshotAs),
+		"RewindAgentChatFiles":            rpcClient3(clientID, app.rewindAgentChatFilesAs),
+		"RefreshAgentChatMCP":             rpcClient2(clientID, app.refreshAgentChatMCPAs),
+		"RespondAgentChatElicitation":     rpcVoidClient5(clientID, app.respondAgentChatElicitationAs),
+		"StartAgentChatReview":            rpcVoidClient3(clientID, app.startAgentChatReviewAs),
+		"RenameAgentChat":                 rpcVoidClient3(clientID, app.renameAgentChatAs),
+		"ArchiveAgentChat":                rpcVoidClient2(clientID, app.archiveAgentChatAs),
+		"DeleteAgentChat":                 rpcVoidClient2(clientID, app.deleteAgentChatAs),
+		"SetAgentChatGoal":                rpcVoidClient3(clientID, app.setAgentChatGoalAs),
+		"ClearAgentChatGoal":              rpcVoidClient2(clientID, app.clearAgentChatGoalAs),
+		"RefreshAgentChatSkills":          rpcVoidClient2(clientID, app.refreshAgentChatSkillsAs),
+		"ResolveAgentFileLink":            rpc2(app.resolveAgentFileLinkRemote),
 		// 会话目录、所有权与服务器目录
 		"ListSessionCatalog":       rpcClient0(clientID, app.listSessionCatalogAs),
 		"TransferSessionOwnership": rpcVoidClient4(clientID, app.transferSessionOwnershipAs),

@@ -2,7 +2,9 @@ package com.taskai.remote.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.Base64
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -35,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -52,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,12 +94,23 @@ import androidx.compose.material3.TextButton
 import com.taskai.remote.model.AgentApproval
 import com.taskai.remote.model.AgentAttachment
 import com.taskai.remote.model.AgentChatItem
+import com.taskai.remote.model.AgentElicitationData
+import com.taskai.remote.model.AgentElicitationField
+import com.taskai.remote.model.AgentNoticeData
 import com.taskai.remote.model.AgentQuestion
 import com.taskai.remote.model.AgentQuestionAnswer
+import com.taskai.remote.model.AgentTaskEntry
+import com.taskai.remote.model.agentApprovalActions
+import com.taskai.remote.model.agentApprovalDetails
+import com.taskai.remote.model.agentDecisionLabel
+import com.taskai.remote.model.agentPermissionModeLabel
+import com.taskai.remote.model.agentPermissionModeOptions
+import com.taskai.remote.model.buildElicitationContent
 import com.taskai.remote.state.AgentSessionRecord
 import com.taskai.remote.state.QueuedAgentMessage
 import com.taskai.remote.state.TaskAIViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.ConcurrentHashMap
@@ -570,7 +585,7 @@ fun CompactUserBubble(
                     .combinedClickable(onClick = onToggleSelect, onLongClick = onLongPress)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                MarkdownText(item.text.orEmpty(), fillWidth = false)
+                MarkdownText(item.text.orEmpty(), fillWidth = false, streaming = item.streaming)
                 if (item.attachments.isNotEmpty()) {
                     CompactAttachmentList(item.attachments, palette, onOpenImage)
                 }
@@ -608,7 +623,7 @@ fun CompactAssistantBubble(item: AgentChatItem, palette: CompactPalette, onLongP
                 .combinedClickable(onClick = {}, onLongClick = onLongPress)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
-            MarkdownText(item.text.orEmpty(), fillWidth = false)
+            MarkdownText(item.text.orEmpty(), fillWidth = false, streaming = item.streaming)
             if (item.streaming) {
                 Text("▍", color = palette.accent, style = MaterialTheme.typography.bodySmall)
             }
@@ -983,6 +998,10 @@ fun CompactApprovalCard(
     palette: CompactPalette,
     onRespond: (String) -> Unit,
 ) {
+    val actions = agentApprovalActions(approval)
+    val details = agentApprovalDetails(approval)
+    val isPlan = approval.kind == "plan"
+    val planText = approval.plan?.trim().orEmpty()
     Surface(
         color = palette.bgSurface,
         border = BorderStroke(1.dp, palette.border),
@@ -994,9 +1013,44 @@ fun CompactApprovalCard(
             if (!approval.description.isNullOrBlank()) {
                 Text(approval.description, color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
             }
-            approval.input?.let { input ->
+            if (isPlan) {
+                if (planText.isNotEmpty()) {
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            MarkdownText(planText, fillWidth = false)
+                        }
+                    }
+                } else {
+                    Text("未提供计划正文，以下为原始输入。", color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                }
+            }
+            if (details.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .fillMaxWidth()
+                        .background(palette.insetBg, RoundedCornerShape(10.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    details.forEach { (label, text) ->
+                        Column {
+                            Text(label, color = palette.textMuted, fontSize = 11.sp)
+                            SelectionContainer { Text(text, color = palette.textSecondary, fontSize = 12.sp) }
+                        }
+                    }
+                }
+            }
+            if ((!isPlan || planText.isEmpty()) && approval.input != null) {
                 Text(
-                    input.toString(),
+                    approval.input.toString(),
                     color = palette.textSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
@@ -1013,9 +1067,9 @@ fun CompactApprovalCard(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                compactApprovalActions.forEach { action ->
-                    val primary = action.second == "allow-once"
-                    val danger = action.second.startsWith("deny")
+                actions.forEach { action ->
+                    val primary = action.primary
+                    val danger = action.danger
                     val background = when {
                         primary -> palette.accent
                         danger -> palette.dangerSoft
@@ -1031,33 +1085,192 @@ fun CompactApprovalCard(
                             .background(background, RoundedCornerShape(9.dp))
                             .border(1.dp, if (danger) palette.dangerBorder else if (primary) palette.accent else palette.borderStrong, RoundedCornerShape(9.dp))
                             .alpha(if (resolved != null) 0.5f else 1f)
-                            .clickable(enabled = resolved == null) { onRespond(action.second) }
+                            .clickable(enabled = resolved == null) { onRespond(action.value) }
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                     ) {
-                        Text(action.first, color = contentColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(action.label, color = contentColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
             if (resolved != null) {
-                Text("已处理：${compactDecisionLabel(resolved)}", color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                Text("已处理：${agentDecisionLabel(resolved)}", color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
             }
         }
     }
 }
 
-private val compactApprovalActions = listOf(
-    "允许一次" to "allow-once",
-    "本次会话始终允许" to "allow-session",
-    "拒绝并继续" to "deny",
-    "拒绝并中断" to "deny-interrupt",
-)
+@Composable
+fun CompactElicitationCard(
+    item: AgentChatItem,
+    elicitation: AgentElicitationData,
+    palette: CompactPalette,
+    onRespond: suspend (String, String, Map<String, Any?>?) -> Boolean,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val values = remember(elicitation.requestId) { mutableStateMapOf<String, Any?>() }
+    var error by remember(elicitation.requestId) { mutableStateOf<String?>(null) }
+    var submitting by remember(elicitation.requestId) { mutableStateOf(false) }
+    var localResolved by remember(elicitation.requestId) { mutableStateOf<String?>(null) }
+    val resolved = item.decision ?: localResolved
+    val fields = elicitation.schema?.fields.orEmpty()
 
-private fun compactDecisionLabel(decision: String): String = when (decision) {
-    "allow-once" -> "允许一次"
-    "allow-session" -> "本次会话始终允许"
-    "deny" -> "拒绝并继续"
-    "deny-interrupt" -> "拒绝并中断"
-    else -> decision
+    fun submit(action: String) {
+        if (submitting || !resolved.isNullOrEmpty()) return
+        error = null
+        var content: Map<String, Any?>? = null
+        if (action == "accept" && elicitation.mode == "form") {
+            val built = buildElicitationContent(fields, values.toMap())
+            if (built.second != null) {
+                error = built.second
+                return
+            }
+            content = built.first
+        }
+        submitting = true
+        scope.launch {
+            val ok = onRespond(elicitation.requestId, action, content)
+            submitting = false
+            if (ok) localResolved = action else error = "提交失败，请重试"
+        }
+    }
+
+    Surface(
+        color = palette.bgSurface,
+        border = BorderStroke(1.dp, palette.border),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("MCP 授权请求", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                elicitation.serverName?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = palette.textMuted, fontSize = 12.sp)
+                }
+            }
+            elicitation.message?.takeIf { it.isNotBlank() }?.let {
+                Text(it, color = palette.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+            if (elicitation.mode == "form") {
+                fields.forEach { field ->
+                    val label = field.title?.trim().orEmpty().ifBlank { field.name }
+                    val title = label + if (field.required) " *" else ""
+                    when (field.type) {
+                        "boolean" -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().clickable(enabled = resolved.isNullOrEmpty() && !submitting) {
+                                values[field.name] = !(values[field.name] == true)
+                            }.padding(top = 6.dp),
+                        ) {
+                            Text(if (values[field.name] == true) "☑" else "☐", color = palette.accentText, fontSize = 15.sp)
+                            Text(title, color = palette.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                        }
+                        "enum", "multiSelect" -> Column(modifier = Modifier.padding(top = 6.dp)) {
+                            Text(title, color = palette.textMuted, fontSize = 12.sp)
+                            field.options.orEmpty().forEach { option ->
+                                val current = values[field.name]
+                                val checked = if (field.type == "multiSelect") {
+                                    (current as? List<*>)?.contains(option.value) == true
+                                } else {
+                                    current == option.value
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().clickable(enabled = resolved.isNullOrEmpty() && !submitting) {
+                                        if (field.type == "multiSelect") {
+                                            val selected = (values[field.name] as? List<*>)?.filterIsInstance<String>().orEmpty().toMutableList()
+                                            if (checked) selected.remove(option.value) else if (!selected.contains(option.value)) selected.add(option.value)
+                                            values[field.name] = selected
+                                        } else {
+                                            values[field.name] = if (checked) "" else option.value
+                                        }
+                                    }.padding(vertical = 2.dp),
+                                ) {
+                                    Text(if (checked) "☑" else "☐", color = palette.accentText, fontSize = 14.sp)
+                                    Text(option.label, color = palette.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                                }
+                            }
+                        }
+                        else -> Column(modifier = Modifier.padding(top = 6.dp)) {
+                            Text(title, color = palette.textMuted, fontSize = 12.sp)
+                            BasicTextField(
+                                value = values[field.name]?.toString().orEmpty(),
+                                onValueChange = { values[field.name] = it },
+                                enabled = resolved.isNullOrEmpty() && !submitting,
+                                textStyle = TextStyle(color = palette.textPrimary, fontSize = 13.sp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 3.dp)
+                                    .background(palette.insetBg, RoundedCornerShape(8.dp))
+                                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (elicitation.mode == "url") {
+                elicitation.url?.takeIf { it.isNotBlank() }?.let { url ->
+                    Text(url, color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                    Text(
+                        "打开链接",
+                        color = palette.accentText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(top = 4.dp).clickable {
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                        },
+                    )
+                }
+            }
+            if (elicitation.mode == "unsupported") {
+                Text("当前授权表单格式不受支持，只能拒绝或取消。", color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+            error?.let { Text(it, color = palette.dangerText, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp)) }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf("接受" to "accept", "拒绝" to "decline", "取消" to "cancel").forEach { (label, action) ->
+                    if (elicitation.mode == "unsupported" && action == "accept") return@forEach
+                    val primary = action == "accept"
+                    Box(
+                        modifier = Modifier
+                            .background(if (primary) palette.accent else palette.bgSurface, RoundedCornerShape(9.dp))
+                            .border(1.dp, if (primary) palette.accent else palette.borderStrong, RoundedCornerShape(9.dp))
+                            .alpha(if (!resolved.isNullOrEmpty() || submitting) 0.5f else 1f)
+                            .clickable(enabled = resolved.isNullOrEmpty() && !submitting) { submit(action) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Text(label, color = if (primary) Color.White else palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+            resolved?.takeIf { it.isNotBlank() }?.let {
+                val label = when (it) { "accept" -> "接受"; "decline" -> "拒绝"; "cancel" -> "取消"; else -> it }
+                Text("已提交：$label", color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+    }
+}
+
+@Composable
+fun CompactNoticeCard(notice: AgentNoticeData, palette: CompactPalette) {
+    val isError = notice.level == "error"
+    val textColor = if (isError) palette.dangerText else palette.textPrimary
+    Surface(
+        color = if (isError) palette.dangerSoft else palette.bgSurface,
+        border = BorderStroke(1.dp, if (isError) palette.dangerBorder else palette.border),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(notice.text, color = textColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            if (!notice.details.isNullOrBlank()) {
+                Text(notice.details, color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+    }
 }
 
 @Composable
@@ -1532,7 +1745,7 @@ fun CompactControlBar(viewModel: TaskAIViewModel, session: AgentSessionRecord, p
         }
         Box {
             Text(
-                if (session.info.mode == "approval") "需要审批" else "跳过权限",
+                agentPermissionModeLabel(session.info.agent, session.info.mode),
                 color = palette.textMuted,
                 fontSize = 12.sp,
                 modifier = Modifier
@@ -1540,20 +1753,20 @@ fun CompactControlBar(viewModel: TaskAIViewModel, session: AgentSessionRecord, p
                     .padding(horizontal = 8.dp, vertical = 5.dp),
             )
             DropdownMenu(expanded = permissionMenu, onDismissRequest = { permissionMenu = false }) {
-                DropdownMenuItem(
-                    text = { Text(if (session.info.mode == "approval") "✓ 需要审批" else "需要审批", color = palette.textPrimary) },
-                    onClick = {
-                        permissionMenu = false
-                        viewModel.setAgentPermissionMode(session, "approval")
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text(if (session.info.mode == "bypass") "✓ 跳过权限" else "跳过权限", color = palette.textPrimary) },
-                    onClick = {
-                        permissionMenu = false
-                        viewModel.setAgentPermissionMode(session, "bypass")
-                    },
-                )
+                agentPermissionModeOptions(session.info.agent).forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text((if (session.info.mode == option.value) "✓ " else "") + option.label, color = palette.textPrimary)
+                                Text(option.description, color = palette.textMuted, fontSize = 11.sp)
+                            }
+                        },
+                        onClick = {
+                            permissionMenu = false
+                            viewModel.setAgentPermissionMode(session, option.value)
+                        },
+                    )
+                }
             }
         }
     }
@@ -1575,4 +1788,75 @@ fun CompactImagePreviewDialog(attachment: AgentAttachment?, onDismiss: () -> Uni
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
     )
+}
+
+
+@Composable
+fun AgentTaskPanel(tasks: List<AgentTaskEntry>, palette: CompactPalette?, onStop: (String) -> Unit) {
+    if (tasks.isEmpty()) return
+    var collapsed by remember { mutableStateOf(false) }
+    val running = tasks.count { it.status == "pending" || it.status == "running" || it.status == "stopping" }
+    val completed = tasks.count { it.status == "completed" }
+    val background = palette?.bgSurface ?: MaterialTheme.colorScheme.surface
+    val textPrimary = palette?.textPrimary ?: MaterialTheme.colorScheme.onSurface
+    val textMuted = palette?.textMuted ?: MaterialTheme.colorScheme.onSurfaceVariant
+    val border = palette?.border ?: MaterialTheme.colorScheme.outline
+    val dangerText = palette?.dangerText ?: MaterialTheme.colorScheme.error
+    Column(modifier = Modifier.fillMaxWidth().background(background).padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { collapsed = !collapsed },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(if (collapsed) "▶" else "▼", color = textMuted, fontSize = 11.sp)
+            Text("后台任务", color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 4.dp))
+            Text("运行中 $running", color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 8.dp))
+            Text("完成 $completed", color = textMuted, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
+        }
+        if (!collapsed) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
+                tasks.forEach { task ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().border(1.dp, border, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                task.description?.takeIf { it.isNotBlank() } ?: task.id,
+                                color = textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                            val details = buildList {
+                                task.subagentType?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                add(agentTaskStatusLabel(task.status))
+                                task.summary?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                task.error?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                task.lastToolName?.takeIf { it.isNotBlank() }?.let { add("最近：$it") }
+                                task.durationMs?.let { add("${it / 1000} 秒") }
+                            }.joinToString(" · ")
+                            if (details.isNotBlank()) {
+                                Text(details, color = if (task.status == "failed") dangerText else textMuted, fontSize = 11.sp, maxLines = 2)
+                            }
+                        }
+                        if (task.stoppable && (task.status == "running" || task.status == "pending" || task.status == "stopping")) {
+                            TextButton(onClick = { onStop(task.id) }, enabled = task.status != "stopping") {
+                                Text(if (task.status == "stopping") "停止中…" else "停止", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun agentTaskStatusLabel(status: String?): String = when (status) {
+    "pending" -> "等待中"
+    "running" -> "运行中"
+    "stopping" -> "停止中"
+    "completed" -> "已完成"
+    "failed" -> "失败"
+    "stopped" -> "已停止"
+    else -> status ?: "运行中"
 }

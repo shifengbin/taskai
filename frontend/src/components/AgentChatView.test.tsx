@@ -7,6 +7,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest'
 import {AgentChatView, KeepAliveAgentChatView, SelectedAgentChatView, toolExecutionCardPropsEqual, type AgentChatViewProps} from './AgentChatView'
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatDisplayStyle} from '../types'
+import type {AgentFileLink} from '../agent-chat'
 
 const compactStyles = readFileSync('src/compact-chat.css', 'utf8')
 
@@ -111,6 +112,19 @@ function renderView(overrides: {
   onDeleteSideQuestion?: ReturnType<typeof vi.fn>
   onClearSideQuestions?: ReturnType<typeof vi.fn>
   onFork?: ReturnType<typeof vi.fn>
+  onStopTask?: ReturnType<typeof vi.fn>
+  onCompact?: ReturnType<typeof vi.fn>
+  onRewindFiles?: ReturnType<typeof vi.fn>
+  resolveAgentFileLink?: ReturnType<typeof vi.fn>
+  saveAgentFile?: ReturnType<typeof vi.fn>
+  onRefreshMCP?: ReturnType<typeof vi.fn>
+  onRespondElicitation?: ReturnType<typeof vi.fn>
+  onStartReview?: ReturnType<typeof vi.fn>
+  onRenameChat?: ReturnType<typeof vi.fn>
+  onArchiveChat?: ReturnType<typeof vi.fn>
+  onDeleteChat?: ReturnType<typeof vi.fn>
+  onSetGoal?: ReturnType<typeof vi.fn>
+  onClearGoal?: ReturnType<typeof vi.fn>
   visible?: boolean
   view?: ComponentType<AgentChatViewProps>
 } = {}) {
@@ -145,6 +159,19 @@ function renderView(overrides: {
   const onDeleteSideQuestion = overrides.onDeleteSideQuestion ?? vi.fn()
   const onClearSideQuestions = overrides.onClearSideQuestions ?? vi.fn()
   const onFork = overrides.onFork ?? vi.fn()
+  const onStopTask = overrides.onStopTask ?? vi.fn()
+  const onCompact = overrides.onCompact ?? vi.fn()
+  const onRewindFiles = overrides.onRewindFiles
+  const resolveAgentFileLink = overrides.resolveAgentFileLink
+  const saveAgentFile = overrides.saveAgentFile
+  const onRefreshMCP = overrides.onRefreshMCP ?? vi.fn().mockResolvedValue([])
+  const onRespondElicitation = overrides.onRespondElicitation ?? vi.fn().mockResolvedValue(true)
+  const onStartReview = overrides.onStartReview ?? vi.fn().mockResolvedValue(true)
+  const onRenameChat = overrides.onRenameChat ?? vi.fn().mockResolvedValue(true)
+  const onArchiveChat = overrides.onArchiveChat ?? vi.fn().mockResolvedValue(true)
+  const onDeleteChat = overrides.onDeleteChat ?? vi.fn().mockResolvedValue(true)
+  const onSetGoal = overrides.onSetGoal ?? vi.fn().mockResolvedValue(true)
+  const onClearGoal = overrides.onClearGoal ?? vi.fn().mockResolvedValue(true)
   const View = overrides.view ?? AgentChatView
   const element = (
     <View
@@ -167,7 +194,18 @@ function renderView(overrides: {
       onAddAttachmentPaths={onAddAttachmentPaths}
       onAddAttachmentData={onAddAttachmentData}
       onRemoveAttachment={onRemoveAttachment}
-      onCompact={vi.fn()}
+      onCompact={onCompact}
+      onRewindFiles={onRewindFiles as unknown as ((messageID: string) => Promise<{canRewind: boolean; filesChanged?: string[]; insertions: number; deletions: number; skippedLinks: number}>) | undefined}
+      resolveAgentFileLink={resolveAgentFileLink as unknown as ((taskId: string, target: string) => Promise<AgentFileLink>) | undefined}
+      saveAgentFile={saveAgentFile as unknown as ((taskId: string, target: string) => Promise<string>) | undefined}
+      onRefreshMCP={onRefreshMCP}
+      onRespondElicitation={onRespondElicitation}
+      onStartReview={onStartReview}
+      onRenameChat={onRenameChat}
+      onArchiveChat={onArchiveChat}
+      onDeleteChat={onDeleteChat}
+      onSetGoal={onSetGoal}
+      onClearGoal={onClearGoal}
       onSetModel={onSetModel}
       onSetEffort={onSetEffort}
       externalSessions={overrides.externalSessions ?? []}
@@ -197,11 +235,12 @@ function renderView(overrides: {
       onDeleteSideQuestion={onDeleteSideQuestion}
       onClearSideQuestions={onClearSideQuestions}
       onFork={onFork}
+      onStopTask={onStopTask as unknown as (backgroundTaskID: string) => void}
       visible={overrides.visible ?? true}
     />
   )
   const result = render(element)
-  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetEffort, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onPlanTruncate, onTruncateMessage, onValidateMessageAttachments, onResendEditedMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork}
+  return {...result, element, onSend, onQueue, onEditQueued, onRemoveQueued, onSteerQueued, onRespondApproval, onAnswerQuestion, onSelectAttachments, onAddAttachmentPaths, onAddAttachmentData, onRemoveAttachment, onSetModel, onSetEffort, onSetMode, onLoadExternalSessions, onRestoreExternalSession, onLoadOlderHistory, onCheckAttachmentPaths, onClearChat, onRetryLastMessage, onPlanTruncate, onTruncateMessage, onValidateMessageAttachments, onResendEditedMessage, onOpenSideQuestion, onCloseSideQuestion, onAskSideQuestion, onConfirmSideQuestion, onDeleteSideQuestion, onClearSideQuestions, onFork, onStopTask}
 }
 
 /** 无思考工具组切换测试用的可控聊天视图。 */
@@ -2948,5 +2987,1105 @@ describe('AgentChatView 模型请求重试提示', () => {
       chat: {...chatState(), requestError: {message: '认证失败', retrying: false}},
     })
     expect(screen.getByTestId('agent-request-error')).toHaveTextContent('模型请求失败：认证失败')
+  })
+})
+
+describe('AgentChatView 扩展工具与压缩展示', () => {
+  it('搜索和图片查看工具卡片显示标签、缩略图、省略提示并可放大查看', () => {
+    renderView({
+      chat: chatState([
+        {id: 's1', kind: 'tool', name: 'web-search', title: 'golang', status: 'success'},
+        {id: 'i1', kind: 'tool', name: 'image-view', title: '/tmp/a.png', filePath: '/tmp/a.png', status: 'success', images: [{dataUrl: 'data:image/png;base64,abc', name: 'a.png'}], imagesOmitted: 2},
+      ]),
+    })
+    const group = screen.getByTestId('agent-tool-group-s1')
+    fireEvent.click(within(group).getByRole('button'))
+    const searchCard = screen.getByTestId('agent-tool-s1')
+    expect(within(searchCard).getByText('搜索：')).toBeInTheDocument()
+    expect(within(searchCard).getByText('golang')).toBeInTheDocument()
+
+    const imageCard = screen.getByTestId('agent-tool-i1')
+    expect(within(imageCard).getByText('图片：')).toBeInTheDocument()
+    expect(within(imageCard).getByAltText('a.png')).toHaveAttribute('src', 'data:image/png;base64,abc')
+    expect(within(imageCard).getByText('另有 2 张图片已省略')).toBeInTheDocument()
+
+    fireEvent.click(within(imageCard).getByRole('button', {name: '查看图片 a.png'}))
+    expect(screen.getByTestId('agent-image-lightbox')).toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-image-lightbox')).getByAltText('a.png')).toBeInTheDocument()
+  })
+
+  it('思考分组中的工具图片也可以放大查看', () => {
+    renderView({
+      chat: chatState([
+        {id: 'r1', kind: 'reasoning', text: '先看截图'},
+        {id: 'i2', kind: 'tool', name: 'image-view', title: '/tmp/b.png', status: 'success', images: [{dataUrl: 'data:image/png;base64,def', name: 'b.png'}]},
+      ]),
+    })
+    fireEvent.click(within(screen.getByTestId('agent-thinking-tools-r1')).getByRole('button'))
+    fireEvent.click(screen.getByRole('button', {name: '查看图片 b.png'}))
+    expect(within(screen.getByTestId('agent-image-lightbox')).getByAltText('b.png')).toBeInTheDocument()
+  })
+
+  it('压缩边界和失败提示渲染在时间线中', () => {
+    renderView({
+      chat: chatState([
+        {id: 'c1', kind: 'compaction', compaction: {state: 'completed', trigger: 'auto', preTokens: 1234}},
+        {id: 'c2', kind: 'compaction', compaction: {state: 'failed', error: '摘要失败'}},
+      ]),
+    })
+    expect(screen.getByTestId('agent-compaction-c1')).toHaveTextContent('上下文已压缩（自动压缩 · 压缩前 1234 tokens）')
+    expect(screen.getByTestId('agent-compaction-c2')).toHaveTextContent('上下文压缩失败：摘要失败')
+  })
+
+  it('压缩进行中在执行状态区域显示', () => {
+    renderView({
+      session: session({state: 'working'}),
+      chat: {...chatState([]), compacting: true},
+    })
+    expect(screen.getByTestId('agent-working-status')).toHaveTextContent('正在压缩上下文…')
+  })
+
+  it('精简样式也会显示压缩边界条目', () => {
+    renderView({
+      displayStyle: 'compact',
+      chat: chatState([
+        {id: 'c1', kind: 'compaction', compaction: {state: 'completed', trigger: 'manual'}},
+      ]),
+    })
+    expect(screen.getByTestId('agent-compaction-c1')).toHaveTextContent('上下文已压缩（手动压缩）')
+  })
+})
+
+describe('AgentChatView 上下文与用量', () => {
+  const usageSession = (overrides: Partial<AgentSessionRecord> = {}) => session({
+    usage: {
+      source: 'claude', contextUsed: 42000, contextMax: 200000, contextPercentage: 21,
+      categories: [{name: 'Messages', tokens: 30000}, {name: 'Free space', tokens: 158000}],
+      last: {inputTokens: 120, outputTokens: 30, cachedInputTokens: 40, cacheCreationInputTokens: 5},
+      total: {totalTokens: 5600}, costUsd: 0.0123, turns: 2, durationMs: 1500,
+      limits: [{kind: 'claude', scope: 'claude', usedPercent: 50, resetsAt: 1798000000, status: 'allowed'}],
+    },
+    ...overrides,
+  })
+
+  it('没有用量数据时不显示入口', () => {
+    renderView()
+    expect(screen.queryByTestId('agent-usage-button')).not.toBeInTheDocument()
+  })
+
+  it('显示上下文入口并在面板展示上下文、分类、最近一轮、累计和限额', () => {
+    renderView({session: usageSession()})
+    const button = screen.getByTestId('agent-usage-button')
+    expect(button).toHaveTextContent('上下文 21%')
+    fireEvent.click(button)
+    const panel = screen.getByTestId('agent-usage-panel')
+    expect(within(panel).getByText('42k / 200k · 21%')).toBeInTheDocument()
+    expect(within(panel).getByText('Messages')).toBeInTheDocument()
+    expect(within(panel).getByText('Free space')).toBeInTheDocument()
+    expect(within(panel).getByText('120')).toBeInTheDocument()
+    expect(within(panel).getByText('30')).toBeInTheDocument()
+    expect(within(panel).getByText('$0.0123')).toBeInTheDocument()
+    expect(within(panel).getByText('2 轮 · 2 秒')).toBeInTheDocument()
+    expect(within(panel).getByText('50%')).toBeInTheDocument()
+    expect(within(panel).getByText(/重置时间：/)).toBeInTheDocument()
+  })
+
+  it('用量面板刷新在空闲时发送 /context 并显示刷新中', () => {
+    const view = renderView({session: usageSession()})
+    fireEvent.click(screen.getByTestId('agent-usage-button'))
+    fireEvent.click(screen.getByTestId('agent-usage-refresh'))
+    expect(view.onSend).toHaveBeenCalledWith([{type: 'text', text: '/context'}], '/context', [])
+    expect(screen.getByTestId('agent-usage-refresh')).toHaveTextContent('刷新中…')
+    expect(screen.getByTestId('agent-usage-refresh')).toBeDisabled()
+  })
+
+  it('会话执行中禁用刷新并提示', () => {
+    renderView({session: usageSession({state: 'working', status: 'working'})})
+    fireEvent.click(screen.getByTestId('agent-usage-button'))
+    expect(screen.getByTestId('agent-usage-refresh-hint')).toHaveTextContent('会话执行中，暂不能刷新')
+    expect(screen.getByTestId('agent-usage-refresh')).toBeDisabled()
+  })
+
+  it('切换会话时显示对应会话的用量', () => {
+    const first = renderView({session: usageSession({id: 'session-1'})})
+    expect(screen.getByTestId('agent-usage-button')).toHaveTextContent('上下文 21%')
+    const second = session({id: 'session-2', usage: {source: 'codex', contextUsed: 1000, contextMax: 10000}})
+    first.rerender(cloneElement(first.element, {session: second}))
+    expect(screen.getByTestId('agent-usage-button')).toHaveTextContent('上下文 10%')
+  })
+
+  it('未知字段隐藏对应区块，只有用量时显示用量入口', () => {
+    renderView({session: session({usage: {source: 'codex', total: {totalTokens: 5600}}})})
+    const button = screen.getByTestId('agent-usage-button')
+    expect(button).toHaveTextContent('用量')
+    fireEvent.click(button)
+    const panel = screen.getByTestId('agent-usage-panel')
+    expect(within(panel).queryByTestId('agent-usage-context')).not.toBeInTheDocument()
+    expect(within(panel).queryByTestId('agent-usage-last')).not.toBeInTheDocument()
+    expect(within(panel).queryByTestId('agent-usage-limits')).not.toBeInTheDocument()
+    expect(within(panel).getByText('5600')).toBeInTheDocument()
+  })
+})
+
+describe('AgentChatView 命令面板与提示卡片', () => {
+  it('Claude 命令面板包含 /context，Codex 不包含', async () => {
+    const user = userEvent.setup()
+    const claude = renderView()
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    const claudePalette = await screen.findByTestId('agent-command-palette')
+    expect(within(claudePalette).getByText('/context')).toBeInTheDocument()
+    claude.unmount()
+
+    renderView({session: session({agent: 'codex'})})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    const codexPalette = await screen.findByTestId('agent-command-palette')
+    expect(within(codexPalette).queryByText('/context')).not.toBeInTheDocument()
+  })
+
+  it('输入 /context 并发送时作为文本命令发送', async () => {
+    const user = userEvent.setup()
+    const view = renderView()
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/context ')
+    await user.keyboard('{Enter}')
+    expect(view.onSend).toHaveBeenCalledWith([{type: 'text', text: '/context'}], '/context', [])
+  })
+
+  it('提示卡片展示文本和详情且不显示错误重试按钮', () => {
+    renderView({
+      chat: chatState([
+        {id: 'n1', kind: 'notice', notice: {kind: 'rate-limit', level: 'error', text: 'Codex 账号限额已触发', details: 'rateLimitReached'}},
+        {id: 'n2', kind: 'notice', notice: {kind: 'config-warning', level: 'warning', text: '配置已弃用', details: '/tmp/config.toml'}},
+      ]),
+      onRetryLastMessage: vi.fn(),
+    })
+    expect(screen.getByTestId('agent-notice-n1')).toHaveTextContent('Codex 账号限额已触发')
+    expect(screen.getByTestId('agent-notice-n1')).toHaveTextContent('rateLimitReached')
+    expect(screen.getByTestId('agent-notice-n2')).toHaveTextContent('配置已弃用')
+    expect(screen.queryByRole('button', {name: '重试上一条消息'})).not.toBeInTheDocument()
+  })
+})
+
+describe('AgentChatView 计划面板', () => {
+  const plan = {
+    steps: [
+      {id: 's1', text: '第一步', status: 'pending' as const},
+      {id: 's2', text: '第二步', status: 'in_progress' as const},
+      {id: 's3', text: '第三步', status: 'completed' as const},
+    ],
+    explanation: '先做核心',
+    text: '计划正文内容',
+  }
+
+  it('显示计划步骤、完成数量和说明，支持折叠', () => {
+    renderView({chat: {...chatState([]), plan}})
+    const panel = screen.getByTestId('agent-plan-panel')
+    expect(within(panel).getByTestId('agent-plan-progress')).toHaveTextContent('1/3')
+    expect(within(panel).getByText('先做核心')).toBeInTheDocument()
+    expect(within(panel).getByTestId('agent-plan-step-s1')).toHaveAttribute('data-status', 'pending')
+    expect(within(panel).getByTestId('agent-plan-step-s2')).toHaveAttribute('data-status', 'in_progress')
+    expect(within(panel).getByTestId('agent-plan-step-s3')).toHaveAttribute('data-status', 'completed')
+    expect(within(panel).getByText('第一步')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('agent-plan-toggle'))
+    expect(screen.queryByText('第一步')).not.toBeInTheDocument()
+    expect(screen.getByTestId('agent-plan-progress')).toHaveTextContent('1/3')
+  })
+
+  it('状态更新实时反映完成数量', () => {
+    const view = renderView({chat: {...chatState([]), plan}})
+    const updated = {...plan, steps: plan.steps.map((step) => step.id === 's2' ? {...step, status: 'completed' as const} : step)}
+    view.rerender(cloneElement(view.element, {chat: {...chatState([]), plan: updated}}))
+    expect(screen.getByTestId('agent-plan-progress')).toHaveTextContent('2/3')
+  })
+
+  it('计划正文在步骤存在时默认折叠并可展开', () => {
+    renderView({chat: {...chatState([]), plan}})
+    expect(screen.queryByText('计划正文内容')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('展开计划正文'))
+    expect(screen.getByTestId('agent-plan-text')).toHaveTextContent('计划正文内容')
+  })
+
+  it('没有计划内容时不显示面板', () => {
+    renderView({chat: chatState([])})
+    expect(screen.queryByTestId('agent-plan-panel')).not.toBeInTheDocument()
+  })
+
+  it('精简样式也显示计划面板并支持无步骤正文', () => {
+    renderView({displayStyle: 'compact', chat: {...chatState([]), plan: {text: '只有正文', draft: true}}})
+    const panel = screen.getByTestId('agent-plan-panel')
+    expect(within(panel).getByText('只有正文')).toBeInTheDocument()
+    expect(within(panel).getByText('生成中')).toBeInTheDocument()
+  })
+
+  it('切换会话互不影响', () => {
+    const view = renderView({chat: {...chatState([]), plan}})
+    expect(screen.getByTestId('agent-plan-panel')).toBeInTheDocument()
+    view.rerender(cloneElement(view.element, {chat: chatState([])}))
+    expect(screen.queryByTestId('agent-plan-panel')).not.toBeInTheDocument()
+    view.rerender(cloneElement(view.element, {chat: {...chatState([]), plan}}))
+    expect(screen.getByTestId('agent-plan-panel')).toBeInTheDocument()
+  })
+})
+
+describe('AgentChatView 后台任务与子代理', () => {
+  const tasks = [
+    {
+      id: 't1', kind: 'subagent', description: '探索代码', subagentType: 'Explore', status: 'running',
+      stoppable: true, tokens: 1200, toolUses: 2, lastToolName: 'Bash', durationMs: 1500,
+    },
+    {id: 't2', description: '后台构建', status: 'completed', summary: '构建成功'},
+  ]
+
+  it('显示后台任务面板、数量和详情，点击停止调用回调', () => {
+    const view = renderView({session: session({tasks}), onStopTask: vi.fn().mockResolvedValue(undefined)})
+    const panel = screen.getByTestId('agent-task-panel')
+    expect(within(panel).getByTestId('agent-task-running-count')).toHaveTextContent('运行中 1')
+    expect(within(panel).getByTestId('agent-task-completed-count')).toHaveTextContent('完成 1')
+    const row = within(panel).getByTestId('agent-task-t1')
+    expect(row).toHaveAttribute('data-status', 'running')
+    expect(within(row).getByText('探索代码')).toBeInTheDocument()
+    expect(within(row).getByText('Explore')).toBeInTheDocument()
+    expect(within(row).getByText(/1200 tokens · 2 个工具 · 最近：Bash/)).toBeInTheDocument()
+    expect(within(row).getByText('2 秒')).toBeInTheDocument()
+    expect(within(panel).getByTestId('agent-task-t2')).toHaveTextContent('构建成功')
+    fireEvent.click(within(row).getByTestId('agent-task-stop-t1'))
+    expect(view.onStopTask).toHaveBeenCalledWith('t1')
+  })
+
+  it('停止中任务显示停止中按钮并禁用', () => {
+    renderView({session: session({tasks: [{id: 't1', description: '构建', status: 'stopping', stoppable: true}]})})
+    const button = screen.getByTestId('agent-task-stop-t1')
+    expect(button).toHaveTextContent('停止中…')
+    expect(button).toBeDisabled()
+  })
+
+  it('支持折叠和状态更新，无任务时隐藏，精简样式可用', () => {
+    const view = renderView({session: session({tasks})})
+    fireEvent.click(screen.getByTestId('agent-task-toggle'))
+    expect(screen.queryByTestId('agent-task-t1')).not.toBeInTheDocument()
+    expect(screen.getByTestId('agent-task-running-count')).toHaveTextContent('运行中 1')
+    const completed = tasks.map((task) => task.id === 't1' ? {...task, status: 'completed'} : task)
+    view.rerender(cloneElement(view.element, {session: session({tasks: completed})}))
+    expect(screen.queryByTestId('agent-task-panel')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-task-running-count')).toHaveTextContent('运行中 0')
+    view.rerender(cloneElement(view.element, {session: session({tasks: []})}))
+    expect(screen.queryByTestId('agent-task-panel')).not.toBeInTheDocument()
+    view.rerender(cloneElement(view.element, {session: session({tasks}), displayStyle: 'compact'}))
+    expect(screen.getByTestId('agent-task-panel')).toBeInTheDocument()
+  })
+
+  it('工具卡片显示子代理过程，默认折叠并可展开，失败时自动展开', () => {
+    renderView({chat: chatState([
+      {id: 'agent-1', kind: 'tool', name: 'Agent', title: '探索代码', status: 'success', subagentItems: [
+        {id: 'sub-1', kind: 'assistant', text: '隐藏的子代理回复'},
+      ]},
+      {id: 'a-mid', kind: 'assistant', text: '中间回复'},
+      {id: 'agent-2', kind: 'tool', name: 'Agent', title: '失败任务', status: 'success', subagentItems: [
+        {id: 'sub-2', kind: 'reasoning', text: '子代理思考'},
+        {id: 'sub-tool', kind: 'tool', name: 'Bash', title: 'ls', status: 'error', output: 'failed'},
+      ]},
+    ])})
+    const collapsed = screen.getByTestId('agent-subagent-agent-1')
+    expect(within(collapsed).getByText('子代理过程（1）')).toBeInTheDocument()
+    expect(screen.queryByText('隐藏的子代理回复')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('agent-subagent-toggle-agent-1'))
+    expect(screen.getByText('隐藏的子代理回复')).toBeInTheDocument()
+
+    const failed = screen.getByTestId('agent-subagent-agent-2')
+    expect(within(failed).getByText('含失败步骤')).toBeInTheDocument()
+    expect(screen.getByText('子代理思考')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-tool-sub-tool')).toBeInTheDocument()
+  })
+
+  it('运行中的工具显示耗时', () => {
+    renderView({chat: chatState([{id: 't1', kind: 'tool', name: 'Bash', title: 'npm test', status: 'running', durationMs: 1500}])})
+    expect(screen.getByTestId('agent-tool-t1')).toHaveTextContent('执行中 1.5s')
+  })
+})
+
+describe('AgentChatView 权限模式与审批', () => {
+  it('Claude 头部下拉显示六个模式及说明并提交新模式', async () => {
+    const user = userEvent.setup()
+    const onSetMode = vi.fn()
+    renderView({onSetMode})
+    await user.click(screen.getByRole('button', {name: '代理权限模式'}))
+    for (const label of ['跳过权限', '需要审批', '自动接受编辑', '仅规划', '不询问直接拒绝', '自动审查']) {
+      expect(await screen.findByRole('menuitemradio', {name: label})).toBeInTheDocument()
+    }
+    expect(screen.getByText('自动允许文件修改，命令仍需审批')).toBeInTheDocument()
+    await user.click(screen.getByRole('menuitemradio', {name: '自动接受编辑'}))
+    expect(onSetMode).toHaveBeenCalledWith('acceptEdits')
+  })
+
+  it('Codex 头部下拉只显示模式表内的三个模式', async () => {
+    const user = userEvent.setup()
+    const onSetMode = vi.fn()
+    renderView({session: session({agent: 'codex'}), onSetMode})
+    await user.click(screen.getByRole('button', {name: '代理权限模式'}))
+    for (const label of ['跳过权限', '需要审批', '只读分析']) {
+      expect(await screen.findByRole('menuitemradio', {name: label})).toBeInTheDocument()
+    }
+    expect(screen.queryByRole('menuitemradio', {name: '自动接受编辑'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('menuitemradio', {name: '仅规划'})).not.toBeInTheDocument()
+    expect(screen.getByText('只读沙箱，修改文件需审批')).toBeInTheDocument()
+    await user.click(screen.getByRole('menuitemradio', {name: '只读分析'}))
+    expect(onSetMode).toHaveBeenCalledWith('readOnly')
+  })
+
+  it('模式切换失败后恢复原模式并显示提示', () => {
+    const onSetMode = vi.fn()
+    const view = renderView({session: session({mode: 'bypass'}), onSetMode})
+    const noticeChat = chatState([{
+      id: 'notice-0', kind: 'notice',
+      notice: {kind: 'permission-mode', level: 'error', text: '切换权限模式失败：auto 模式不可用', details: 'auto 模式不可用', key: 'permission-mode:req-1'},
+    }])
+    // 后端确认失败后发出 session.state 恢复原模式并附带 notice 提示。
+    view.rerender(cloneElement(view.element, {session: session({mode: 'bypass'}), chat: noticeChat}))
+    expect(screen.getByRole('button', {name: '代理权限模式'})).toHaveTextContent('跳过权限')
+    expect(screen.getByText('切换权限模式失败：auto 模式不可用')).toBeInTheDocument()
+  })
+
+  it('只读会话禁用权限模式选择器', () => {
+    renderView({session: session({readOnly: true, mode: 'acceptEdits'})})
+    expect(screen.getByRole('button', {name: '代理权限模式'})).toBeDisabled()
+    expect(screen.getByRole('button', {name: '代理权限模式'})).toHaveTextContent('自动接受编辑')
+  })
+
+  it('Claude 无建议规则时隐藏始终允许按钮', () => {
+    renderView({chat: chatState([{
+      id: 'a1', kind: 'approval',
+      request: {
+        requestId: 'a1', kind: 'tool', title: '执行命令', options: ['allow-once', 'deny', 'deny-interrupt'], allowSession: false,
+        blockedPath: '/work/a.go', decisionReason: '需要审批', agentId: 'agent-1', toolUseId: 'tool-1',
+      },
+    }])})
+    expect(screen.getByRole('button', {name: '允许一次'})).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: '本次会话始终允许'})).not.toBeInTheDocument()
+    expect(screen.getByText('/work/a.go')).toBeInTheDocument()
+    expect(screen.getByText('需要审批')).toBeInTheDocument()
+    expect(screen.getByText('agent-1')).toBeInTheDocument()
+    expect(screen.getByText('tool-1')).toBeInTheDocument()
+  })
+
+  it('Codex 命令审批展示详情并提交 execpolicy 决策', () => {
+    const onRespondApproval = vi.fn()
+    renderView({
+      onRespondApproval,
+      chat: chatState([{
+        id: 'a1', kind: 'approval',
+        request: {
+          requestId: 'a1', kind: 'command', title: '执行命令', description: '需要联网',
+          approvalKind: 'command', cwd: '/work',
+          commandActions: [{type: 'unknown', name: 'curl', command: 'curl https://example.com', path: '/work'}],
+          execPolicyAmendment: ['curl https://example.com'],
+          networkPolicyAmendments: [{action: 'allow', host: 'example.com'}],
+          options: ['allow-once', 'allow-session', 'allow-execpolicy', 'allow-network', 'deny', 'deny-interrupt'],
+        },
+      }]),
+    })
+    expect(screen.getByText('/work')).toBeInTheDocument()
+    expect(screen.getByText('命令')).toBeInTheDocument()
+    expect(screen.getByText('curl · curl https://example.com · /work')).toBeInTheDocument()
+    expect(screen.getByText('curl https://example.com')).toBeInTheDocument()
+    expect(screen.getAllByText(/example\.com/).length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByRole('button', {name: '以后允许同类命令'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('a1', 'allow-execpolicy')
+  })
+
+  it('Codex 网络放行按钮提交 allow-network 决策', () => {
+    const onRespondApproval = vi.fn()
+    renderView({
+      onRespondApproval,
+      chat: chatState([{
+        id: 'a1', kind: 'approval',
+        request: {
+          requestId: 'a1', kind: 'command', title: '执行命令',
+          options: ['allow-once', 'allow-session', 'allow-network', 'deny', 'deny-interrupt'],
+        },
+      }]),
+    })
+    fireEvent.click(screen.getByRole('button', {name: '允许该主机'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('a1', 'allow-network')
+  })
+
+  it('受管人工命令只显示三个操作', () => {
+    const onRespondApproval = vi.fn()
+    renderView({
+      onRespondApproval,
+      chat: chatState([{
+        id: 'a1', kind: 'approval',
+        request: {
+          requestId: 'a1', kind: 'command', title: '受管人工命令', approvalKind: 'humanCommand',
+          options: ['allow-once', 'deny', 'deny-interrupt'],
+        },
+      }]),
+    })
+    expect(screen.getByTestId('agent-approval-a1')).toHaveTextContent('受管人工命令')
+    expect(screen.getByRole('button', {name: '允许'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '拒绝并继续'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '拒绝并中断'})).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: '本次会话始终允许'})).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: '允许一次'})).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: '允许'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('a1', 'allow-once')
+  })
+
+  it('计划审批渲染 Markdown 正文并提供三个计划操作', () => {
+    const onRespondApproval = vi.fn()
+    renderView({
+      onRespondApproval,
+      chat: chatState([{
+        id: 'plan-1', kind: 'approval',
+        request: {
+          requestId: 'plan-1', kind: 'plan', title: '计划审批',
+          plan: '# 实施计划\n\n- 第一步',
+          options: ['plan-approve-auto', 'plan-approve-manual', 'plan-continue'],
+          allowSession: false,
+        },
+      }]),
+    })
+    expect(screen.getByRole('heading', {name: '实施计划'})).toBeInTheDocument()
+    expect(screen.getByText('第一步')).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '批准并自动接受编辑'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '批准并逐项审批'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '继续规划'})).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: '批准并自动接受编辑'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('plan-1', 'plan-approve-auto')
+  })
+
+  it('计划审批提交逐项审批与继续规划决策', () => {
+    const onRespondApproval = vi.fn()
+    const view = renderView({
+      onRespondApproval,
+      chat: chatState([{
+        id: 'plan-1', kind: 'approval',
+        request: {
+          requestId: 'plan-1', kind: 'plan', title: '计划审批', plan: '# 计划',
+          options: ['plan-approve-auto', 'plan-approve-manual', 'plan-continue'],
+        },
+      }]),
+    })
+    fireEvent.click(screen.getByRole('button', {name: '批准并逐项审批'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('plan-1', 'plan-approve-manual')
+
+    view.rerender(cloneElement(view.element, {
+      onRespondApproval,
+      chat: chatState([{
+        id: 'plan-2', kind: 'approval',
+        request: {
+          requestId: 'plan-2', kind: 'plan', title: '计划审批', plan: '# 计划',
+          options: ['plan-approve-auto', 'plan-approve-manual', 'plan-continue'],
+        },
+      }]),
+    }))
+    fireEvent.click(screen.getByRole('button', {name: '继续规划'}))
+    expect(onRespondApproval).toHaveBeenCalledWith('plan-2', 'plan-continue')
+  })
+
+  it('计划正文缺失时显示提示和原始输入', () => {
+    renderView({chat: chatState([{
+      id: 'plan-1', kind: 'approval',
+      request: {
+        requestId: 'plan-1', kind: 'plan', title: '计划审批',
+        input: {note: '原始计划输入'},
+        options: ['plan-approve-auto', 'plan-approve-manual', 'plan-continue'],
+      },
+    }])})
+    expect(screen.getByText('未提供计划正文，以下为原始输入。')).toBeInTheDocument()
+    expect(screen.getByText(/原始计划输入/)).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '继续规划'})).toBeInTheDocument()
+  })
+
+  it('Codex 权限申请与文件审批展示详情', () => {
+    renderView({chat: chatState([
+      {id: 'a1', kind: 'approval', request: {
+        requestId: 'a1', kind: 'permissions', title: '申请权限', description: '需要访问网络', cwd: '/work',
+        permissions: {fileSystem: {write: ['/tmp']}, network: {enabled: true}},
+        options: ['allow-once', 'allow-session', 'deny', 'deny-interrupt'],
+      }},
+      {id: 'a2', kind: 'approval', request: {
+        requestId: 'a2', kind: 'file-change', title: '修改文件', description: '需要写入源码', grantRoot: '/work',
+        options: ['allow-once', 'allow-session', 'deny', 'deny-interrupt'],
+      }},
+    ])})
+    expect(screen.getAllByText('/work')).toHaveLength(2)
+    expect(screen.getByText(/\"enabled\": true/)).toBeInTheDocument()
+    expect(screen.getByText(/\/tmp/)).toBeInTheDocument()
+    expect(screen.getByText('授权根目录')).toBeInTheDocument()
+  })
+
+  it('permission_denied 提示卡片不显示重试按钮', () => {
+    renderView({chat: chatState([{
+      id: 'notice-0', kind: 'notice',
+      notice: {
+        kind: 'permission-denied', level: 'warning', text: '权限被拒绝：Bash',
+        details: '原因：deny 规则禁止\n决定来源：rule', toolUseId: 'tool-1',
+      },
+    }])})
+    expect(screen.getByText('权限被拒绝：Bash')).toBeInTheDocument()
+    expect(screen.getByText(/决定来源：rule/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: /重试/})).not.toBeInTheDocument()
+  })
+
+  it('permission_denied 字段缺失时显示兜底提示', () => {
+    renderView({chat: chatState([{
+      id: 'notice-0', kind: 'notice',
+      notice: {kind: 'permission-denied', level: 'warning', text: '权限被拒绝'},
+    }])})
+    expect(screen.getByText('权限被拒绝')).toBeInTheDocument()
+    expect(screen.queryByRole('button', {name: /重试/})).not.toBeInTheDocument()
+  })
+})
+
+describe('AgentChatView 文件还原、MCP 与 Codex 控制', () => {
+  const rewindResult = {canRewind: true, filesChanged: ['/work/a.go'], insertions: 2, deletions: 1, skippedLinks: 1}
+
+  it('删除消息勾选还原文件时先还原再截断', async () => {
+    const onRewindFiles = vi.fn().mockResolvedValue(rewindResult)
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+    renderView({
+      onPlanTruncate,
+      onTruncateMessage,
+      onRewindFiles,
+      chat: chatState([{id: 'u1', kind: 'user', text: '要删除的消息'}]),
+    })
+    fireEvent.click(screen.getByText('要删除的消息'))
+    fireEvent.click(screen.getByRole('button', {name: '删除消息'}))
+    const dialog = await screen.findByRole('dialog')
+    const checkbox = within(dialog).getByRole('checkbox', {name: '同时还原文件改动'})
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    expect(checkbox).toBeChecked()
+    fireEvent.click(within(dialog).getByRole('button', {name: '删除'}))
+    await waitFor(() => expect(onTruncateMessage).toHaveBeenCalledWith('u1'))
+    expect(onRewindFiles).toHaveBeenCalledWith('u1')
+    expect(onRewindFiles.mock.invocationCallOrder[0]).toBeLessThan(onTruncateMessage.mock.invocationCallOrder[0])
+  })
+
+  it('不勾选还原时只截断对话', async () => {
+    const onRewindFiles = vi.fn().mockResolvedValue(rewindResult)
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+    renderView({
+      onPlanTruncate,
+      onTruncateMessage,
+      onRewindFiles,
+      chat: chatState([{id: 'u1', kind: 'user', text: '要删除的消息'}]),
+    })
+    fireEvent.click(screen.getByText('要删除的消息'))
+    fireEvent.click(screen.getByRole('button', {name: '删除消息'}))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', {name: '删除'}))
+    await waitFor(() => expect(onTruncateMessage).toHaveBeenCalledWith('u1'))
+    expect(onRewindFiles).not.toHaveBeenCalled()
+  })
+
+  it('还原失败时中止截断并保留确认框显示错误', async () => {
+    const onRewindFiles = vi.fn().mockRejectedValue(new Error('这条消息没有可用的文件检查点'))
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+    renderView({
+      onPlanTruncate,
+      onTruncateMessage,
+      onRewindFiles,
+      chat: chatState([{id: 'u1', kind: 'user', text: '要删除的消息'}]),
+    })
+    fireEvent.click(screen.getByText('要删除的消息'))
+    fireEvent.click(screen.getByRole('button', {name: '删除消息'}))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('checkbox', {name: '同时还原文件改动'}))
+    fireEvent.click(within(dialog).getByRole('button', {name: '删除'}))
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('还原文件失败：这条消息没有可用的文件检查点')
+    expect(onTruncateMessage).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('Codex 会话禁用还原选项并说明原因，只读会话不提供编辑删除操作', async () => {
+    const view = renderView({
+      session: session({agent: 'codex'}),
+      onRewindFiles: vi.fn().mockResolvedValue(rewindResult),
+      chat: chatState([{id: 'u1', kind: 'user', text: '消息'}]),
+    })
+    fireEvent.click(screen.getByText('消息'))
+    fireEvent.click(screen.getByRole('button', {name: '删除消息'}))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByRole('checkbox', {name: '同时还原文件改动'})).toBeDisabled()
+    expect(within(dialog).getByText('Codex 会话不支持还原文件改动。')).toBeInTheDocument()
+    view.unmount()
+
+    renderView({
+      session: session({readOnly: true}),
+      chat: chatState([{id: 'u1', kind: 'user', text: '只读消息'}]),
+    })
+    fireEvent.click(screen.getByText('只读消息'))
+    expect(screen.queryByRole('button', {name: '删除消息'})).not.toBeInTheDocument()
+    expect(screen.queryByTestId('agent-rewind-unavailable')).not.toBeInTheDocument()
+  })
+
+  it('Claude 实时会话编辑最后一条消息也弹出确认框并可还原', async () => {
+    const onRewindFiles = vi.fn().mockResolvedValue(rewindResult)
+    const onPlanTruncate = vi.fn().mockResolvedValue({deleteCount: 1, adjustedForTurnBoundary: false})
+    const onTruncateMessage = vi.fn().mockResolvedValue(true)
+    const onResendEditedMessage = vi.fn().mockResolvedValue(true)
+    renderView({
+      onRewindFiles,
+      onPlanTruncate,
+      onTruncateMessage,
+      onResendEditedMessage,
+      chat: chatState([{id: 'u1', kind: 'user', text: '旧内容'}]),
+    })
+    fireEvent.click(screen.getByText('旧内容'))
+    fireEvent.click(screen.getByRole('button', {name: '编辑消息'}))
+    fireEvent.change(screen.getByLabelText('编辑用户消息'), {target: {value: '新内容'}})
+    fireEvent.click(screen.getByRole('button', {name: '保存并重发'}))
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('保存并重新发送？')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('checkbox', {name: '同时还原文件改动'}))
+    fireEvent.click(within(dialog).getByRole('button', {name: '保存并重发'}))
+    await waitFor(() => expect(onResendEditedMessage).toHaveBeenCalledWith(expect.objectContaining({id: 'u1'}), '新内容'))
+    expect(onRewindFiles).toHaveBeenCalledWith('u1')
+    expect(onTruncateMessage).toHaveBeenCalledWith('u1')
+  })
+
+  it('文件还原成功摘要作为提示卡片显示', () => {
+    renderView({chat: chatState([{
+      id: 'notice-0', kind: 'notice',
+      notice: {
+        kind: 'file-rewind', level: 'info',
+        text: '已还原文件改动：2 个文件（+3 -1），跳过 1 个链接',
+        details: '仅还原主对话中 Write/Edit/NotebookEdit 的改动；Bash 命令和子代理的修改不在还原范围内。',
+      },
+    }])})
+    expect(screen.getByText('已还原文件改动：2 个文件（+3 -1），跳过 1 个链接')).toBeInTheDocument()
+    expect(screen.getByText(/仅还原主对话中 Write\/Edit\/NotebookEdit 的改动/)).toBeInTheDocument()
+  })
+
+  it('MCP 面板显示服务详情并支持刷新', async () => {
+    const onRefreshMCP = vi.fn().mockResolvedValue([{name: 'fs', status: 'failed', toolCount: 0, error: '刷新后错误'}])
+    renderView({
+      onRefreshMCP,
+      session: session({
+        mcpServers: [{name: 'fs', status: 'connected', authStatus: 'oAuth', toolCount: 2, error: '旧错误'}],
+      }),
+    })
+    fireEvent.click(screen.getByTestId('agent-mcp-button'))
+    expect(await screen.findByTestId('agent-mcp-panel')).toBeInTheDocument()
+    expect(screen.getByText('已连接')).toBeInTheDocument()
+    expect(screen.getByText('认证：OAuth')).toBeInTheDocument()
+    expect(screen.getByText('工具数：2')).toBeInTheDocument()
+    expect(screen.getByText('旧错误')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: '刷新 MCP 状态'}))
+    await waitFor(() => expect(onRefreshMCP).toHaveBeenCalled())
+    expect(await screen.findByText('刷新后错误')).toBeInTheDocument()
+    expect(screen.getByText('连接失败')).toBeInTheDocument()
+  })
+
+  it('MCP 刷新失败保留旧数据并显示错误，没有服务时隐藏入口', async () => {
+    const onRefreshMCP = vi.fn().mockRejectedValue(new Error('网络失败'))
+    const view = renderView({
+      onRefreshMCP,
+      session: session({mcpServers: [{name: 'fs', status: 'connected', toolCount: 1}]}),
+    })
+    fireEvent.click(screen.getByTestId('agent-mcp-button'))
+    fireEvent.click(screen.getByRole('button', {name: '刷新 MCP 状态'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('刷新失败：网络失败')
+    expect(screen.getByTestId('agent-mcp-server-fs')).toBeInTheDocument()
+
+    view.rerender(cloneElement(view.element, {session: session({mcpServers: []})}))
+    expect(screen.queryByTestId('agent-mcp-button')).not.toBeInTheDocument()
+  })
+
+  it('表单模式 MCP 授权校验必填与类型并提交内容', async () => {
+    const onRespondElicitation = vi.fn().mockResolvedValue(true)
+    renderView({
+      onRespondElicitation,
+      chat: chatState([{
+        id: 'el-1', kind: 'elicitation',
+        elicitation: {
+          requestId: 'el-1', serverName: 'demo', message: '请填写信息', mode: 'form',
+          schema: {fields: [
+            {name: 'name', title: '名称', type: 'string', required: true},
+            {name: 'age', title: '年龄', type: 'integer'},
+            {name: 'agree', title: '同意', type: 'boolean'},
+            {name: 'env', title: '环境', type: 'enum', required: true, options: [{value: 'dev', label: '开发'}, {value: 'prod', label: '生产'}]},
+            {name: 'tags', title: '标签', type: 'multiSelect', options: [{value: 'a', label: 'A'}, {value: 'b', label: 'B'}]},
+          ]},
+        },
+      }]),
+    })
+    expect(screen.getByText('MCP 授权请求')).toBeInTheDocument()
+    expect(screen.getByText('请填写信息')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: '接受'}))
+    expect(screen.getByRole('alert')).toHaveTextContent('请填写名称')
+    expect(onRespondElicitation).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('名称'), {target: {value: 'demo'}})
+    fireEvent.change(screen.getByLabelText('环境'), {target: {value: 'prod'}})
+    fireEvent.change(screen.getByLabelText('年龄'), {target: {value: '1.5'}})
+    fireEvent.click(screen.getByRole('button', {name: '接受'}))
+    expect(screen.getByRole('alert')).toHaveTextContent('年龄必须是整数')
+
+    fireEvent.change(screen.getByLabelText('年龄'), {target: {value: '3'}})
+    fireEvent.click(screen.getByLabelText('同意'))
+    fireEvent.click(screen.getByLabelText('标签 A'))
+    fireEvent.click(screen.getByRole('button', {name: '接受'}))
+    await waitFor(() => expect(onRespondElicitation).toHaveBeenCalledWith('el-1', 'accept', {
+      name: 'demo', age: 3, agree: true, env: 'prod', tags: ['a'],
+    }))
+    expect(await screen.findByText('已提交：接受')).toBeInTheDocument()
+  })
+
+  it('URL 模式 MCP 授权支持打开链接以及接受拒绝取消', async () => {
+    const onRespondElicitation = vi.fn().mockResolvedValue(true)
+    const view = renderView({
+      onRespondElicitation,
+      chat: chatState([{
+        id: 'el-url', kind: 'elicitation',
+        elicitation: {requestId: 'el-url', serverName: 'demo', mode: 'url', message: '请授权', url: 'https://example.com/auth', elicitationId: 'auth-1'},
+      }]),
+    })
+    expect(screen.getByText('https://example.com/auth')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', {name: '打开链接'}))
+    expect(runtime.BrowserOpenURL).toHaveBeenCalledWith('https://example.com/auth')
+    fireEvent.click(screen.getByRole('button', {name: '拒绝'}))
+    await waitFor(() => expect(onRespondElicitation).toHaveBeenCalledWith('el-url', 'decline', undefined))
+    view.unmount()
+
+    const second = vi.fn().mockResolvedValue(true)
+    renderView({
+      onRespondElicitation: second,
+      chat: chatState([
+        {id: 'el-a', kind: 'elicitation', elicitation: {requestId: 'el-a', mode: 'url', message: 'A', url: 'https://a', elicitationId: 'a'}},
+        {id: 'el-b', kind: 'elicitation', elicitation: {requestId: 'el-b', mode: 'unsupported', message: 'B'}},
+      ]),
+    })
+    expect(screen.getAllByTestId(/^agent-elicitation-/).map((item) => item.getAttribute('data-testid'))).toEqual(['agent-elicitation-el-a', 'agent-elicitation-el-b'])
+    // 不支持的授权模式不显示接受按钮，仅允许拒绝或取消。
+    const cardB = screen.getByTestId('agent-elicitation-el-b')
+    expect(within(cardB).queryByRole('button', {name: '接受'})).not.toBeInTheDocument()
+    fireEvent.click(within(cardB).getByRole('button', {name: '取消'}))
+    await waitFor(() => expect(second).toHaveBeenCalledWith('el-b', 'cancel', undefined))
+  })
+
+  it('MCP 授权提交失败时显示错误并允许重试', async () => {
+    const onRespondElicitation = vi.fn().mockResolvedValue(false)
+    renderView({
+      onRespondElicitation,
+      chat: chatState([{
+        id: 'el-1', kind: 'elicitation',
+        elicitation: {requestId: 'el-1', mode: 'url', message: '请授权', url: 'https://example.com'},
+      }]),
+    })
+    fireEvent.click(screen.getByRole('button', {name: '接受'}))
+    expect(await screen.findByRole('alert')).toHaveTextContent('提交失败，请重试')
+    expect(onRespondElicitation).toHaveBeenCalledWith('el-1', 'accept', undefined)
+  })
+
+  it('切换会话后未处理的 MCP 授权请求仍可操作', async () => {
+    const onRespondElicitation = vi.fn().mockResolvedValue(true)
+    const pendingItem: AgentChatItem = {
+      id: 'el-1', kind: 'elicitation',
+      elicitation: {requestId: 'el-1', mode: 'url', message: '请授权', url: 'https://example.com'},
+    }
+    const view = renderView({
+      session: session({id: 'session-1'}),
+      onRespondElicitation,
+      chat: chatState([pendingItem]),
+    })
+    view.rerender(cloneElement(view.element, {
+      session: session({id: 'session-2'}),
+      chat: chatState([{id: 'other', kind: 'assistant', text: '另一个会话'}]),
+    }))
+    expect(screen.queryByTestId('agent-elicitation-el-1')).not.toBeInTheDocument()
+    view.rerender(cloneElement(view.element, {
+      session: session({id: 'session-1'}),
+      chat: chatState([pendingItem]),
+    }))
+    fireEvent.click(screen.getByRole('button', {name: '接受'}))
+    await waitFor(() => expect(onRespondElicitation).toHaveBeenCalledWith('el-1', 'accept', undefined))
+  })
+
+  it('/review 打开审查目标对话框并校验后提交', async () => {
+    const onStartReview = vi.fn().mockResolvedValue(true)
+    renderView({session: session({agent: 'codex'}), onStartReview})
+    const input = screen.getByLabelText('代理聊天输入框')
+    fireEvent.change(input, {target: {value: '/review '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('代码审查')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByLabelText('基准分支'))
+    fireEvent.click(within(dialog).getByRole('button', {name: '开始审查'}))
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('请填写基准分支')
+    expect(onStartReview).not.toHaveBeenCalled()
+    fireEvent.change(within(dialog).getByLabelText('基准分支名称'), {target: {value: 'main'}})
+    fireEvent.click(within(dialog).getByRole('button', {name: '开始审查'}))
+    await waitFor(() => expect(onStartReview).toHaveBeenCalledWith({type: 'baseBranch', branch: 'main'}))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
+  it('/review 支持提交与自定义目标并显示审查标记', async () => {
+    const onStartReview = vi.fn().mockResolvedValue(true)
+    const view = renderView({session: session({agent: 'codex'}), onStartReview})
+    const input = screen.getByLabelText('代理聊天输入框')
+    fireEvent.change(input, {target: {value: '/review '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    let dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByLabelText('提交'))
+    fireEvent.change(within(dialog).getByLabelText('提交 SHA'), {target: {value: 'abc123'}})
+    fireEvent.click(within(dialog).getByRole('button', {name: '开始审查'}))
+    await waitFor(() => expect(onStartReview).toHaveBeenCalledWith({type: 'commit', sha: 'abc123'}))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    fireEvent.change(input, {target: {value: '/review '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByLabelText('自定义说明'))
+    fireEvent.change(within(dialog).getByLabelText('自定义审查说明'), {target: {value: '检查错误处理'}})
+    fireEvent.click(within(dialog).getByRole('button', {name: '开始审查'}))
+    await waitFor(() => expect(onStartReview).toHaveBeenCalledWith({type: 'custom', instructions: '检查错误处理'}))
+    view.rerender(cloneElement(view.element, {chat: chatState([{
+      id: 'review-1', kind: 'notice',
+      notice: {kind: 'review', level: 'info', text: '开始代码审查', details: '未提交变更'},
+    }])}))
+    expect(screen.getByTestId('agent-review-review-1')).toHaveTextContent('开始代码审查（未提交变更）')
+  })
+
+  it('会话目标面板显示目标、状态和用量，无目标时隐藏', () => {
+    const view = renderView({
+      session: session({
+        agent: 'codex',
+        goal: {objective: '完成重构', status: 'active', tokensUsed: 120, tokenBudget: 5000, timeUsedSeconds: 65},
+      }),
+    })
+    expect(screen.getByTestId('agent-goal-panel')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-goal-objective')).toHaveTextContent('完成重构')
+    expect(screen.getByText('进行中')).toBeInTheDocument()
+    expect(screen.getByTestId('agent-goal-tokens')).toHaveTextContent('120 / 5000 tokens')
+    expect(screen.getByTestId('agent-goal-time')).toHaveTextContent('耗时 1 分 5 秒')
+
+    view.rerender(cloneElement(view.element, {session: session({agent: 'codex'})}))
+    expect(screen.queryByTestId('agent-goal-panel')).not.toBeInTheDocument()
+  })
+
+  it('/goal 设置、清除和查看目标', async () => {
+    const onSetGoal = vi.fn().mockResolvedValue(true)
+    const onClearGoal = vi.fn().mockResolvedValue(true)
+    const view = renderView({session: session({agent: 'codex'}), onSetGoal, onClearGoal})
+    const input = screen.getByLabelText('代理聊天输入框')
+    fireEvent.change(input, {target: {value: '/goal 完成重构'}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    await waitFor(() => expect(onSetGoal).toHaveBeenCalledWith('完成重构'))
+    fireEvent.change(input, {target: {value: '/goal clear'}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    await waitFor(() => expect(onClearGoal).toHaveBeenCalled())
+
+    view.rerender(cloneElement(view.element, {session: session({agent: 'codex', goal: {objective: '目标A', status: 'paused'}})}))
+    fireEvent.change(input, {target: {value: '/goal '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    expect(await screen.findByTestId('agent-composer-notice')).toHaveTextContent('当前目标：目标A（已暂停）')
+  })
+
+  it('/rename、/archive、/delete 命令和二次确认', async () => {
+    const onRenameChat = vi.fn().mockResolvedValue(true)
+    const onArchiveChat = vi.fn().mockResolvedValue(true)
+    const onDeleteChat = vi.fn().mockResolvedValue(true)
+    renderView({session: session({agent: 'codex'}), onRenameChat, onArchiveChat, onDeleteChat})
+    const input = screen.getByLabelText('代理聊天输入框')
+    fireEvent.change(input, {target: {value: '/rename 新名称'}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    await waitFor(() => expect(onRenameChat).toHaveBeenCalledWith('新名称'))
+    fireEvent.change(input, {target: {value: '/rename '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    expect(await screen.findByTestId('agent-composer-notice')).toHaveTextContent('用法：/rename 新名称')
+
+    fireEvent.change(input, {target: {value: '/archive '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    let dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('归档当前会话？')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', {name: '取消'}))
+    expect(onArchiveChat).not.toHaveBeenCalled()
+    fireEvent.change(input, {target: {value: '/archive '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', {name: '归档'}))
+    await waitFor(() => expect(onArchiveChat).toHaveBeenCalled())
+
+    fireEvent.change(input, {target: {value: '/delete '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('删除当前会话？')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', {name: '继续删除'}))
+    dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('再次确认删除？')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', {name: '取消'}))
+    expect(onDeleteChat).not.toHaveBeenCalled()
+    fireEvent.change(input, {target: {value: '/delete '}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', {name: '继续删除'}))
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', {name: '确认删除'}))
+    await waitFor(() => expect(onDeleteChat).toHaveBeenCalled())
+  })
+
+  it('命令面板显示压缩说明、审查、重命名、归档、删除和目标入口', async () => {
+    const user = userEvent.setup()
+    const view = renderView({session: session({agent: 'codex', commands: []})})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    for (const name of ['/compact', '/review', '/rename', '/archive', '/delete', '/goal']) {
+      expect(screen.getByText(name)).toBeInTheDocument()
+    }
+    view.unmount()
+
+    const claude = renderView({session: session({commands: []})})
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/')
+    expect(screen.getByText('/compact')).toBeInTheDocument()
+    expect(screen.queryByText('/review')).not.toBeInTheDocument()
+    claude.unmount()
+  })
+
+  it('Claude 支持带说明压缩，Codex 带说明时提示将忽略', async () => {
+    const onCompact = vi.fn()
+    const claude = renderView({onCompact})
+    const input = screen.getByLabelText('代理聊天输入框')
+    fireEvent.change(input, {target: {value: '/compact 保留接口设计'}})
+    fireEvent.keyDown(input, {key: 'Enter', code: 'Enter'})
+    expect(onCompact).toHaveBeenCalledWith('保留接口设计')
+    claude.unmount()
+
+    const codexCompact = vi.fn()
+    renderView({session: session({agent: 'codex'}), onCompact: codexCompact})
+    const codexInput = screen.getByLabelText('代理聊天输入框')
+    fireEvent.change(codexInput, {target: {value: '/compact 保留接口设计'}})
+    fireEvent.keyDown(codexInput, {key: 'Enter', code: 'Enter'})
+    expect(codexCompact).toHaveBeenCalledWith('保留接口设计')
+    expect(screen.getByTestId('agent-composer-notice')).toHaveTextContent('Codex 不支持压缩说明，将忽略说明并执行普通压缩')
+  })
+
+  it('技能列表更新后命令面板显示刷新后的技能', async () => {
+    const user = userEvent.setup()
+    const view = renderView({session: session({agent: 'codex', commands: [], skills: []})})
+    view.rerender(cloneElement(view.element, {
+      session: session({agent: 'codex', commands: [], skills: [{name: 'fresh-skill', description: '新技能'}]}),
+    }))
+    await user.type(screen.getByLabelText('代理聊天输入框'), '/fresh')
+    expect(screen.getByText('/fresh-skill')).toBeInTheDocument()
+  })
+
+  describe('本地文件链接', () => {
+    const imageLink: AgentFileLink = {kind: 'image', name: '截图.png', path: '截图.png', url: '/agent-task-files/task-1/%E6%88%AA%E5%9B%BE.png', size: 1234}
+    const htmlLink: AgentFileLink = {kind: 'html', name: 'demo.html', path: 'demo.html', url: '/agent-task-files/task-1/demo.html', size: 2048}
+    const fileLink: AgentFileLink = {kind: 'file', name: '报告.pdf', path: '报告.pdf', url: '/agent-task-files/task-1/%E6%8A%A5%E5%91%8A.pdf', size: 4096}
+
+    it('识别本地路径并过滤危险协议，外部链接保持原行为', async () => {
+      const resolveAgentFileLink = vi.fn(async (_taskId: string, target: string) => ({...fileLink, name: target}))
+      renderView({
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[绝对](/tmp/a.txt) [文件](file:///tmp/b.txt) [Windows](<C:\\tmp\\c.txt>) ![图](<my file.png>) [危险](javascript:alert(1)) [数据](data:text/html,hi) [外链](https://example.com)'}]),
+        resolveAgentFileLink,
+      })
+      await waitFor(() => expect(resolveAgentFileLink).toHaveBeenCalledWith('task-1', '/tmp/a.txt'))
+      expect(resolveAgentFileLink.mock.calls.map((call) => call[1])).toEqual(expect.arrayContaining(['/tmp/a.txt', 'file:///tmp/b.txt', 'C:\\tmp\\c.txt', 'my file.png']))
+      expect(screen.queryByRole('link', {name: '危险'})).not.toBeInTheDocument()
+      expect(screen.queryByRole('link', {name: '数据'})).not.toBeInTheDocument()
+      const external = screen.getByRole('link', {name: '外链'})
+      fireEvent.click(external)
+      expect(runtime.BrowserOpenURL).toHaveBeenCalledWith('https://example.com')
+    })
+
+    it('流式输出期间不解析本地文件链接，完成后才解析', async () => {
+      const resolveAgentFileLink = vi.fn(async () => fileLink)
+      const view = renderView({
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[报告](报告.pdf)', streaming: true}]),
+        resolveAgentFileLink,
+      })
+      expect(screen.getByRole('link', {name: '报告'})).toBeInTheDocument()
+      expect(resolveAgentFileLink).not.toHaveBeenCalled()
+      view.rerender(cloneElement(view.element, {
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[报告](报告.pdf)', streaming: false}]),
+      }))
+      await waitFor(() => expect(resolveAgentFileLink).toHaveBeenCalledWith('task-1', '报告.pdf'))
+    })
+
+    it('本地图片内嵌显示、点击复用图片放大弹层，加载失败退回原链接', async () => {
+      const resolveAgentFileLink = vi.fn(async () => imageLink)
+      renderView({
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '![截图](截图.png)'}]),
+        resolveAgentFileLink,
+      })
+      const image = await screen.findByRole('img', {name: '截图'})
+      expect(image).toHaveAttribute('src', imageLink.url)
+      expect(image).toHaveAttribute('loading', 'lazy')
+      fireEvent.click(image)
+      expect(screen.getByTestId('agent-image-lightbox')).toBeInTheDocument()
+      fireEvent.click(screen.getByLabelText('关闭图片预览'))
+      expect(screen.queryByTestId('agent-image-lightbox')).not.toBeInTheDocument()
+      fireEvent.error(image)
+      expect(screen.getByRole('link', {name: '截图'})).toBeInTheDocument()
+    })
+
+    it('本地 HTML 使用隔离 sandbox iframe，支持放大关闭与失败重试', async () => {
+      const resolveAgentFileLink = vi.fn(async () => htmlLink)
+      renderView({
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[页面](demo.html)'}]),
+        resolveAgentFileLink,
+      })
+      const frame = await screen.findByTitle('页面预览 demo.html')
+      expect(frame).toHaveAttribute('src', htmlLink.url)
+      expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-popups allow-modals')
+      expect(frame.getAttribute('referrerpolicy')).toBe('unsafe-url')
+      expect(frame.getAttribute('sandbox')).not.toContain('allow-same-origin')
+      fireEvent.click(screen.getByRole('button', {name: /放大/}))
+      expect(screen.getByTestId('agent-html-lightbox')).toBeInTheDocument()
+      fireEvent.click(screen.getByLabelText('关闭页面预览'))
+      expect(screen.queryByTestId('agent-html-lightbox')).not.toBeInTheDocument()
+      fireEvent.error(screen.getByTitle('页面预览 demo.html'))
+      expect(screen.getByText('页面无法预览')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', {name: '重试'}))
+      expect(screen.getByTitle('页面预览 demo.html')).toBeInTheDocument()
+    })
+
+    it('其他本地文件点击触发另存为，展示成功与失败提示', async () => {
+      const resolveAgentFileLink = vi.fn(async () => fileLink)
+      const saveAgentFile = vi.fn().mockResolvedValueOnce('/home/demo/报告.pdf').mockRejectedValueOnce(new Error('磁盘已满'))
+      renderView({
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[报告](报告.pdf)'}]),
+        resolveAgentFileLink,
+        saveAgentFile,
+      })
+      const link = await screen.findByRole('link', {name: '报告'})
+      fireEvent.click(link)
+      await waitFor(() => expect(screen.getByTestId('agent-file-notice')).toHaveTextContent('已保存文件：/home/demo/报告.pdf'))
+      fireEvent.click(screen.getByRole('link', {name: '报告'}))
+      await waitFor(() => expect(screen.getByTestId('agent-file-notice')).toHaveTextContent('保存文件失败：磁盘已满'))
+    })
+
+    it('另存为取消不显示失败提示，重复渲染复用解析结果且不可见时不加载', async () => {
+      let observerCallback: IntersectionObserverCallback | undefined
+      class MockIntersectionObserver {
+        constructor(callback: IntersectionObserverCallback) { observerCallback = callback }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      vi.stubGlobal('IntersectionObserver', MockIntersectionObserver)
+      const resolveAgentFileLink = vi.fn(async () => fileLink)
+      const saveAgentFile = vi.fn().mockResolvedValue('')
+      const view = renderView({
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[报告](报告.pdf)'}]),
+        resolveAgentFileLink,
+        saveAgentFile,
+      })
+      expect(resolveAgentFileLink).not.toHaveBeenCalled()
+      act(() => {
+        observerCallback?.([{isIntersecting: true} as IntersectionObserverEntry], {} as IntersectionObserver)
+      })
+      const link = await screen.findByRole('link', {name: '报告'})
+      expect(resolveAgentFileLink).toHaveBeenCalledTimes(1)
+      fireEvent.click(link)
+      await waitFor(() => expect(saveAgentFile).toHaveBeenCalledWith('task-1', '报告.pdf'))
+      expect(screen.queryByTestId('agent-file-notice')).not.toBeInTheDocument()
+      view.rerender(cloneElement(view.element, {
+        chat: chatState([{id: 'a1', kind: 'assistant', text: '[报告](报告.pdf)'}]),
+      }))
+      expect(resolveAgentFileLink).toHaveBeenCalledTimes(1)
+      vi.unstubAllGlobals()
+    })
   })
 })

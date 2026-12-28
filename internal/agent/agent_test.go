@@ -19,7 +19,6 @@ func newTestSession(agentKind string) (*Session, *[]Event) {
 		done:              make(chan struct{}),
 		pendingRPC:        make(map[string]chan rpcResponse),
 		pendingApprovals:  make(map[string]pendingApproval),
-		allowedTools:      make(map[string]bool),
 		questionToolUses:  make(map[string]bool),
 		pendingSteerUUIDs: make(map[string]bool),
 		publish: func(event Event) {
@@ -106,11 +105,12 @@ func TestClaudeStreamAndAssistantEvents(t *testing.T) {
 	}
 }
 
-func TestClaudeApprovalRequestAndAutoAllow(t *testing.T) {
+func TestClaudeApprovalRequestDoesNotAutoAllowByToolName(t *testing.T) {
 	session, events := newTestSession(AgentClaude)
 	session.handleClaudeLine([]byte(`{
 		"type":"control_request","request_id":"req-1",
-		"request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"ls"}}
+		"request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"ls"},
+			"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"session"}]}
 	}`))
 	if _, found := session.pendingApprovals["req-1"]; !found {
 		t.Fatal("审批请求未记录")
@@ -118,17 +118,23 @@ func TestClaudeApprovalRequestAndAutoAllow(t *testing.T) {
 	if !containsString(eventTypes(*events), EventApprovalRequested) {
 		t.Fatalf("事件类型 = %#v", eventTypes(*events))
 	}
+	buffer := &bufferWriteCloser{}
+	session.process = &process{stdin: buffer}
+	if err := session.RespondApproval("req-1", DecisionAllowSession); err != nil {
+		t.Fatalf("RespondApproval() error = %v", err)
+	}
+	if !strings.Contains(buffer.String(), `"updatedPermissions"`) {
+		t.Fatalf("始终允许响应 = %s", buffer.String())
+	}
 
-	session.allowedTools["Bash"] = true
+	// 后续同类调用仍会再次进入审批，不再按工具名整体放行。
 	before := len(*events)
 	session.handleClaudeLine([]byte(`{
 		"type":"control_request","request_id":"req-2",
 		"request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"pwd"}}
 	}`))
-	for _, event := range (*events)[before:] {
-		if event.Type == EventApprovalRequested {
-			t.Fatal("会话放行后仍出现审批事件")
-		}
+	if !containsString(eventTypes((*events)[before:]), EventApprovalRequested) {
+		t.Fatalf("后续同类调用未出现审批事件: %#v", eventTypes((*events)[before:]))
 	}
 }
 
@@ -264,7 +270,8 @@ func TestResumedSessionSuppressesReplayEvents(t *testing.T) {
 }
 
 func TestClaudeSetModeWritesControlRequest(t *testing.T) {
-	session, _ := newTestSession(AgentClaude)
+	session, events := newTestSession(AgentClaude)
+	t.Cleanup(func() { close(session.done) })
 	buffer := &bufferWriteCloser{}
 	session.process = &process{stdin: buffer}
 	if err := session.SetMode(settings.AgentChatPermissionModeApproval); err != nil {
@@ -274,8 +281,32 @@ func TestClaudeSetModeWritesControlRequest(t *testing.T) {
 	if !strings.Contains(output, `"subtype":"set_permission_mode"`) || !strings.Contains(output, `"mode":"default"`) {
 		t.Fatalf("Claude 权限切换输出 = %s", output)
 	}
+	// 等待 CLI 确认前保持原模式。
+	if session.Mode != settings.AgentChatPermissionModeBypass {
+		t.Fatalf("确认前会话模式 = %q", session.Mode)
+	}
+	var request struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &request); err != nil || request.RequestID == "" {
+		t.Fatalf("解析权限切换请求失败: %v %s", err, output)
+	}
+	session.handleClaudeLine([]byte(`{"type":"control_response","response":{"subtype":"success","request_id":"` + request.RequestID + `","response":{}}}`))
 	if session.Mode != settings.AgentChatPermissionModeApproval {
-		t.Fatalf("会话模式 = %q", session.Mode)
+		t.Fatalf("确认后会话模式 = %q", session.Mode)
+	}
+	foundState := false
+	for _, event := range *events {
+		if event.Type != EventSessionState {
+			continue
+		}
+		var data SessionStateData
+		if json.Unmarshal(event.Data, &data) == nil && data.Mode == string(settings.AgentChatPermissionModeApproval) {
+			foundState = true
+		}
+	}
+	if !foundState {
+		t.Fatalf("确认后未发出新模式 session.state: %#v", eventTypes(*events))
 	}
 }
 
@@ -551,5 +582,20 @@ func TestAddAttachmentCopiesOutsideAndReferencesInside(t *testing.T) {
 	}
 	if _, err := os.Stat(inside.Path); err != nil {
 		t.Fatalf("任务目录内附件不应被删除: %v", err)
+	}
+}
+
+func TestClaudeUnknownControlRequestReturnsError(t *testing.T) {
+	session, _ := newTestSession(AgentClaude)
+	buffer := &bufferWriteCloser{}
+	session.process = &process{stdin: buffer}
+	session.handleClaudeLine([]byte(`{"type":"control_request","request_id":"req-unknown","request":{"subtype":"some_new_request","value":1}}`))
+
+	output := buffer.String()
+	if !strings.Contains(output, `"subtype":"error"`) || !strings.Contains(output, `"request_id":"req-unknown"`) || !strings.Contains(output, `unsupported control request: some_new_request`) {
+		t.Fatalf("未知控制请求应返回错误响应，实际输出: %s", output)
+	}
+	if session.badLines != 0 {
+		t.Fatalf("未知控制请求不应计入坏行，badLines=%d", session.badLines)
 	}
 }

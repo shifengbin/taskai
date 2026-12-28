@@ -1,11 +1,17 @@
 package com.taskai.remote.state
 
+import android.Manifest
 import android.app.Application
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,11 +21,15 @@ import com.taskai.remote.SharedPreferencesCredentialStorage
 import com.taskai.remote.model.AgentChatItem
 import com.taskai.remote.model.AgentChatState
 import com.taskai.remote.model.AgentEvent
+import com.taskai.remote.model.AgentFileLink
 import com.taskai.remote.model.AgentHistoryItem
 import com.taskai.remote.model.AgentHistoryPage
 import com.taskai.remote.model.AgentHistorySummary
 import com.taskai.remote.model.AgentInputPart
+import com.taskai.remote.model.AgentMCPServer
 import com.taskai.remote.model.AgentQuestionAnswer
+import com.taskai.remote.model.AgentReviewTarget
+import com.taskai.remote.model.AgentRewindFilesResult
 import com.taskai.remote.model.AgentSessionInfo
 import com.taskai.remote.model.AgentSessionSnapshot
 import com.taskai.remote.model.AgentSideQuestionEntry
@@ -56,6 +66,7 @@ import com.taskai.remote.model.TerminalEvent
 import com.taskai.remote.model.TerminalFontCandidate
 import com.taskai.remote.model.TerminalInfo
 import com.taskai.remote.model.TerminalSnapshot
+import com.taskai.remote.net.AgentFileHttpResponse
 import com.taskai.remote.net.ConnectionState
 import com.taskai.remote.net.call
 import com.taskai.remote.net.RemoteApiClient
@@ -117,6 +128,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     val serverUrl: StateFlow<String> = _serverUrl
 
     private val api = RemoteApiClient(baseUrlProvider = { _serverUrl.value }, sessionStore = sessionStore)
+    private val agentFileCache = AgentFileCache()
 
     private val _sessionGate = MutableStateFlow(SessionGate.CHECKING)
     val sessionGate: StateFlow<SessionGate> = _sessionGate
@@ -330,6 +342,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         autoSteeringSessions.clear()
         lastVisualReportAt.clear()
         pendingStartFeedback.clear()
+        agentFileCache.clear()
         _startFeedback.value = null
         _initialDataLoaded.value = false
         firstConnectionHandled = false
@@ -1777,7 +1790,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             try {
-                api.callVoid("RespondAgentApproval", s(session.taskId), s(session.id), s(requestId), s(decision))
+                api.respondAgentApproval(session.taskId, session.id, requestId, decision)
             } catch (error: Exception) {
                 showError(error)
             }
@@ -1813,13 +1826,20 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setAgentPermissionMode(session: AgentSessionRecord, mode: String) {
+        val previous = session.info.mode
         _agentSessions.update { current ->
             current.map { if (it.id == session.id) it.copy(info = it.info.copy(mode = mode)) else it }
         }
         viewModelScope.launch {
             try {
-                api.callVoid("SetAgentPermissionMode", s(session.taskId), s(session.id), s(mode))
+                api.setAgentPermissionMode(session.taskId, session.id, mode)
             } catch (error: Exception) {
+                // 请求被拒绝时恢复原模式，避免选择器停留在未生效的模式。
+                _agentSessions.update { current ->
+                    current.map {
+                        if (it.id == session.id && it.info.mode == mode) it.copy(info = it.info.copy(mode = previous)) else it
+                    }
+                }
                 showError(error)
             }
         }
@@ -1860,10 +1880,283 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun compactAgentChat(session: AgentSessionRecord) {
+    fun compactAgentChat(session: AgentSessionRecord, instruction: String = "") {
         viewModelScope.launch {
             try {
-                api.callVoid("CompactAgentChat", s(session.taskId), s(session.id))
+                api.compactAgentChat(session.taskId, session.id, instruction)
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    /** 还原 Claude 文件改动；失败时显示错误并返回 null，调用方应中止截断。 */
+    suspend fun rewindAgentChatFiles(session: AgentSessionRecord, messageId: String): AgentRewindFilesResult? {
+        return try {
+            api.rewindAgentChatFiles(session.taskId, session.id, messageId)
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    /** 刷新 MCP 状态；失败时保留旧列表并显示错误。 */
+    suspend fun refreshAgentChatMCP(session: AgentSessionRecord): List<AgentMCPServer>? {
+        return try {
+            val servers = api.refreshAgentChatMCP(session.taskId, session.id)
+            _agentSessions.update { current ->
+                current.map { if (it.id == session.id) it.copy(mcpServers = servers) else it }
+            }
+            servers
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    /** 响应 MCP 授权请求，成功后更新卡片状态并清除待处理标记。 */
+    suspend fun respondAgentElicitation(
+        session: AgentSessionRecord,
+        requestId: String,
+        action: String,
+        content: Map<String, Any?>? = null,
+    ): Boolean {
+        return try {
+            api.respondAgentChatElicitation(session.taskId, session.id, requestId, action, content)
+            _agentChatStates.update { current ->
+                current + (session.id to resolveAgentElicitation(current[session.id], requestId, action))
+            }
+            _agentSessions.update { current ->
+                current.map {
+                    if (it.id == session.id && it.status == "question") {
+                        it.copy(status = if (it.state == "working") "working" else "idle")
+                    } else {
+                        it
+                    }
+                }
+            }
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun startAgentChatReview(session: AgentSessionRecord, target: AgentReviewTarget): Boolean {
+        return try {
+            api.startAgentChatReview(session.taskId, session.id, target)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun renameAgentChat(session: AgentSessionRecord, name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            api.renameAgentChat(session.taskId, session.id, trimmed)
+            _agentSessions.update { current ->
+                current.map { if (it.id == session.id) it.copy(info = it.info.copy(title = trimmed)) else it }
+            }
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    private fun detachAgentSession(session: AgentSessionRecord) {
+        _agentSessions.update { current -> current.filterNot { it.id == session.id } }
+        _agentChatStates.update { it - session.id }
+        _agentQueues.update { it - session.id }
+        hydratedAgentSessions.remove(session.id)
+        removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
+    }
+
+    suspend fun archiveAgentChat(session: AgentSessionRecord): Boolean {
+        return try {
+            api.archiveAgentChat(session.taskId, session.id)
+            detachAgentSession(session)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun deleteAgentChat(session: AgentSessionRecord): Boolean {
+        return try {
+            api.deleteAgentChat(session.taskId, session.id)
+            detachAgentSession(session)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun setAgentChatGoal(session: AgentSessionRecord, objective: String): Boolean {
+        return try {
+            api.setAgentChatGoal(session.taskId, session.id, objective)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun clearAgentChatGoal(session: AgentSessionRecord): Boolean {
+        return try {
+            api.clearAgentChatGoal(session.taskId, session.id)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    suspend fun refreshAgentChatSkills(session: AgentSessionRecord): Boolean {
+        return try {
+            api.refreshAgentChatSkills(session.taskId, session.id)
+            true
+        } catch (error: Exception) {
+            showError(error)
+            false
+        }
+    }
+
+    // ------------------------- 本地文件链接与下载 -------------------------
+
+    fun remoteBaseUrl(): String? = api.baseUrl()
+
+    /** 解析代理消息中的本地文件目标；解析结果按任务和路径缓存。 */
+    suspend fun resolveAgentFileLink(taskId: String, target: String): AgentFileLink? {
+        return try {
+            agentFileCache.resolve(taskId, target) { normalized ->
+                api.resolveAgentFileLink(taskId, normalized)
+            }
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    /** 读取本地图片字节并缓存，解码交给界面层在后台线程完成。 */
+    suspend fun loadAgentFileImage(link: AgentFileLink): ByteArray? {
+        return try {
+            agentFileCache.image(link.url) { api.readAgentFile(link.url).bytes }
+        } catch (error: Exception) {
+            showError(error)
+            null
+        }
+    }
+
+    /** 读取 HTML 预览页面，失败时由预览组件显示重试入口。 */
+    suspend fun loadAgentFilePreview(url: String): AgentFileHttpResponse? {
+        return try {
+            api.readAgentFile(url)
+        } catch (error: Exception) {
+            if ((error as? RemoteException)?.status == 401) onAuthFailure()
+            null
+        }
+    }
+
+    /** WebView 请求拦截线程同步读取同目录资源并自动附带登录 Cookie。 */
+    fun fetchAgentFileResource(url: String, referer: String): AgentFileHttpResponse? {
+        return api.fetchAgentFileSync(url, referer)
+    }
+
+    /** 下载本地文件到手机“下载”目录，失败只提示消息不影响会话内容。 */
+    fun downloadAgentFile(link: AgentFileLink) {
+        viewModelScope.launch {
+            try {
+                val savedName = saveAgentFileToDownloads(link)
+                showMessage("已保存到下载目录：$savedName")
+            } catch (_: SecurityException) {
+                showErrorText("需要存储权限才能保存到下载目录")
+            } catch (error: Exception) {
+                showError(error)
+            }
+        }
+    }
+
+    /** 按系统版本保存到 MediaStore 下载目录或公共 Downloads 目录，重名自动加序号。 */
+    private suspend fun saveAgentFileToDownloads(link: AgentFileLink): String = withContext(Dispatchers.IO) {
+        val app = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = app.contentResolver
+            val existing = queryDownloadFileNames(resolver)
+            val fileName = uniqueDownloadFileName(link.name, existing)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, agentFileMimeType(fileName))
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val uri = resolver.insert(collection, values) ?: throw IllegalStateException("无法创建下载文件")
+            try {
+                val output = resolver.openOutputStream(uri) ?: throw IllegalStateException("无法写入下载文件")
+                output.use { api.downloadAgentFile(link.url, it) }
+                val completed = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, completed, null, null)
+            } catch (error: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw error
+            }
+            fileName
+        } else {
+            if (app.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                throw SecurityException("缺少存储权限")
+            }
+            @Suppress("DEPRECATION")
+            val directory = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (!directory.exists() && !directory.mkdirs()) {
+                throw IllegalStateException("无法创建下载目录")
+            }
+            val existing = directory.listFiles()?.map { it.name }?.toSet().orEmpty()
+            val fileName = uniqueDownloadFileName(link.name, existing)
+            val file = File(directory, fileName)
+            try {
+                FileOutputStream(file).use { output -> api.downloadAgentFile(link.url, output) }
+            } catch (error: Exception) {
+                runCatching { file.delete() }
+                throw error
+            }
+            android.media.MediaScannerConnection.scanFile(
+                app,
+                arrayOf(file.absolutePath),
+                arrayOf(agentFileMimeType(fileName)),
+                null,
+            )
+            fileName
+        }
+    }
+
+    private fun queryDownloadFileNames(resolver: android.content.ContentResolver): Set<String> {
+        val names = mutableSetOf<String>()
+        runCatching {
+            resolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    cursor.getString(0)?.takeIf { it.isNotBlank() }?.let { names.add(it) }
+                }
+            }
+        }
+        return names
+    }
+
+    fun stopAgentBackgroundTask(session: AgentSessionRecord, backgroundTaskId: String) {
+        viewModelScope.launch {
+            try {
+                api.callVoid("StopAgentChatBackgroundTask", s(session.taskId), s(session.id), s(backgroundTaskId))
             } catch (error: Exception) {
                 showError(error)
             }

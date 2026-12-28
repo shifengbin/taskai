@@ -60,6 +60,24 @@ export namespace agent {
 	        this.kind = source["kind"];
 	    }
 	}
+	export class CompactionEventData {
+	    state: string;
+	    trigger?: string;
+	    preTokens?: number;
+	    error?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new CompactionEventData(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.state = source["state"];
+	        this.trigger = source["trigger"];
+	        this.preTokens = source["preTokens"];
+	        this.error = source["error"];
+	    }
+	}
 	export class EffortLevel {
 	    value: string;
 	    description?: string;
@@ -151,6 +169,7 @@ export namespace agent {
 	    additions?: number;
 	    deletions?: number;
 	    diff?: string;
+	    compaction?: CompactionEventData;
 	
 	    static createFrom(source: any = {}) {
 	        return new HistoryItem(source);
@@ -173,12 +192,84 @@ export namespace agent {
 	        this.additions = source["additions"];
 	        this.deletions = source["deletions"];
 	        this.diff = source["diff"];
+	        this.compaction = this.convertValues(source["compaction"], CompactionEventData);
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class PlanStep {
+	    id: string;
+	    text: string;
+	    status: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new PlanStep(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.text = source["text"];
+	        this.status = source["status"];
+	    }
+	}
+	export class PlanState {
+	    steps?: PlanStep[];
+	    explanation?: string;
+	    text?: string;
+	    draft?: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new PlanState(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.steps = this.convertValues(source["steps"], PlanStep);
+	        this.explanation = source["explanation"];
+	        this.text = source["text"];
+	        this.draft = source["draft"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	export class HistoryPage {
 	    items: HistoryItem[];
 	    nextCursor: string;
 	    hasMore: boolean;
+	    plan?: PlanState;
 	
 	    static createFrom(source: any = {}) {
 	        return new HistoryPage(source);
@@ -189,6 +280,7 @@ export namespace agent {
 	        this.items = this.convertValues(source["items"], HistoryItem);
 	        this.nextCursor = source["nextCursor"];
 	        this.hasMore = source["hasMore"];
+	        this.plan = this.convertValues(source["plan"], PlanState);
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -231,6 +323,28 @@ export namespace agent {
 	        this.messageId = source["messageId"];
 	    }
 	}
+	export class MCPServerStatus {
+	    name: string;
+	    status: string;
+	    authStatus?: string;
+	    toolCount?: number;
+	    error?: string;
+	    url?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new MCPServerStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.status = source["status"];
+	        this.authStatus = source["authStatus"];
+	        this.toolCount = source["toolCount"];
+	        this.error = source["error"];
+	        this.url = source["url"];
+	    }
+	}
 	export class ModelInfo {
 	    value: string;
 	    displayName: string;
@@ -271,6 +385,8 @@ export namespace agent {
 		    return a;
 		}
 	}
+	
+	
 	export class QuestionAnswer {
 	    questionId: string;
 	    answers: string[];
@@ -283,6 +399,46 @@ export namespace agent {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.questionId = source["questionId"];
 	        this.answers = source["answers"];
+	    }
+	}
+	export class ReviewTarget {
+	    type: string;
+	    branch?: string;
+	    sha?: string;
+	    title?: string;
+	    instructions?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ReviewTarget(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.type = source["type"];
+	        this.branch = source["branch"];
+	        this.sha = source["sha"];
+	        this.title = source["title"];
+	        this.instructions = source["instructions"];
+	    }
+	}
+	export class RewindFilesResult {
+	    canRewind: boolean;
+	    filesChanged?: string[];
+	    insertions: number;
+	    deletions: number;
+	    skippedLinks: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new RewindFilesResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.canRewind = source["canRewind"];
+	        this.filesChanged = source["filesChanged"];
+	        this.insertions = source["insertions"];
+	        this.deletions = source["deletions"];
+	        this.skippedLinks = source["skippedLinks"];
 	    }
 	}
 	export class Skill {
@@ -462,6 +618,26 @@ export namespace application {
 
 export namespace desktopapi {
 	
+	export class AgentFileLink {
+	    kind: string;
+	    name: string;
+	    path: string;
+	    url: string;
+	    size: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new AgentFileLink(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.kind = source["kind"];
+	        this.name = source["name"];
+	        this.path = source["path"];
+	        this.url = source["url"];
+	        this.size = source["size"];
+	    }
+	}
 	export class GitLabProjectListResult {
 	    projects: gitlab.Project[];
 	    usesPlainHttp: boolean;

@@ -20,11 +20,15 @@ export function AddAgentAttachmentPaths(arg1:string,arg2:string,arg3:Array<strin
 
 export function AnswerAgentQuestion(arg1:string,arg2:string,arg3:string,arg4:Array<agent.QuestionAnswer>):Promise<void>;
 
+export function ArchiveAgentChat(arg1:string,arg2:string):Promise<void>;
+
 export function AskAgentSideQuestion(arg1:string,arg2:string,arg3:string,arg4:Array<agent.SideQuestionTurn>):Promise<string>;
 
 export function BeginRemoteAccessTOTPBinding():Promise<remote.TOTPBinding>;
 
 export function CheckAgentAttachmentPaths(arg1:Array<string>):Promise<Array<agent.AttachmentPathCheck>>;
+
+export function ClearAgentChatGoal(arg1:string,arg2:string):Promise<void>;
 
 export function ClearSelectedTerminal():Promise<void>;
 
@@ -36,7 +40,7 @@ export function CloseTerminal(arg1:string,arg2:string):Promise<void>;
 
 export function CommitTaskGitRepository(arg1:string,arg2:string,arg3:string):Promise<repositorygit.Repository>;
 
-export function CompactAgentChat(arg1:string,arg2:string):Promise<void>;
+export function CompactAgentChat(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function ConfirmRemoteAccessTOTPBinding(arg1:string):Promise<void>;
 
@@ -57,6 +61,8 @@ export function CreateTaskWithExtraInfoAndTemplateFields(arg1:string,arg2:string
 export function CreateTaskWithExtraInfoTemplateFieldsAndLifecycleChains(arg1:string,arg2:string,arg3:string,arg4:Array<task.TaskExtraInfo>,arg5:Record<string, any>,arg6:Record<task.LifecycleHook, string>):Promise<task.Task>;
 
 export function CreateTerminal(arg1:string,arg2:number,arg3:number):Promise<terminal.Info>;
+
+export function DeleteAgentChat(arg1:string,arg2:string):Promise<void>;
 
 export function DeleteExtraInfo(arg1:string):Promise<void>;
 
@@ -152,7 +158,13 @@ export function PublishTaskGitRepository(arg1:string,arg2:string):Promise<reposi
 
 export function ReadAgentSessionHistory(arg1:string,arg2:string,arg3:string,arg4:string):Promise<agent.HistoryPage>;
 
+export function RefreshAgentChatMCP(arg1:string,arg2:string):Promise<Array<agent.MCPServerStatus>>;
+
+export function RefreshAgentChatSkills(arg1:string,arg2:string):Promise<void>;
+
 export function RemoveAgentAttachment(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function RenameAgentChat(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function ReorderQuickInputs(arg1:Array<string>):Promise<Array<quickinput.QuickInput>>;
 
@@ -164,7 +176,11 @@ export function ReportTerminalVisualActivity(arg1:string,arg2:string):Promise<bo
 
 export function ResizeTerminal(arg1:string,arg2:string,arg3:number,arg4:number):Promise<void>;
 
+export function ResolveAgentFileLink(arg1:string,arg2:string):Promise<desktopapi.AgentFileLink>;
+
 export function RespondAgentApproval(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
+
+export function RespondAgentChatElicitation(arg1:string,arg2:string,arg3:string,arg4:string,arg5:Record<string, any>):Promise<void>;
 
 export function RespondPrivilegeRequest(arg1:string,arg2:string,arg3:boolean):Promise<void>;
 
@@ -176,7 +192,11 @@ export function RevokeAllRemoteAccessDevices():Promise<void>;
 
 export function RevokeRemoteAccessDevice(arg1:string):Promise<void>;
 
+export function RewindAgentChatFiles(arg1:string,arg2:string,arg3:string):Promise<agent.RewindFilesResult>;
+
 export function RunTaskCommand(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
+
+export function SaveAgentFile(arg1:string,arg2:string):Promise<string>;
 
 export function SaveDefaultLifecyclePreset(arg1:string):Promise<settings.Settings>;
 
@@ -208,6 +228,8 @@ export function SelectTerminal(arg1:string,arg2:string):Promise<void>;
 
 export function SendAgentMessage(arg1:string,arg2:string,arg3:Array<agent.InputPart>):Promise<void>;
 
+export function SetAgentChatGoal(arg1:string,arg2:string,arg3:string):Promise<void>;
+
 export function SetAgentEffort(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function SetAgentModel(arg1:string,arg2:string,arg3:string):Promise<void>;
@@ -220,11 +242,15 @@ export function SetTaskShelved(arg1:string,arg2:boolean):Promise<Array<task.Task
 
 export function StartAgentChat(arg1:string,arg2:string,arg3:string):Promise<agent.SessionInfo>;
 
+export function StartAgentChatReview(arg1:string,arg2:string,arg3:agent.ReviewTarget):Promise<void>;
+
 export function StartTask(arg1:string):Promise<task.Task>;
 
 export function StartUpdateDownload():Promise<void>;
 
 export function SteerAgentMessage(arg1:string,arg2:string,arg3:Array<agent.InputPart>):Promise<void>;
+
+export function StopAgentChatBackgroundTask(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function StoreAgentChatBackground(arg1:string):Promise<string>;
 

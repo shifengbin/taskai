@@ -1,4 +1,5 @@
 import type {AgentChatPermissionMode, AgentKind, RealtimeStatus} from './types'
+import {parseAgentSystemNotification} from './agent-notification'
 
 export type AgentSessionState = 'starting' | 'idle' | 'working' | 'exited'
 export type AgentSessionStatus = 'idle' | 'working' | 'unread' | 'error' | 'question'
@@ -47,11 +48,166 @@ export interface AgentSessionInfo {
   skills?: AgentSkill[]
 }
 
+export interface AgentTokenUsage {
+  inputTokens?: number
+  outputTokens?: number
+  cachedInputTokens?: number
+  cacheCreationInputTokens?: number
+  reasoningTokens?: number
+  totalTokens?: number
+}
+
+export interface AgentUsageCategory {
+  name: string
+  tokens: number
+}
+
+export interface AgentModelUsage {
+  inputTokens?: number
+  outputTokens?: number
+  cachedInputTokens?: number
+  cacheCreationInputTokens?: number
+  costUsd?: number
+}
+
+export interface AgentRateLimit {
+  kind?: string
+  scope?: string
+  name?: string
+  usedPercent?: number
+  windowDurationMins?: number
+  resetsAt?: number
+  status?: string
+  severity?: string
+}
+
+export interface AgentUsage {
+  source?: string
+  contextUsed?: number
+  contextMax?: number
+  contextPercentage?: number
+  categories?: AgentUsageCategory[]
+  last?: AgentTokenUsage
+  total?: AgentTokenUsage
+  costUsd?: number
+  modelUsage?: Record<string, AgentModelUsage>
+  turns?: number
+  durationMs?: number
+  limits?: AgentRateLimit[]
+}
+
+export interface AgentNoticeData {
+  kind: string
+  level?: 'info' | 'warning' | 'error'
+  text: string
+  details?: string
+  key?: string
+  taskId?: string
+  toolUseId?: string
+  status?: string
+  summary?: string
+  outputFile?: string
+  durationMs?: number
+}
+
+export interface AgentTaskEntry {
+  id: string
+  kind?: string
+  description?: string
+  subagentType?: string
+  status?: string
+  isBackgrounded?: boolean
+  parentId?: string
+  toolUseId?: string
+  stoppable?: boolean
+  summary?: string
+  error?: string
+  lastToolName?: string
+  tokens?: number
+  toolUses?: number
+  durationMs?: number
+  outputFile?: string
+}
+
+export interface AgentMCPServer {
+  name: string
+  status: string
+  authStatus?: string
+  toolCount?: number
+  error?: string
+  url?: string
+}
+
+export interface AgentGoal {
+  objective: string
+  status: string
+  tokensUsed?: number
+  tokenBudget?: number
+  timeUsedSeconds?: number
+  updatedAt?: number
+}
+
+export interface AgentElicitationOption {
+  value: string
+  label: string
+}
+
+export interface AgentElicitationField {
+  name: string
+  title?: string
+  description?: string
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'enum' | 'multiSelect'
+  required?: boolean
+  options?: AgentElicitationOption[]
+}
+
+export interface AgentElicitationSchema {
+  fields: AgentElicitationField[]
+}
+
+export interface AgentElicitationData {
+  requestId: string
+  serverName?: string
+  message?: string
+  mode: 'form' | 'url' | 'unsupported'
+  schema?: AgentElicitationSchema
+  url?: string
+  elicitationId?: string
+}
+
+export interface AgentReviewTarget {
+  type: 'uncommittedChanges' | 'baseBranch' | 'commit' | 'custom'
+  branch?: string
+  sha?: string
+  title?: string
+  instructions?: string
+}
+
+export interface AgentFileRewindResult {
+  canRewind: boolean
+  filesChanged?: string[]
+  insertions: number
+  deletions: number
+  skippedLinks: number
+}
+
+export interface AgentFileLink {
+  kind: 'image' | 'html' | 'file'
+  name: string
+  path: string
+  url: string
+  size: number
+}
+
 export interface AgentSessionRecord extends AgentSessionInfo {
   status: AgentSessionStatus
   alias?: string
   readOnly?: boolean
   error?: string
+  usage?: AgentUsage
+  tasks?: AgentTaskEntry[]
+  mcpServers?: AgentMCPServer[]
+  goal?: AgentGoal
 }
 
 /** 返回模型可用的思考等级列表；不支持或缺少元数据时返回空数组。 */
@@ -78,6 +234,55 @@ export function agentEffortSupported(
   return agentModelEffortLevels(selected).some((level) => level.value === effort)
 }
 
+export interface AgentPermissionModeOption {
+  value: AgentChatPermissionMode
+  label: string
+  description: string
+}
+
+const claudePermissionModeOptions: AgentPermissionModeOption[] = [
+  {value: 'bypass', label: '跳过权限', description: '不询问，直接使用完整权限'},
+  {value: 'approval', label: '需要审批', description: '执行敏感操作前逐项确认'},
+  {value: 'acceptEdits', label: '自动接受编辑', description: '自动允许文件修改，命令仍需审批'},
+  {value: 'plan', label: '仅规划', description: '只分析和制定计划，不修改文件'},
+  {value: 'dontAsk', label: '不询问直接拒绝', description: '需要审批的操作直接拒绝'},
+  {value: 'auto', label: '自动审查', description: '由分类器审查后自动执行'},
+]
+
+const codexPermissionModeOptions: AgentPermissionModeOption[] = [
+  {value: 'bypass', label: '跳过权限', description: '不询问，直接使用完整权限'},
+  {value: 'approval', label: '需要审批', description: '执行敏感操作前逐项确认'},
+  {value: 'readOnly', label: '只读分析', description: '只读沙箱，修改文件需审批'},
+]
+
+/** 按代理返回会话可选的权限模式及说明。 */
+export function agentPermissionModeOptions(agent: AgentKind): AgentPermissionModeOption[] {
+  return agent === 'codex' ? codexPermissionModeOptions : claudePermissionModeOptions
+}
+
+/** 返回权限模式的展示名称；未知模式回退为原始值。 */
+export function agentPermissionModeLabel(mode: AgentChatPermissionMode | string, agent?: AgentKind): string {
+  const options = agent
+    ? agentPermissionModeOptions(agent)
+    : [...claudePermissionModeOptions, ...codexPermissionModeOptions]
+  const found = options.find((option) => option.value === mode)
+  if (found) {
+    return found.label
+  }
+  return mode || '跳过权限'
+}
+
+/** 规范化会话权限模式；未知值或该代理不支持的值回退为跳过权限。 */
+export function normalizeAgentPermissionMode(mode: unknown, agent?: AgentKind): AgentChatPermissionMode {
+  if (typeof mode !== 'string') {
+    return 'bypass'
+  }
+  const options = agent
+    ? agentPermissionModeOptions(agent)
+    : [...claudePermissionModeOptions, ...codexPermissionModeOptions]
+  return options.some((option) => option.value === mode) ? mode as AgentChatPermissionMode : 'bypass'
+}
+
 export interface AgentHistorySummary {
   agent: AgentKind
   sessionRef: string
@@ -87,10 +292,24 @@ export interface AgentHistorySummary {
   alias?: string
 }
 
+export interface AgentPlanStep {
+  id: string
+  text: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface AgentPlan {
+  steps?: AgentPlanStep[]
+  explanation?: string
+  text?: string
+  draft?: boolean
+}
+
 export interface AgentHistoryPage {
   items: AgentChatItem[]
   nextCursor: string
   hasMore: boolean
+  plan?: AgentPlan
 }
 
 export interface AgentTruncatePlan {
@@ -200,6 +419,19 @@ export interface AgentApproval {
   toolName?: string
   input?: unknown
   options: string[]
+  allowSession?: boolean
+  cwd?: string
+  commandActions?: unknown
+  approvalKind?: string
+  grantRoot?: string
+  permissions?: unknown
+  blockedPath?: string
+  decisionReason?: string
+  agentId?: string
+  toolUseId?: string
+  execPolicyAmendment?: string[]
+  networkPolicyAmendments?: unknown
+  plan?: string
 }
 
 export interface AgentQuestion {
@@ -226,9 +458,22 @@ export interface AgentPrivilegeRequest {
   agent?: string
 }
 
+export interface AgentToolImage {
+  mediaType?: string
+  dataUrl: string
+  name?: string
+}
+
+export interface AgentCompaction {
+  state: 'started' | 'idle' | 'completed' | 'failed'
+  trigger?: string
+  preTokens?: number
+  error?: string
+}
+
 export interface AgentChatItem {
   id: string
-  kind: 'user' | 'assistant' | 'reasoning' | 'tool' | 'error' | 'approval' | 'question' | 'privilege'
+  kind: 'user' | 'assistant' | 'reasoning' | 'tool' | 'error' | 'approval' | 'question' | 'elicitation' | 'privilege' | 'compaction' | 'notice'
   text?: string
   streaming?: boolean
   name?: string
@@ -243,8 +488,15 @@ export interface AgentChatItem {
   additions?: number
   deletions?: number
   diff?: string
+  images?: AgentToolImage[]
+  imagesOmitted?: number
+  compaction?: AgentCompaction
+  notice?: AgentNoticeData
+  parentToolUseId?: string
+  subagentItems?: AgentChatItem[]
   request?: AgentApproval
   questions?: AgentQuestion[]
+  elicitation?: AgentElicitationData
   privilege?: AgentPrivilegeRequest
   decision?: string
   submitted?: boolean
@@ -264,6 +516,8 @@ export interface AgentChatState {
   pendingApprovals: string[]
   requestError?: AgentRequestError
   lastError?: string
+  compacting?: boolean
+  plan?: AgentPlan
 }
 
 export interface AgentEvent {
@@ -297,6 +551,7 @@ export interface AgentSessionTitleData {
 export interface AgentMessageData {
   itemId: string
   text: string
+  parentToolUseId?: string
 }
 
 export interface AgentToolData {
@@ -314,6 +569,9 @@ export interface AgentToolData {
   filePath?: string
   additions?: number
   deletions?: number
+  images?: AgentToolImage[]
+  imagesOmitted?: number
+  parentToolUseId?: string
 }
 
 export interface AgentTurnData {
@@ -331,6 +589,19 @@ export interface AgentApprovalData {
   toolName?: string
   input?: unknown
   options: string[]
+  allowSession?: boolean
+  cwd?: string
+  commandActions?: unknown
+  approvalKind?: string
+  grantRoot?: string
+  permissions?: unknown
+  blockedPath?: string
+  decisionReason?: string
+  agentId?: string
+  toolUseId?: string
+  execPolicyAmendment?: string[]
+  networkPolicyAmendments?: unknown
+  plan?: string
 }
 
 export interface AgentQuestionData {
@@ -354,7 +625,7 @@ export function createAgentChatState(): AgentChatState {
 
 export function createAgentSessionRecord(info: AgentSessionInfo): AgentSessionRecord {
   const status: AgentSessionStatus = info.state === 'working' ? 'working' : info.state === 'exited' ? 'error' : 'idle'
-  return {...info, status}
+  return {...info, mode: normalizeAgentPermissionMode(info.mode, info.agent), status}
 }
 
 export function applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): AgentSessionRecord {
@@ -364,7 +635,7 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
       return {
         ...session,
         state: 'idle',
-        mode: normalizeMode(data.mode ?? session.mode),
+        mode: normalizeAgentPermissionMode(data.mode ?? session.mode, session.agent),
         sessionRef: data.sessionRef ?? session.sessionRef,
         model: data.model ?? session.model,
         effort: data.effort ?? session.effort,
@@ -377,7 +648,7 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
       return {
         ...session,
         state: data.state ?? session.state,
-        mode: normalizeMode(data.mode ?? session.mode),
+        mode: normalizeAgentPermissionMode(data.mode ?? session.mode, session.agent),
         status: data.state === 'exited'
           ? 'error'
           : session.status === 'question'
@@ -404,6 +675,24 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
       }
       return {...session, title}
     }
+    case 'usage.updated': {
+      const usage = mergeAgentUsage(session.usage, data)
+      const tasks = data?.reset ? session.tasks?.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping') : session.tasks
+      if (usage === session.usage && tasks === session.tasks) {
+        return session
+      }
+      return {...session, usage, tasks}
+    }
+    case 'task.updated': {
+      const tasks = normalizeTaskList(data.tasks)
+      return {...session, tasks}
+    }
+    case 'mcp.updated':
+      return {...session, mcpServers: normalizeMCPServers(data.servers)}
+    case 'goal.updated': {
+      const goal = normalizeAgentGoal(data.goal)
+      return {...session, goal}
+    }
     case 'turn.started':
       return {...session, state: 'working', status: 'working'}
     case 'turn.completed':
@@ -414,9 +703,11 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
       return {...session, state: 'idle', status: data.error ? 'error' : 'idle'}
     case 'approval.requested':
     case 'question.requested':
+    case 'elicitation.requested':
       return {...session, status: 'question'}
     case 'approval.resolved':
     case 'question.answered':
+    case 'elicitation.resolved':
       if (session.status !== 'question') {
         return session
       }
@@ -472,23 +763,38 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
         },
       }
     case 'message.delta':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return data.text ? clearRequestError(appendToItem(state, data.itemId, 'assistant', data.text, {streaming: true})) : state
     case 'message.completed':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return clearRequestError(completeItem(state, data.itemId, 'assistant', data.text ?? ''))
     case 'reasoning.delta':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return data.text ? clearRequestError(appendToItem(state, data.itemId, 'reasoning', data.text, {streaming: true})) : state
     case 'reasoning.completed':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return clearRequestError(completeItem(state, data.itemId, 'reasoning', data.text ?? ''))
     case 'tool.started':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return clearRequestError(upsertItem(state, {
         id: data.itemId, kind: 'tool', name: data.name, title: data.title,
         status: data.status ?? 'running', input: data.input, output: '',
         filePath: data.filePath, additions: data.additions, deletions: data.deletions, diff: data.diff,
       }))
     case 'tool.updated':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return clearRequestError(updateTool(state, data))
     case 'tool.completed':
+      if (data.parentToolUseId) return routeSubagentEvent(state, event.type, data)
       return clearRequestError(completeTool(state, data))
+    case 'compaction.state':
+      return applyCompactionEvent(state, data)
+    case 'notice':
+      return applyNoticeEvent(state, data)
+    case 'plan.updated': {
+      const plan = normalizeAgentPlan(data)
+      return {...state, plan}
+    }
     case 'turn.started':
     case 'turn.completed':
       return clearRequestError(state)
@@ -496,6 +802,19 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
       const approval: AgentApproval = {
         requestId: data.requestId, kind: data.kind, title: data.title,
         description: data.description, toolName: data.toolName, input: data.input, options: data.options ?? [],
+        allowSession: typeof data.allowSession === 'boolean' ? data.allowSession : undefined,
+        cwd: typeof data.cwd === 'string' && data.cwd ? data.cwd : undefined,
+        commandActions: data.commandActions,
+        approvalKind: typeof data.approvalKind === 'string' && data.approvalKind ? data.approvalKind : undefined,
+        grantRoot: typeof data.grantRoot === 'string' && data.grantRoot ? data.grantRoot : undefined,
+        permissions: data.permissions,
+        blockedPath: typeof data.blockedPath === 'string' && data.blockedPath ? data.blockedPath : undefined,
+        decisionReason: typeof data.decisionReason === 'string' && data.decisionReason ? data.decisionReason : undefined,
+        agentId: typeof data.agentId === 'string' && data.agentId ? data.agentId : undefined,
+        toolUseId: typeof data.toolUseId === 'string' && data.toolUseId ? data.toolUseId : undefined,
+        execPolicyAmendment: Array.isArray(data.execPolicyAmendment) ? data.execPolicyAmendment.filter((entry: unknown): entry is string => typeof entry === 'string') : undefined,
+        networkPolicyAmendments: data.networkPolicyAmendments,
+        plan: typeof data.plan === 'string' && data.plan ? data.plan : undefined,
       }
       const next = upsertItem(state, {id: data.requestId, kind: 'approval', request: approval})
       return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, data.requestId]))}
@@ -503,6 +822,20 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
     case 'question.requested': {
       const next = upsertItem(state, {id: data.requestId, kind: 'question', questions: data.questions ?? []})
       return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, data.requestId]))}
+    }
+    case 'elicitation.requested': {
+      const elicitation = normalizeAgentElicitation(data)
+      if (!elicitation) {
+        return state
+      }
+      const next = upsertItem(state, {id: elicitation.requestId, kind: 'elicitation', elicitation})
+      return {...next, pendingApprovals: Array.from(new Set([...next.pendingApprovals, elicitation.requestId]))}
+    }
+    case 'elicitation.resolved': {
+      if (typeof data.requestId !== 'string') {
+        return state
+      }
+      return resolveAgentElicitation(state, data.requestId, typeof data.action === 'string' ? data.action : '')
     }
     case 'privilege.requested': {
       const requestId = typeof data.requestId === 'string' ? data.requestId : ''
@@ -531,6 +864,13 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
     case 'user.message': {
       const messageId = typeof data.messageId === 'string' && data.messageId ? data.messageId : `user-${state.items.length}`
       const text = typeof data.text === 'string' ? data.text : ''
+      // 结构化任务通知已经渲染时，跳过同一任务同一状态的文本通知，避免重复卡片。
+      const parsedNotification = parseAgentSystemNotification(text)
+      if (parsedNotification?.kind === 'task-notification' && parsedNotification.taskId && parsedNotification.status
+        && state.items.some((item) => item.kind === 'notice' && item.notice?.kind === 'task-notification'
+          && item.notice.taskId === parsedNotification.taskId && item.notice.status === parsedNotification.status)) {
+        return state
+      }
       const index = state.items.findIndex((item) => item.id === messageId && item.kind === 'user')
       const existingAttachments = index >= 0 ? state.items[index].attachments ?? [] : []
       const attachments: AgentAttachment[] = Array.isArray(data.attachments)
@@ -581,14 +921,190 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
       if (event.data?.reason === 'closed') {
         return state
       }
-      return clearRequestError({...state})
+      return clearRequestError({...state, compacting: false})
     default:
       return state
   }
 }
 
+// replayAgentTasks 从事件回放中恢复会话任务列表，用于重新连接或快照恢复。
+export function replayAgentTasks(events: AgentEvent[]): AgentTaskEntry[] {
+  let tasks: AgentTaskEntry[] = []
+  for (const event of events ?? []) {
+    if (event?.type === 'task.updated') {
+      tasks = normalizeTaskList(event.data?.tasks)
+      continue
+    }
+    if (event?.type === 'usage.updated' && event.data?.reset) {
+      tasks = tasks.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping')
+    }
+  }
+  return tasks
+}
+
 export function appendUserMessage(state: AgentChatState, id: string, text: string, attachments: AgentAttachment[] = []): AgentChatState {
   return appendItem(state, {id, kind: 'user', text, attachments})
+}
+
+/** 标记 MCP 授权请求已处理并移除待处理状态。 */
+export function resolveAgentElicitation(state: AgentChatState | undefined, requestId: string, action: string): AgentChatState {
+  const current = state ?? createAgentChatState()
+  return {
+    ...current,
+    pendingApprovals: current.pendingApprovals.filter((id) => id !== requestId),
+    items: current.items.map((item) => item.id === requestId && item.kind === 'elicitation'
+      ? {...item, decision: action, submitted: true}
+      : item),
+  }
+}
+
+// normalizeMCPServers 规范化 MCP 状态事件中的服务列表，忽略非法条目。
+function normalizeMCPServers(raw: unknown): AgentMCPServer[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const servers: AgentMCPServer[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') {
+      continue
+    }
+    const value = entry as Record<string, unknown>
+    const name = typeof value.name === 'string' ? value.name.trim() : ''
+    if (!name) {
+      continue
+    }
+    servers.push({
+      name,
+      status: typeof value.status === 'string' && value.status ? value.status : 'unknown',
+      authStatus: typeof value.authStatus === 'string' && value.authStatus ? value.authStatus : undefined,
+      toolCount: typeof value.toolCount === 'number' ? value.toolCount : undefined,
+      error: typeof value.error === 'string' && value.error ? value.error : undefined,
+      url: typeof value.url === 'string' && value.url ? value.url : undefined,
+    })
+  }
+  return servers
+}
+
+// normalizeAgentGoal 规范化会话目标，空目标返回 undefined 以隐藏区域。
+export function normalizeAgentGoal(raw: unknown): AgentGoal | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined
+  }
+  const value = raw as Record<string, unknown>
+  const objective = typeof value.objective === 'string' ? value.objective.trim() : ''
+  const status = typeof value.status === 'string' ? value.status.trim() : ''
+  if (!objective && !status) {
+    return undefined
+  }
+  const goal: AgentGoal = {
+    objective: objective || '未命名目标',
+    status: status || 'active',
+  }
+  if (typeof value.tokensUsed === 'number') goal.tokensUsed = value.tokensUsed
+  if (typeof value.tokenBudget === 'number') goal.tokenBudget = value.tokenBudget
+  if (typeof value.timeUsedSeconds === 'number') goal.timeUsedSeconds = value.timeUsedSeconds
+  if (typeof value.updatedAt === 'number') goal.updatedAt = value.updatedAt
+  return goal
+}
+
+// normalizeAgentElicitation 规范化 MCP 授权请求事件，缺少请求 ID 或未知模式时忽略。
+function normalizeAgentElicitation(data: any): AgentElicitationData | undefined {
+  const requestId = typeof data?.requestId === 'string' && data.requestId ? data.requestId : ''
+  if (!requestId) {
+    return undefined
+  }
+  const rawMode = typeof data.mode === 'string' ? data.mode : ''
+  const mode: AgentElicitationData['mode'] = rawMode === 'form' || rawMode === 'url' ? rawMode : 'unsupported'
+  const elicitation: AgentElicitationData = {
+    requestId,
+    mode,
+    serverName: typeof data.serverName === 'string' && data.serverName ? data.serverName : undefined,
+    message: typeof data.message === 'string' && data.message ? data.message : undefined,
+    url: typeof data.url === 'string' && data.url ? data.url : undefined,
+    elicitationId: typeof data.elicitationId === 'string' && data.elicitationId ? data.elicitationId : undefined,
+  }
+  if (mode === 'form') {
+    elicitation.schema = normalizeAgentElicitationSchema(data.schema)
+    if (!elicitation.schema) {
+      return undefined
+    }
+  }
+  return elicitation
+}
+
+// normalizeAgentElicitationSchema 校验后端解析的表单字段定义。
+function normalizeAgentElicitationSchema(raw: any): AgentElicitationSchema | undefined {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.fields)) {
+    return undefined
+  }
+  const allowedTypes = new Set(['string', 'number', 'integer', 'boolean', 'enum', 'multiSelect'])
+  const fields: AgentElicitationField[] = []
+  for (const entry of raw.fields) {
+    if (!entry || typeof entry !== 'object') continue
+    const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+    const type = typeof entry.type === 'string' ? entry.type : ''
+    if (!name || !allowedTypes.has(type)) continue
+    const field: AgentElicitationField = {
+      name,
+      type: type as AgentElicitationField['type'],
+      title: typeof entry.title === 'string' && entry.title ? entry.title : undefined,
+      description: typeof entry.description === 'string' && entry.description ? entry.description : undefined,
+      required: entry.required === true,
+    }
+    if ((type === 'enum' || type === 'multiSelect') && Array.isArray(entry.options)) {
+      field.options = entry.options
+        .filter((option: any) => option && typeof option.value === 'string')
+        .map((option: any) => ({
+          value: option.value,
+          label: typeof option.label === 'string' && option.label ? option.label : option.value,
+        }))
+    }
+    fields.push(field)
+  }
+  return {fields}
+}
+
+// replayAgentSessionState 从事件回放中恢复会话级 MCP 状态和目标，用于重连与快照恢复。
+export function replayAgentSessionState(events: AgentEvent[]): {mcpServers?: AgentMCPServer[]; goal?: AgentGoal} {
+  let mcpServers: AgentMCPServer[] | undefined
+  let goal: AgentGoal | undefined
+  for (const event of events ?? []) {
+    if (event?.type === 'mcp.updated') {
+      mcpServers = normalizeMCPServers(event.data?.servers)
+    } else if (event?.type === 'goal.updated') {
+      goal = normalizeAgentGoal(event.data?.goal)
+    }
+  }
+  return {mcpServers, goal}
+}
+
+/** 处理上下文压缩状态事件，维护进行中标记并追加或合并压缩边界条目。 */
+function applyCompactionEvent(state: AgentChatState, data: any): AgentChatState {
+  const stateValue = data?.state
+  if (stateValue !== 'started' && stateValue !== 'idle' && stateValue !== 'completed' && stateValue !== 'failed') {
+    return state
+  }
+  const compaction: AgentCompaction = {
+    state: stateValue,
+    trigger: typeof data.trigger === 'string' && data.trigger ? data.trigger : undefined,
+    preTokens: typeof data.preTokens === 'number' ? data.preTokens : undefined,
+    error: typeof data.error === 'string' && data.error ? data.error : undefined,
+  }
+  if (stateValue === 'started') {
+    return state.compacting ? state : {...state, compacting: true}
+  }
+  if (stateValue === 'idle') {
+    return state.compacting ? {...state, compacting: false} : state
+  }
+  const next = state.compacting ? {...state, compacting: false} : state
+  if (stateValue === 'completed') {
+    const last = next.items[next.items.length - 1]
+    if (last?.kind === 'compaction' && last.compaction?.state === 'completed'
+      && last.compaction.trigger === compaction.trigger && last.compaction.preTokens === compaction.preTokens) {
+      return next
+    }
+  }
+  return appendItem(next, {id: `compaction-${next.items.length}`, kind: 'compaction', compaction})
 }
 
 // clearRequestError 在模型恢复响应或回合结束时清除重试提示。
@@ -716,6 +1232,7 @@ function updateTool(state: AgentChatState, data: AgentToolData): AgentChatState 
       id: data.itemId, kind: 'tool', name: data.name, title: data.title,
       status: data.status ?? 'running', input: data.input, output: data.outputDelta ?? '',
       filePath: data.filePath, additions: counts.additions, deletions: counts.deletions, diff: data.diff,
+      images: data.images, imagesOmitted: data.imagesOmitted, durationMs: data.durationMs,
     })
   }
   const items = state.items.slice()
@@ -732,6 +1249,9 @@ function updateTool(state: AgentChatState, data: AgentToolData): AgentChatState 
     additions: counts.additions,
     deletions: counts.deletions,
     diff: data.diff ?? item.diff,
+    images: data.images ?? item.images,
+    imagesOmitted: data.imagesOmitted ?? item.imagesOmitted,
+    durationMs: data.durationMs ?? item.durationMs,
   }
   return {...state, items}
 }
@@ -769,7 +1289,11 @@ function toolCounts(data: AgentToolData, current?: {additions?: number; deletion
 }
 
 function completeTool(state: AgentChatState, data: AgentToolData): AgentChatState {
-  const status = data.status === 'failed' || data.status === 'declined' ? 'error' : data.status === 'inProgress' ? 'running' : 'success'
+  const status = data.status === 'failed' || data.status === 'declined' || data.status === 'error'
+    ? 'error'
+    : data.status === 'interrupted' || data.status === 'stopped'
+      ? 'stopped'
+      : data.status === 'inProgress' ? 'running' : 'success'
   const index = state.items.findIndex((item) => item.id === data.itemId && item.kind === 'tool')
   if (index < 0) {
     const counts = toolCounts(data)
@@ -777,7 +1301,7 @@ function completeTool(state: AgentChatState, data: AgentToolData): AgentChatStat
       id: data.itemId, kind: 'tool', name: data.name, title: data.title, status,
       input: data.input, output: data.output, error: data.error, exitCode: data.exitCode,
       durationMs: data.durationMs, filePath: data.filePath, additions: counts.additions, deletions: counts.deletions,
-      diff: data.diff,
+      diff: data.diff, images: data.images, imagesOmitted: data.imagesOmitted,
     })
   }
   const items = state.items.slice()
@@ -790,6 +1314,8 @@ function completeTool(state: AgentChatState, data: AgentToolData): AgentChatStat
     additions: counts.additions,
     deletions: counts.deletions,
     diff: data.diff ?? items[index].diff,
+    images: data.images ?? items[index].images,
+    imagesOmitted: data.imagesOmitted ?? items[index].imagesOmitted,
   }
   return {...state, items}
 }
@@ -808,8 +1334,217 @@ function appendItem(state: AgentChatState, item: AgentChatItem, extra: Partial<A
   return {...state, ...extra, items: [...state.items, item]}
 }
 
-function normalizeMode(mode: unknown): AgentChatPermissionMode {
-  return mode === 'approval' ? 'approval' : 'bypass'
+// normalizeAgentPlan 校验并规范化计划快照；空快照返回 undefined 以隐藏面板。
+export function normalizeAgentPlan(data: any): AgentPlan | undefined {
+  if (!data || typeof data !== 'object') {
+    return undefined
+  }
+  const steps: AgentPlanStep[] = []
+  if (Array.isArray(data.steps)) {
+    data.steps.forEach((entry: any, index: number) => {
+      if (!entry || typeof entry.text !== 'string' || !entry.text.trim()) {
+        return
+      }
+      const status = entry.status === 'in_progress' || entry.status === 'inProgress' ? 'in_progress'
+        : entry.status === 'completed' ? 'completed'
+          : 'pending'
+      steps.push({
+        id: typeof entry.id === 'string' && entry.id ? entry.id : `step-${index + 1}`,
+        text: entry.text,
+        status,
+      })
+    })
+  }
+  const explanation = typeof data.explanation === 'string' ? data.explanation.trim() : ''
+  const text = typeof data.text === 'string' ? data.text : ''
+  if (steps.length === 0 && !explanation && !text.trim()) {
+    return undefined
+  }
+  return {
+    steps,
+    explanation: explanation || undefined,
+    text: text || undefined,
+    draft: data.draft === true,
+  }
+}
+
+const maxSubagentItems = 200
+const maxSubagentPairs = 100
+
+// normalizeTaskList 校验并规范化任务快照，保持后端顺序并限制数量。
+export function normalizeTaskList(raw: unknown): AgentTaskEntry[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const tasks: AgentTaskEntry[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const value = entry as Record<string, unknown>
+    const id = typeof value.id === 'string' ? value.id.trim() : ''
+    if (!id) continue
+    tasks.push({
+      id,
+      kind: typeof value.kind === 'string' ? value.kind : undefined,
+      description: typeof value.description === 'string' ? value.description : undefined,
+      subagentType: typeof value.subagentType === 'string' ? value.subagentType : undefined,
+      status: typeof value.status === 'string' ? value.status : 'running',
+      isBackgrounded: value.isBackgrounded === true,
+      parentId: typeof value.parentId === 'string' ? value.parentId : undefined,
+      toolUseId: typeof value.toolUseId === 'string' ? value.toolUseId : undefined,
+      stoppable: value.stoppable === true,
+      summary: typeof value.summary === 'string' ? value.summary : undefined,
+      error: typeof value.error === 'string' ? value.error : undefined,
+      lastToolName: typeof value.lastToolName === 'string' ? value.lastToolName : undefined,
+      tokens: typeof value.tokens === 'number' ? value.tokens : undefined,
+      toolUses: typeof value.toolUses === 'number' ? value.toolUses : undefined,
+      durationMs: typeof value.durationMs === 'number' ? value.durationMs : undefined,
+      outputFile: typeof value.outputFile === 'string' ? value.outputFile : undefined,
+    })
+  }
+  return tasks.slice(0, maxSubagentPairs)
+}
+
+// routeSubagentEvent 把带 parentToolUseId 的子代理事件路由到父工具条目的嵌套列表。
+function routeSubagentEvent(state: AgentChatState, eventType: string, data: any): AgentChatState {
+  const parentId = typeof data.parentToolUseId === 'string' ? data.parentToolUseId.trim() : ''
+  if (!parentId) {
+    return state
+  }
+  const parentIndex = state.items.findIndex((item) => item.id === parentId && item.kind === 'tool')
+  let items = state.items
+  let parent: AgentChatItem
+  if (parentIndex >= 0) {
+    parent = state.items[parentIndex]
+  } else {
+    parent = {
+      id: parentId, kind: 'tool', name: 'subagent',
+      title: parentId.startsWith('forked-command') ? '子代理技能' : '子代理',
+      status: 'running', subagentItems: [],
+    }
+    items = [...state.items, parent]
+  }
+  const nested = applyAgentEvent(
+    {items: parent.subagentItems ?? [], pendingApprovals: []},
+    {taskId: '', sessionId: '', agent: 'claude', type: eventType, data: {...data, parentToolUseId: undefined}},
+  )
+  const subagentItems = limitSubagentItems(parentId, nested.items)
+  const updatedParent: AgentChatItem = {...parent, subagentItems}
+  const nextItems = parentIndex >= 0
+    ? items.map((item, index) => index === parentIndex ? updatedParent : item)
+    : [...items.slice(0, -1), updatedParent]
+  return {...state, items: nextItems}
+}
+
+// limitSubagentItems 限制每个父工具的子代理过程条目数量，超限时保留最近内容。
+function limitSubagentItems(parentId: string, items: AgentChatItem[]): AgentChatItem[] {
+  if (items.length <= maxSubagentItems) {
+    return items
+  }
+  const markerId = `${parentId}:subagent-truncated`
+  const tail = items.slice(-maxSubagentItems).filter((item) => item.id !== markerId)
+  return [{id: markerId, kind: 'assistant', text: '子代理过程内容过多，已省略较早的记录'}, ...tail]
+}
+
+// mergeRateLimits 按类型/作用域/名称合并限额窗口，未出现的窗口保留旧值。
+function mergeRateLimits(current: AgentRateLimit[] | undefined, incoming: AgentRateLimit[]): AgentRateLimit[] {
+  const result = (current ?? []).map((entry) => ({...entry}))
+  for (const entry of incoming) {
+    if (!entry || typeof entry !== 'object') {
+      continue
+    }
+    const key = `${entry.kind ?? ''}:${entry.scope ?? ''}:${entry.name ?? ''}`
+    const index = result.findIndex((item) => `${item.kind ?? ''}:${item.scope ?? ''}:${item.name ?? ''}` === key)
+    if (index >= 0) {
+      result[index] = {...result[index], ...entry}
+    } else {
+      result.push({...entry})
+    }
+  }
+  return result
+}
+
+// mergeAgentUsage 把 usage.updated 的部分字段合并到当前会话用量；reset 时清空累计与上下文数据。
+export function mergeAgentUsage(current: AgentUsage | undefined, data: any): AgentUsage | undefined {
+  if (!data || typeof data !== 'object') {
+    return current
+  }
+  let next: AgentUsage = data.reset
+    ? {source: typeof data.source === 'string' ? data.source : current?.source, limits: current?.limits}
+    : {...current}
+  if (typeof data.source === 'string' && data.source) {
+    next.source = data.source
+  }
+  if (typeof data.contextUsed === 'number') next.contextUsed = data.contextUsed
+  if (typeof data.contextMax === 'number') next.contextMax = data.contextMax
+  if (typeof data.contextPercentage === 'number') next.contextPercentage = data.contextPercentage
+  if (Array.isArray(data.categories)) {
+    next.categories = data.categories
+      .filter((entry: any) => entry && typeof entry.name === 'string')
+      .map((entry: any) => ({name: entry.name, tokens: Number(entry.tokens) || 0}))
+  }
+  if (data.last && typeof data.last === 'object') next.last = {...data.last}
+  if (data.total && typeof data.total === 'object') next.total = {...data.total}
+  if (typeof data.costUsd === 'number') next.costUsd = data.costUsd
+  if (data.modelUsage && typeof data.modelUsage === 'object') next.modelUsage = {...data.modelUsage}
+  if (typeof data.turns === 'number') next.turns = data.turns
+  if (typeof data.durationMs === 'number') next.durationMs = data.durationMs
+  if (Array.isArray(data.limits)) next.limits = mergeRateLimits(next.limits, data.limits)
+  if (next.contextPercentage === undefined && next.contextUsed !== undefined && next.contextMax && next.contextMax > 0) {
+    next.contextPercentage = next.contextUsed / next.contextMax * 100
+  }
+  if (!current && !data.reset && !next.source && next.contextUsed === undefined && !next.last && !next.total && next.costUsd === undefined && !next.modelUsage && !next.limits) {
+    return current
+  }
+  return next
+}
+
+// applyNoticeEvent 追加提示卡片；相邻同 key 提示合并为最新内容。
+function applyNoticeEvent(state: AgentChatState, data: any): AgentChatState {
+  const text = typeof data?.text === 'string' ? data.text.trim() : ''
+  if (!text) {
+    return state
+  }
+  const level = data.level === 'error' ? 'error' : data.level === 'info' ? 'info' : 'warning'
+  const notice: AgentNoticeData = {
+    kind: typeof data.kind === 'string' && data.kind ? data.kind : 'notice',
+    level,
+    text,
+    details: typeof data.details === 'string' && data.details ? data.details : undefined,
+    key: typeof data.key === 'string' && data.key ? data.key : undefined,
+    taskId: typeof data.taskId === 'string' && data.taskId ? data.taskId : undefined,
+    toolUseId: typeof data.toolUseId === 'string' && data.toolUseId ? data.toolUseId : undefined,
+    status: typeof data.status === 'string' && data.status ? data.status : undefined,
+    summary: typeof data.summary === 'string' && data.summary ? data.summary : undefined,
+    outputFile: typeof data.outputFile === 'string' && data.outputFile ? data.outputFile : undefined,
+    durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
+  }
+  // 结构化任务通知与文本任务通知按任务 ID + 状态去重。
+  if (notice.kind === 'task-notification' && notice.taskId && notice.status) {
+    const duplicated = state.items.some((item) => {
+      if (item.kind !== 'user') return false
+      const parsed = parseAgentSystemNotification(item.text)
+      return parsed?.kind === 'task-notification' && parsed.taskId === notice.taskId && parsed.status === notice.status
+    })
+    if (duplicated) {
+      return state
+    }
+  }
+  // 更新对应虚拟子代理容器或父工具卡片的最终状态。
+  let items = state.items
+  if (notice.kind === 'task-notification' && notice.toolUseId && notice.status) {
+    const nextStatus = notice.status === 'failed' ? 'error' : notice.status === 'stopped' ? 'stopped' : 'success'
+    if (items.some((item) => item.id === notice.toolUseId && item.kind === 'tool')) {
+      items = items.map((item) => item.id === notice.toolUseId && item.kind === 'tool' ? {...item, status: nextStatus} : item)
+    }
+  }
+  const noticeKey = (entry: AgentNoticeData) => entry.key ?? `${entry.kind}:${entry.text}`
+  const last = items[items.length - 1]
+  if (last?.kind === 'notice' && last.notice && noticeKey(last.notice) === noticeKey(notice)) {
+    const nextItems = items.slice()
+    nextItems[nextItems.length - 1] = {...last, notice}
+    return {...state, items: nextItems}
+  }
+  return {...appendItem({...state, items}, {id: `notice-${items.length}`, kind: 'notice', notice})}
 }
 
 export function agentErrorMessage(agent: AgentKind, message: string): string {

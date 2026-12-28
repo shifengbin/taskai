@@ -2,6 +2,10 @@ package com.taskai.remote.net
 
 import com.taskai.remote.CredentialStorage
 import com.taskai.remote.SecretCipher
+import com.taskai.remote.model.AgentFileLink
+import com.taskai.remote.model.AgentMCPServer
+import com.taskai.remote.model.AgentReviewTarget
+import com.taskai.remote.model.AgentRewindFilesResult
 import com.taskai.remote.model.AppJson
 import com.taskai.remote.model.LoginResult
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +29,17 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.TimeUnit
+
+/** 远程任务文件读取结果，供图片解码、HTML 预览和下载复用。 */
+data class AgentFileHttpResponse(
+    val status: Int,
+    val contentType: String,
+    val encoding: String?,
+    val bytes: ByteArray,
+    val reason: String = if (status in 200..299) "OK" else "Error",
+)
 
 /** 远程接口返回的业务错误，携带 HTTP 状态码和错误码。 */
 class RemoteException(
@@ -215,13 +229,225 @@ class RemoteApiClient(
         callRaw(method, JsonArray(args.toList()))
     }
 
+    /** 切换代理会话权限模式，模式合法性由服务端按代理类型校验。 */
+    suspend fun setAgentPermissionMode(taskId: String, sessionId: String, mode: String) {
+        callVoid("SetAgentPermissionMode", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(mode))
+    }
+
+    /** 提交代理审批决策，支持常规、计划审批与 Codex 扩展决策。 */
+    suspend fun respondAgentApproval(taskId: String, sessionId: String, requestId: String, decision: String) {
+        callVoid("RespondAgentApproval", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(requestId), JsonPrimitive(decision))
+    }
+
+    /** 压缩代理会话，instruction 为可选压缩说明。 */
+    suspend fun compactAgentChat(taskId: String, sessionId: String, instruction: String = "") {
+        callVoid("CompactAgentChat", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(instruction))
+    }
+
+    /** 还原 Claude 会话文件到指定消息之前的状态。 */
+    suspend fun rewindAgentChatFiles(taskId: String, sessionId: String, messageId: String): AgentRewindFilesResult =
+        call<AgentRewindFilesResult>("RewindAgentChatFiles", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(messageId))
+
+    /** 刷新 MCP 服务状态。 */
+    suspend fun refreshAgentChatMCP(taskId: String, sessionId: String): List<AgentMCPServer> =
+        call<List<AgentMCPServer>>("RefreshAgentChatMCP", JsonPrimitive(taskId), JsonPrimitive(sessionId))
+
+    /** 响应 MCP 授权请求，content 为表单内容或 null。 */
+    suspend fun respondAgentChatElicitation(
+        taskId: String,
+        sessionId: String,
+        requestId: String,
+        action: String,
+        content: Map<String, Any?>? = null,
+    ) {
+        callVoid(
+            "RespondAgentChatElicitation",
+            JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(requestId), JsonPrimitive(action),
+            jsonElementOf(content),
+        )
+    }
+
+    /** 启动 Codex 代码审查。 */
+    suspend fun startAgentChatReview(taskId: String, sessionId: String, target: AgentReviewTarget) {
+        callVoid(
+            "StartAgentChatReview",
+            JsonPrimitive(taskId), JsonPrimitive(sessionId),
+            AppJson.encodeToJsonElement(AgentReviewTarget.serializer(), target),
+        )
+    }
+
+    /** 重命名 Codex 会话。 */
+    suspend fun renameAgentChat(taskId: String, sessionId: String, name: String) {
+        callVoid("RenameAgentChat", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(name))
+    }
+
+    /** 归档 Codex 会话。 */
+    suspend fun archiveAgentChat(taskId: String, sessionId: String) {
+        callVoid("ArchiveAgentChat", JsonPrimitive(taskId), JsonPrimitive(sessionId))
+    }
+
+    /** 删除 Codex 会话。 */
+    suspend fun deleteAgentChat(taskId: String, sessionId: String) {
+        callVoid("DeleteAgentChat", JsonPrimitive(taskId), JsonPrimitive(sessionId))
+    }
+
+    /** 设置 Codex 会话目标。 */
+    suspend fun setAgentChatGoal(taskId: String, sessionId: String, objective: String) {
+        callVoid("SetAgentChatGoal", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(objective))
+    }
+
+    /** 清除 Codex 会话目标。 */
+    suspend fun clearAgentChatGoal(taskId: String, sessionId: String) {
+        callVoid("ClearAgentChatGoal", JsonPrimitive(taskId), JsonPrimitive(sessionId))
+    }
+
+    /** 刷新 Codex 技能列表。 */
+    suspend fun refreshAgentChatSkills(taskId: String, sessionId: String) {
+        callVoid("RefreshAgentChatSkills", JsonPrimitive(taskId), JsonPrimitive(sessionId))
+    }
+
+    /** 解析代理消息中的本地文件目标，返回类型和需要登录 Cookie 的远程读取地址。 */
+    suspend fun resolveAgentFileLink(taskId: String, target: String): AgentFileLink =
+        call<AgentFileLink>("ResolveAgentFileLink", JsonPrimitive(taskId), JsonPrimitive(target))
+
+    /** 读取任务文件内容，用于本地图片和 HTML 预览。 */
+    suspend fun readAgentFile(url: String, referer: String? = null, maxBytes: Long = MAX_AGENT_FILE_BYTES): AgentFileHttpResponse =
+        withContext(Dispatchers.IO) {
+            val request = buildAgentFileRequest(url, referer)
+            val response = executeRequest(request)
+            response.use {
+                requireSuccessfulAgentFileResponse(it)
+                readAgentFileResponse(it, maxBytes)
+            }
+        }
+
+    /** 在 WebView 请求拦截线程同步读取预览页面或同目录资源。 */
+    fun fetchAgentFileSync(url: String, referer: String? = null, maxBytes: Long = MAX_AGENT_FILE_BYTES): AgentFileHttpResponse {
+        return try {
+            val response = executeRequest(buildAgentFileRequest(url, referer))
+            response.use {
+                requireSuccessfulAgentFileResponse(it)
+                readAgentFileResponse(it, maxBytes)
+            }
+        } catch (error: RemoteException) {
+            errorAgentFileResponse(error.status, error.message)
+        } catch (_: Exception) {
+            errorAgentFileResponse(502, "读取文件失败，请稍后重试")
+        }
+    }
+
+    /** 流式下载任务文件到输出流，不把完整文件一次性读入内存。 */
+    suspend fun downloadAgentFile(url: String, output: OutputStream) = withContext(Dispatchers.IO) {
+        val response = executeRequest(buildAgentFileRequest(url, null))
+        response.use {
+            requireSuccessfulAgentFileResponse(it)
+            val body = it.body ?: throw RemoteException(0, "empty_result", "文件内容为空")
+            try {
+                body.byteStream().use { input -> input.copyTo(output, 8192) }
+            } catch (_: IOException) {
+                throw RemoteException(0, "network_error", "下载文件失败：连接中断，请重试")
+            }
+        }
+    }
+
+    private fun buildAgentFileRequest(url: String, referer: String?): Request {
+        val target = resolveAgentFileHttpUrl(url)
+            ?: throw RemoteException(400, "invalid_file_url", "文件地址不正确")
+        val builder = applyCommonHeaders(Request.Builder().url(target).get())
+        if (!referer.isNullOrBlank()) {
+            builder.header("Referer", referer)
+        }
+        return builder.build()
+    }
+
+    private fun resolveAgentFileHttpUrl(url: String): HttpUrl? {
+        val base = baseHttpUrl() ?: return null
+        val trimmed = url.trim()
+        val target = if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            trimmed.toHttpUrlOrNull()
+        } else {
+            base.resolve(trimmed)
+        } ?: return null
+        if (target.scheme != base.scheme || target.host != base.host || target.port != base.port) return null
+        if (!target.encodedPath.startsWith(AGENT_FILES_PREFIX)) return null
+        return target
+    }
+
+    private fun requireSuccessfulAgentFileResponse(response: okhttp3.Response) {
+        if (response.isSuccessful) return
+        val error = parseError(response)
+        val code = error?.first ?: errorCodeForStatus(response.code)
+        val message = error?.second ?: defaultMessageForStatus(response.code)
+        if (response.code == 401) onAuthFailure?.invoke()
+        throw RemoteException(response.code, code, message)
+    }
+
+    private fun readAgentFileResponse(response: okhttp3.Response, maxBytes: Long = MAX_AGENT_FILE_BYTES): AgentFileHttpResponse {
+        val body = response.body ?: throw RemoteException(0, "empty_result", "文件内容为空")
+        if (body.contentLength() > maxBytes) {
+            throw RemoteException(413, "file_too_large", "文件过大")
+        }
+        val bytes = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0L
+        try {
+            body.byteStream().use { input ->
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    if (total > maxBytes) throw RemoteException(413, "file_too_large", "文件过大")
+                    bytes.write(buffer, 0, count)
+                }
+            }
+        } catch (error: RemoteException) {
+            throw error
+        } catch (_: IOException) {
+            throw RemoteException(0, "network_error", "读取文件失败：连接中断，请重试")
+        }
+        val (mime, charset) = splitContentType(response.header("Content-Type"))
+        return AgentFileHttpResponse(response.code, mime, charset, bytes.toByteArray())
+    }
+
+    private fun splitContentType(raw: String?): Pair<String, String?> {
+        val parts = (raw ?: "application/octet-stream").split(';')
+        val mime = parts.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
+        val charset = parts.drop(1)
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.trim('"')
+            ?.takeIf { it.isNotEmpty() }
+            ?: if (mime.startsWith("text/") || mime == "application/json" || mime == "application/javascript" || mime == "image/svg+xml") "utf-8" else null
+        return mime to charset
+    }
+
+    private fun errorAgentFileResponse(status: Int, message: String): AgentFileHttpResponse {
+        val normalized = if (status in 100..599) status else 502
+        return AgentFileHttpResponse(
+            status = normalized,
+            contentType = "text/plain",
+            encoding = "utf-8",
+            bytes = message.toByteArray(Charsets.UTF_8),
+            reason = when (normalized) {
+                400 -> "Bad Request"
+                401 -> "Unauthorized"
+                403 -> "Forbidden"
+                404 -> "Not Found"
+                413 -> "Payload Too Large"
+                else -> "Error"
+            },
+        )
+    }
+
     suspend fun <T> callWith(method: String, deserializer: DeserializationStrategy<T>, vararg args: JsonElement): T {
         val element = callRaw(method, JsonArray(args.toList()))
             ?: throw RemoteException(0, "empty_result", "服务器返回为空")
         return json.decodeFromJsonElement(deserializer, element)
     }
 
-    private suspend fun executeRequest(request: Request): okhttp3.Response {
+    private fun executeRequest(request: Request): okhttp3.Response {
         return try {
             client.newCall(request).execute()
         } catch (error: IOException) {
@@ -285,6 +511,8 @@ class RemoteApiClient(
         const val AUTH_PREFIX = "/api/remote/v1/auth"
         const val RPC_PREFIX = "/api/remote/v1/rpc"
         const val EVENT_PATH = "/api/remote/v1/events"
+        const val AGENT_FILES_PREFIX = "/api/v1/agent-files/"
+        const val MAX_AGENT_FILE_BYTES = 8L * 1024 * 1024
         const val SESSION_COOKIE_NAME = "taskai_remote_session"
         const val USER_AGENT = "TaskAIAndroid/1.0 (Android; Kotlin)"
 
@@ -333,4 +561,16 @@ suspend inline fun <reified T> RemoteApiClient.call(method: String, vararg args:
     val element = callRaw(method, JsonArray(args.toList()))
         ?: throw RemoteException(0, "empty_result", "服务器返回为空")
     return AppJson.decodeFromJsonElement<T>(element)
+}
+
+/** 把任意表单内容转换为 JsonElement，供远程授权接口提交。 */
+private fun jsonElementOf(value: Any?): JsonElement = when (value) {
+    null -> JsonNull
+    is JsonElement -> value
+    is Boolean -> JsonPrimitive(value)
+    is Number -> JsonPrimitive(value)
+    is String -> JsonPrimitive(value)
+    is List<*> -> JsonArray(value.map { jsonElementOf(it) })
+    is Map<*, *> -> JsonObject(value.entries.associate { it.key.toString() to jsonElementOf(it.value) })
+    else -> JsonPrimitive(value.toString())
 }

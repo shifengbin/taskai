@@ -146,7 +146,9 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 	if agentKind != AgentClaude && agentKind != AgentCodex {
 		return SessionInfo{}, fmt.Errorf("不支持的代理类型: %q", agentKind)
 	}
-	mode = settings.NormalizeAgentChatPermissionMode(mode)
+	if !settings.AgentChatPermissionModeSupported(agentKind, mode) {
+		return SessionInfo{}, fmt.Errorf("不支持的代理权限模式: %q", mode)
+	}
 
 	manager.mu.Lock()
 	if manager.closing[taskID] {
@@ -172,7 +174,6 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 		done:                make(chan struct{}),
 		pendingRPC:          make(map[string]chan rpcResponse),
 		pendingApprovals:    make(map[string]pendingApproval),
-		allowedTools:        make(map[string]bool),
 		questionToolUses:    make(map[string]bool),
 		pendingSteerUUIDs:   make(map[string]bool),
 		messageLocators:     make(map[string]messageLocator),
@@ -421,12 +422,22 @@ func (manager *Manager) RemoveAttachment(taskID, sessionID, attachmentID string)
 	return session.removeAttachment(attachmentID)
 }
 
-func (manager *Manager) Compact(taskID, sessionID string) error {
+// StopTask 停止运行中的后台任务或子代理。
+func (manager *Manager) StopTask(taskID, sessionID, backgroundTaskID string) error {
 	session := manager.session(taskID, sessionID)
 	if session == nil {
 		return errors.New("代理会话不存在")
 	}
-	return session.Compact()
+	return session.StopTask(backgroundTaskID)
+}
+
+// Compact 压缩上下文；instruction 为可选的压缩说明。
+func (manager *Manager) Compact(taskID, sessionID, instruction string) error {
+	session := manager.session(taskID, sessionID)
+	if session == nil {
+		return errors.New("代理会话不存在")
+	}
+	return session.Compact(instruction)
 }
 
 func (manager *Manager) CloseTask(taskID string) error {
@@ -521,47 +532,64 @@ type Session struct {
 	replaySeq           uint64
 	replayTruncated     bool
 
-	mu                   sync.Mutex
-	state                State
-	sessionRef           string
-	title                string
-	titleResolved        bool
-	titleGenerating      bool
-	firstMessage         string
-	claudeTitleRequest   string
-	claudeTitleSentAt    time.Time
-	claudeTitleRequests  map[string]bool
-	claudeTitleRetries   int
-	pendingSideQuestions map[string]chan sideQuestionResult
-	pendingEffortChanges map[string]*pendingEffortChange
-	codexSideThreadID    string
-	codexSideAnswer      string
-	codexSideDone        chan codexSideTurnResult
-	codexTitleThreadID   string
-	codexTitleText       string
-	codexTitleDone       chan codexTitleResult
-	model                string
-	effort               string
-	commands             []Command
-	skills               []Skill
-	models               []ModelInfo
-	working              bool
-	closed               bool
-	restarting           bool
-	closeReason          string
-	currentTurnID        string
-	currentMessageID     string
-	badLines             int
-	badLineStreak        int
-	suppressAgentEvents  bool
-	stderrLines          []string
-	allowedTools         map[string]bool
-	pendingApprovals     map[string]pendingApproval
-	questionToolUses     map[string]bool
-	pendingSteers        int
-	pendingSteerUUIDs    map[string]bool
-	messageLocators      map[string]messageLocator
-	interruptRequested   bool
+	mu                      sync.Mutex
+	state                   State
+	sessionRef              string
+	title                   string
+	titleResolved           bool
+	titleGenerating         bool
+	firstMessage            string
+	claudeTitleRequest      string
+	claudeTitleSentAt       time.Time
+	claudeTitleRequests     map[string]bool
+	claudeTitleRetries      int
+	pendingSideQuestions    map[string]chan sideQuestionResult
+	pendingEffortChanges    map[string]*pendingEffortChange
+	pendingModeChanges      map[string]*pendingModeChange
+	pendingModeRequest      string
+	permissionModeTimeout   time.Duration
+	pendingRewinds          map[string]chan rewindFilesOutcome
+	rewindTimeout           time.Duration
+	pendingMCPStatus        map[string]chan claudeMCPStatusOutcome
+	mcpStatusTimeout        time.Duration
+	mcpServers              []MCPServerStatus
+	codexSideThreadID       string
+	codexSideAnswer         string
+	codexSideDone           chan codexSideTurnResult
+	codexTitleThreadID      string
+	codexTitleText          string
+	codexTitleDone          chan codexTitleResult
+	codexReasoningSummaries map[string]bool
+	codexRateLimits         *codexRateLimitSnapshot
+	claudePlan              *claudePlanTracker
+	claudeTasks             *taskTracker
+	codexTasks              *taskTracker
+	pendingTaskStops        map[string]string
+	taskStopTimeout         time.Duration
+	codexPlan               PlanState
+	codexPlanItemID         string
+	lastPlanJSON            string
+	model                   string
+	effort                  string
+	commands                []Command
+	skills                  []Skill
+	models                  []ModelInfo
+	working                 bool
+	closed                  bool
+	restarting              bool
+	closeReason             string
+	currentTurnID           string
+	currentMessageID        string
+	badLines                int
+	badLineStreak           int
+	suppressAgentEvents     bool
+	stderrLines             []string
+	pendingApprovals        map[string]pendingApproval
+	questionToolUses        map[string]bool
+	pendingSteers           int
+	pendingSteerUUIDs       map[string]bool
+	messageLocators         map[string]messageLocator
+	interruptRequested      bool
 
 	codexSideMu sync.Mutex
 	truncateMu  sync.Mutex
@@ -584,6 +612,12 @@ type pendingEffortChange struct {
 	handled  bool
 }
 
+// pendingModeChange 记录一次等待 Claude 控制响应确认的权限模式切换。
+type pendingModeChange struct {
+	previous settings.AgentChatPermissionMode
+	next     settings.AgentChatPermissionMode
+}
+
 // messageLocator 记录前端消息标识对应的代理原生定位标识及是否属于执行中追加消息。
 type messageLocator struct {
 	nativeRef string
@@ -591,14 +625,17 @@ type messageLocator struct {
 }
 
 type pendingApproval struct {
-	RequestID string
-	Agent     string
-	Kind      string
-	Method    string
-	ToolName  string
-	Input     json.RawMessage
-	Params    json.RawMessage
-	RPCID     json.RawMessage
+	RequestID    string
+	Agent        string
+	Kind         string
+	Method       string
+	ToolName     string
+	Input        json.RawMessage
+	Params       json.RawMessage
+	RPCID        json.RawMessage
+	Suggestions  []json.RawMessage
+	AllowSession bool
+	Mode         string
 }
 
 type rpcResponse struct {
@@ -920,6 +957,32 @@ func (session *Session) agentProcessEnvironment() []string {
 	if provider != nil {
 		environment = append(environment, provider(session.TaskID, session.ID, session.Agent)...)
 	}
+	// Claude 新模型默认不提供任务跟踪工具，这里默认开启并保留用户或调用方已设置的值。
+	if session.Agent == AgentClaude && os.Getenv("CLAUDE_CODE_ENABLE_TODO_TOOLS") == "" {
+		configured := false
+		for _, entry := range environment {
+			if strings.HasPrefix(entry, "CLAUDE_CODE_ENABLE_TODO_TOOLS=") {
+				configured = true
+				break
+			}
+		}
+		if !configured {
+			environment = append(environment, "CLAUDE_CODE_ENABLE_TODO_TOOLS=1")
+		}
+	}
+	// Claude 默认开启文件检查点，供消息编辑/删除前还原文件改动；保留已有设置。
+	if session.Agent == AgentClaude && os.Getenv("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING") == "" {
+		configured := false
+		for _, entry := range environment {
+			if strings.HasPrefix(entry, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=") {
+				configured = true
+				break
+			}
+		}
+		if !configured {
+			environment = append(environment, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true")
+		}
+	}
 	return environment
 }
 
@@ -987,26 +1050,114 @@ func (session *Session) Interrupt() error {
 	return session.sendCodexInterrupt(turnID)
 }
 
+// SetMode 切换会话权限模式；Claude 模式需等待 CLI 确认，失败时保留原模式。
 func (session *Session) SetMode(mode settings.AgentChatPermissionMode) error {
-	mode = settings.NormalizeAgentChatPermissionMode(mode)
 	session.mu.Lock()
 	if session.state == StateExited || session.closed {
 		session.mu.Unlock()
 		return ErrSessionExited
 	}
 	agent := session.Agent
-	session.mu.Unlock()
-
+	if !settings.AgentChatPermissionModeSupported(agent, mode) {
+		session.mu.Unlock()
+		return fmt.Errorf("不支持的代理权限模式: %q", mode)
+	}
+	if mode == session.Mode {
+		session.mu.Unlock()
+		return nil
+	}
 	if agent == AgentClaude {
-		if err := session.sendClaudePermissionMode(mode); err != nil {
+		previous := session.Mode
+		requestID := newSessionRef()
+		change := &pendingModeChange{previous: previous, next: mode}
+		if session.pendingModeChanges == nil {
+			session.pendingModeChanges = make(map[string]*pendingModeChange)
+		}
+		// 连续切换只保留最后一次请求作为当前选择，旧请求响应到达时只清理。
+		session.pendingModeChanges[requestID] = change
+		session.pendingModeRequest = requestID
+		session.mu.Unlock()
+		if err := session.sendClaudePermissionMode(requestID, mode); err != nil {
+			session.mu.Lock()
+			if session.pendingModeChanges[requestID] == change {
+				delete(session.pendingModeChanges, requestID)
+			}
+			if session.pendingModeRequest == requestID {
+				session.pendingModeRequest = ""
+			}
+			session.mu.Unlock()
 			return err
 		}
+		go session.waitClaudePermissionMode(requestID)
+		return nil
 	}
-	session.mu.Lock()
 	session.Mode = mode
+	state := session.state
 	session.mu.Unlock()
-	session.emit(EventSessionState, SessionStateData{State: session.currentState(), Mode: string(mode)})
+	session.emit(EventSessionState, SessionStateData{State: state, Mode: string(mode)})
 	return nil
+}
+
+// waitClaudePermissionMode 在超时且请求仍为最新选择时回滚模式并提示。
+func (session *Session) waitClaudePermissionMode(requestID string) {
+	timeout := session.permissionModeTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		session.mu.Lock()
+		change, found := session.pendingModeChanges[requestID]
+		if !found {
+			session.mu.Unlock()
+			return
+		}
+		delete(session.pendingModeChanges, requestID)
+		active := session.pendingModeRequest == requestID
+		if active {
+			session.pendingModeRequest = ""
+		}
+		closed := session.closed || session.state == StateExited
+		session.mu.Unlock()
+		if active && !closed {
+			session.finishClaudePermissionMode(requestID, change, "切换权限模式超时")
+		}
+	case <-session.done:
+		session.mu.Lock()
+		delete(session.pendingModeChanges, requestID)
+		if session.pendingModeRequest == requestID {
+			session.pendingModeRequest = ""
+		}
+		session.mu.Unlock()
+	}
+}
+
+// finishClaudePermissionMode 根据最新模式的确认结果更新模式，失败时回滚并发出提示。
+func (session *Session) finishClaudePermissionMode(requestID string, change *pendingModeChange, failure string) {
+	session.mu.Lock()
+	if session.closed || session.state == StateExited {
+		session.mu.Unlock()
+		return
+	}
+	state := session.state
+	if failure != "" {
+		session.Mode = change.previous
+		mode := string(change.previous)
+		session.mu.Unlock()
+		session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+		text := "切换权限模式失败：" + failure
+		session.emit(EventNotice, NoticeEventData{
+			Kind: "permission-mode", Level: "error", Text: text, Details: failure,
+			Key: "permission-mode:" + requestID,
+		})
+		return
+	}
+	session.Mode = change.next
+	mode := string(change.next)
+	session.mu.Unlock()
+	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 }
 
 func (session *Session) SetModel(model string) error {
@@ -1147,9 +1298,6 @@ func (session *Session) RespondApproval(requestID string, decision ApprovalDecis
 		return errors.New("审批请求不存在或已处理")
 	}
 	delete(session.pendingApprovals, requestID)
-	if decision == DecisionAllowSession && pending.ToolName != "" {
-		session.allowedTools[pending.ToolName] = true
-	}
 	session.mu.Unlock()
 
 	var err error
@@ -1158,10 +1306,19 @@ func (session *Session) RespondApproval(requestID string, decision ApprovalDecis
 	} else {
 		err = session.respondCodexApproval(requestID, pending, decision)
 	}
-	if err == nil {
-		session.emit(EventApprovalResolved, ResolutionEventData{RequestID: requestID, Decision: string(decision)})
+	if err != nil {
+		// 响应失败或决策无效时恢复待处理状态，用户仍可改选其它决策。
+		session.mu.Lock()
+		if !session.closed {
+			if _, exists := session.pendingApprovals[requestID]; !exists {
+				session.pendingApprovals[requestID] = pending
+			}
+		}
+		session.mu.Unlock()
+		return err
 	}
-	return err
+	session.emit(EventApprovalResolved, ResolutionEventData{RequestID: requestID, Decision: string(decision)})
+	return nil
 }
 
 func (session *Session) AnswerQuestion(requestID string, answers []QuestionAnswer) error {
@@ -1185,9 +1342,15 @@ func (session *Session) AnswerQuestion(requestID string, answers []QuestionAnswe
 	return err
 }
 
-func (session *Session) Compact() error {
+// Compact 压缩当前会话上下文；Claude 支持在命令后附带说明，Codex 会忽略说明并提示。
+func (session *Session) Compact(instruction string) error {
+	instruction = strings.TrimSpace(instruction)
 	if session.Agent == AgentClaude {
-		return session.Send([]InputPart{{Type: "text", Text: "/compact"}})
+		text := "/compact"
+		if instruction != "" {
+			text += " " + instruction
+		}
+		return session.Send([]InputPart{{Type: "text", Text: text}})
 	}
 	session.mu.Lock()
 	threadID := session.sessionRef
@@ -1195,8 +1358,17 @@ func (session *Session) Compact() error {
 	if threadID == "" {
 		return errors.New("codex 线程尚未就绪")
 	}
-	_, err := session.rpcRequest("thread/compact/start", map[string]any{"threadId": threadID}, handshakeTimeout)
-	return err
+	if _, err := session.rpcRequest("thread/compact/start", map[string]any{"threadId": threadID}, handshakeTimeout); err != nil {
+		return err
+	}
+	if instruction != "" {
+		session.emit(EventNotice, NoticeEventData{
+			Kind: "compact", Level: "warning",
+			Text:    "Codex 不支持压缩说明，已忽略说明并执行普通压缩",
+			Details: instruction, Key: "compact-instruction:" + instruction,
+		})
+	}
+	return nil
 }
 
 func (session *Session) Close(reason string) error {
@@ -1211,11 +1383,17 @@ func (session *Session) Close(reason string) error {
 		pending = append(pending, approval)
 	}
 	session.pendingApprovals = make(map[string]pendingApproval)
+	session.pendingRewinds = make(map[string]chan rewindFilesOutcome)
+	session.pendingMCPStatus = make(map[string]chan claudeMCPStatusOutcome)
 	session.mu.Unlock()
 
 	for _, approval := range pending {
 		if approval.Agent == AgentClaude {
 			_ = session.respondClaudeApproval(approval.RequestID, approval, DecisionDenyInterrupt)
+			continue
+		}
+		if approval.Method == "mcpServer/elicitation/request" {
+			_ = session.respondCodexElicitation(approval, "cancel", nil)
 			continue
 		}
 		if approval.Method == "item/tool/requestUserInput" {
@@ -1349,11 +1527,15 @@ func suppressesResumedEvent(eventType string) bool {
 }
 
 func (session *Session) emitTextDelta(eventType, itemID, text string) {
+	session.emitTextDeltaWithParent(eventType, itemID, text, "")
+}
+
+func (session *Session) emitTextDeltaWithParent(eventType, itemID, text, parentToolUseID string) {
 	if text == "" {
 		return
 	}
 	for _, chunk := range chunkText(text, 60*1024) {
-		session.emit(eventType, MessageDeltaData{ItemID: itemID, Text: chunk})
+		session.emit(eventType, MessageDeltaData{ItemID: itemID, Text: chunk, ParentToolUseID: parentToolUseID})
 	}
 }
 

@@ -81,8 +81,21 @@ import {
 	AnswerAgentQuestion,
 	AskAgentSideQuestion,
 	CheckAgentAttachmentPaths,
+	ArchiveAgentChat,
+	ClearAgentChatGoal,
 	CloseAgentChat,
 	CompactAgentChat,
+	ResolveAgentFileLink,
+	SaveAgentFile,
+	DeleteAgentChat,
+	StopAgentChatBackgroundTask,
+	RefreshAgentChatMCP,
+	RefreshAgentChatSkills,
+	RenameAgentChat,
+	RespondAgentChatElicitation,
+	RewindAgentChatFiles,
+	SetAgentChatGoal,
+	StartAgentChatReview,
 	ForkAgentChat,
 	GetAgentChatBackgroundBaseURL,
 	GetAgentSession,
@@ -123,7 +136,7 @@ import {quickinput as quickInputModel} from '../wailsjs/go/models'
 import {gitlab as gitLabModel} from '../wailsjs/go/models'
 import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentQuestionAnswer, AgentSessionInfo, AgentSideQuestionHistory, AgentTruncatePlan} from './agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentFileLink, AgentFileRewindResult, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentMCPServer, AgentQuestionAnswer, AgentReviewTarget, AgentSessionInfo, AgentSideQuestionHistory, AgentTruncatePlan} from './agent-chat'
 import {normalizeTerminalTheme} from './terminal-theme'
 import type {PrivilegeRequestEvent, PrivilegeResolvedEvent} from './privilege-types'
 import type {AgentSessionSnapshot, RemoteAccessState, RemoteTOTPBinding, ServerDirectoryListing, SessionCatalogEntry, TerminalSnapshot} from './remote-types'
@@ -270,7 +283,20 @@ export const api = {
 	planAgentTruncate: (taskID: string, sessionID: string, messageID: string) => call('PlanAgentTruncate', [taskID, sessionID, messageID], () => PlanAgentTruncate(taskID, sessionID, messageID) as Promise<AgentTruncatePlan>),
 	truncateAgentChat: (taskID: string, sessionID: string, messageID: string) => call('TruncateAgentChat', [taskID, sessionID, messageID], () => TruncateAgentChat(taskID, sessionID, messageID) as Promise<AgentHistoryPage>),
 	validateAgentMessageAttachments: (taskID: string, sessionID: string, attachmentIDs: string[]) => call('ValidateAgentMessageAttachments', [taskID, sessionID, attachmentIDs], () => ValidateAgentMessageAttachments(taskID, sessionID, attachmentIDs)),
-	compactAgentChat: (taskID: string, sessionID: string) => call('CompactAgentChat', [taskID, sessionID], () => CompactAgentChat(taskID, sessionID)),
+	compactAgentChat: (taskID: string, sessionID: string, instruction = '') => call('CompactAgentChat', [taskID, sessionID, instruction], () => CompactAgentChat(taskID, sessionID, instruction)),
+	stopAgentChatBackgroundTask: (taskID: string, sessionID: string, backgroundTaskID: string) => call('StopAgentChatBackgroundTask', [taskID, sessionID, backgroundTaskID], () => StopAgentChatBackgroundTask(taskID, sessionID, backgroundTaskID)),
+	rewindAgentChatFiles: (taskID: string, sessionID: string, messageID: string) => call('RewindAgentChatFiles', [taskID, sessionID, messageID], () => RewindAgentChatFiles(taskID, sessionID, messageID) as unknown as Promise<AgentFileRewindResult>),
+	refreshAgentChatMCP: (taskID: string, sessionID: string) => call('RefreshAgentChatMCP', [taskID, sessionID], () => RefreshAgentChatMCP(taskID, sessionID) as unknown as Promise<AgentMCPServer[]>).then((servers) => Array.isArray(servers) ? servers : []),
+	respondAgentChatElicitation: (taskID: string, sessionID: string, requestID: string, action: string, content?: Record<string, unknown>) => call('RespondAgentChatElicitation', [taskID, sessionID, requestID, action, content ?? null], () => RespondAgentChatElicitation(taskID, sessionID, requestID, action, content ?? {})),
+	startAgentChatReview: (taskID: string, sessionID: string, target: AgentReviewTarget) => call('StartAgentChatReview', [taskID, sessionID, target], () => StartAgentChatReview(taskID, sessionID, agentModel.ReviewTarget.createFrom(target))),
+	renameAgentChat: (taskID: string, sessionID: string, name: string) => call('RenameAgentChat', [taskID, sessionID, name], () => RenameAgentChat(taskID, sessionID, name)),
+	archiveAgentChat: (taskID: string, sessionID: string) => call('ArchiveAgentChat', [taskID, sessionID], () => ArchiveAgentChat(taskID, sessionID)),
+	deleteAgentChat: (taskID: string, sessionID: string) => call('DeleteAgentChat', [taskID, sessionID], () => DeleteAgentChat(taskID, sessionID)),
+	setAgentChatGoal: (taskID: string, sessionID: string, objective: string) => call('SetAgentChatGoal', [taskID, sessionID, objective], () => SetAgentChatGoal(taskID, sessionID, objective)),
+	clearAgentChatGoal: (taskID: string, sessionID: string) => call('ClearAgentChatGoal', [taskID, sessionID], () => ClearAgentChatGoal(taskID, sessionID)),
+	refreshAgentChatSkills: (taskID: string, sessionID: string) => call('RefreshAgentChatSkills', [taskID, sessionID], () => RefreshAgentChatSkills(taskID, sessionID)),
+	resolveAgentFileLink: (taskID: string, target: string) => call('ResolveAgentFileLink', [taskID, target], () => ResolveAgentFileLink(taskID, target) as unknown as Promise<AgentFileLink>),
+	saveAgentFile: (taskID: string, target: string) => call('SaveAgentFile', [taskID, target], () => SaveAgentFile(taskID, target) as Promise<string>),
 	selectAgentAttachments: async (taskID: string, sessionID: string) => SelectAgentAttachments(taskID, sessionID) as Promise<AgentAttachment[]>,
 	selectAgentChatBackground: () => SelectAgentChatBackground() as Promise<string>,
 	getAgentChatBackgroundBaseURL: () => GetAgentChatBackgroundBaseURL() as Promise<string>,

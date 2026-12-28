@@ -32,8 +32,9 @@ func (app *App) initRemoteAccess() {
 	}
 	app.remoteStore = store
 	server := remote.NewServer(remote.ServerOptions{
-		Store:  store,
-		Invoke: app.invokeRemoteRPC,
+		Store:          store,
+		Invoke:         app.invokeRemoteRPC,
+		ServeAgentFile: app.serveRemoteAgentFile,
 	})
 	app.remoteServer = server
 	store.SetOnInvalidate(func(deviceID string) {

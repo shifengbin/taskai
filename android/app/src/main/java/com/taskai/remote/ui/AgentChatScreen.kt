@@ -1,7 +1,11 @@
 package com.taskai.remote.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -22,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -51,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,6 +85,22 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.graphics.BitmapFactory
 import com.taskai.remote.model.AgentApproval
 import com.taskai.remote.model.AgentCommand
+import com.taskai.remote.model.AgentElicitationData
+import com.taskai.remote.model.AgentFileLink
+import com.taskai.remote.model.AgentElicitationField
+import com.taskai.remote.model.AgentGoal
+import com.taskai.remote.model.AgentNoticeData
+import com.taskai.remote.model.AgentReviewTarget
+import com.taskai.remote.model.agentApprovalActions
+import com.taskai.remote.model.agentApprovalDetails
+import com.taskai.remote.model.agentDecisionLabel
+import com.taskai.remote.model.agentPermissionModeLabel
+import com.taskai.remote.model.agentPermissionModeOptions
+import com.taskai.remote.model.buildElicitationContent
+import com.taskai.remote.model.buildReviewTarget
+import com.taskai.remote.model.goalStatusLabel
+import com.taskai.remote.model.mcpAuthStatusLabel
+import com.taskai.remote.model.mcpStatusLabel
 import com.taskai.remote.model.AgentAttachment
 import com.taskai.remote.model.AgentChatItem
 import com.taskai.remote.model.AgentChatState
@@ -94,6 +116,7 @@ import com.taskai.remote.state.terminalEventKey
 import com.taskai.remote.model.AgentTruncatePlan
 import com.taskai.remote.state.AgentSessionRecord
 import com.taskai.remote.state.AgentSystemNotification
+import com.taskai.remote.state.rewindUnavailableReason
 import com.taskai.remote.state.agentSystemNotificationTitle
 import com.taskai.remote.state.composeQuotedMessage
 import com.taskai.remote.state.parseAgentSystemNotification
@@ -162,8 +185,21 @@ fun AgentChatScreen(
     var editItem by remember { mutableStateOf<AgentChatItem?>(null) }
     var editText by remember { mutableStateOf("") }
     var pendingTruncate by remember { mutableStateOf<PendingTruncate?>(null) }
+    var mcpPanelOpen by remember { mutableStateOf(false) }
+    var mcpRefreshing by remember { mutableStateOf(false) }
+    var mcpError by remember { mutableStateOf<String?>(null) }
+    var reviewDialogOpen by remember { mutableStateOf(false) }
+    var reviewType by remember { mutableStateOf("uncommittedChanges") }
+    var reviewBranch by remember { mutableStateOf("") }
+    var reviewSha by remember { mutableStateOf("") }
+    var reviewInstructions by remember { mutableStateOf("") }
+    var reviewSubmitting by remember { mutableStateOf(false) }
+    var reviewError by remember { mutableStateOf<String?>(null) }
+    var chatActionDialog by remember { mutableStateOf<String?>(null) }
+    var chatActionSubmitting by remember { mutableStateOf(false) }
+    var chatActionError by remember { mutableStateOf<String?>(null) }
     var selectedUserMessageId by remember(sessionId) { mutableStateOf<String?>(null) }
-    var zoomedAttachment by remember { mutableStateOf<AgentAttachment?>(null) }
+    val zoomedAttachmentState = remember { mutableStateOf<AgentAttachment?>(null) }
     val listState = rememberLazyListState()
     LaunchedEffect(listState) {
         launch {
@@ -233,6 +269,17 @@ fun AgentChatScreen(
             } finally {
                 uploading = false
             }
+        }
+    }
+
+    val pendingFileDownload = remember { mutableStateOf<AgentFileLink?>(null) }
+    val downloadPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val pending = pendingFileDownload.value
+        pendingFileDownload.value = null
+        if (granted && pending != null) {
+            viewModel.downloadAgentFile(pending)
+        } else if (!granted) {
+            viewModel.showMessage("需要存储权限才能保存到下载目录")
         }
     }
 
@@ -404,8 +451,50 @@ fun AgentChatScreen(
                     return
                 }
                 "compact" -> {
-                    viewModel.compactAgentChat(session)
+                    if (session.info.agent == "codex" && rest.isNotEmpty()) {
+                        viewModel.showMessage("Codex 不支持压缩说明，将忽略说明并执行普通压缩")
+                    }
+                    viewModel.compactAgentChat(session, rest)
                     clearComposer()
+                    return
+                }
+                "review" -> {
+                    reviewError = null
+                    reviewDialogOpen = true
+                    clearComposer()
+                    return
+                }
+                "rename" -> {
+                    clearComposer()
+                    if (rest.isEmpty()) {
+                        viewModel.showMessage("用法：/rename 新名称")
+                    } else {
+                        scope.launch { viewModel.renameAgentChat(session, rest) }
+                    }
+                    return
+                }
+                "archive" -> {
+                    chatActionError = null
+                    chatActionDialog = "archive"
+                    clearComposer()
+                    return
+                }
+                "delete" -> {
+                    chatActionError = null
+                    chatActionDialog = "delete"
+                    clearComposer()
+                    return
+                }
+                "goal" -> {
+                    clearComposer()
+                    when {
+                        rest.isEmpty() -> {
+                            val goal = session.goal
+                            viewModel.showMessage(if (goal == null) "当前会话没有设置目标" else "当前目标：${goal.objective}（${goalStatusLabel(goal.status)}）")
+                        }
+                        rest.equals("clear", ignoreCase = true) -> scope.launch { viewModel.clearAgentChatGoal(session) }
+                        else -> scope.launch { viewModel.setAgentChatGoal(session, rest) }
+                    }
                     return
                 }
                 "stop" -> {
@@ -461,6 +550,28 @@ fun AgentChatScreen(
     val paletteOpen = slashToken != null && !paletteDismissed && filteredPalette.isNotEmpty()
     val showJump = userScrolledUp && listState.canScrollForward
 
+    val agentFileHandler = remember(session.taskId) {
+        AgentFileUiHandler(
+            taskId = session.taskId,
+            baseUrl = { viewModel.remoteBaseUrl() },
+            resolve = { target -> viewModel.resolveAgentFileLink(session.taskId, target) },
+            loadImage = { link -> viewModel.loadAgentFileImage(link) },
+            loadPreview = { url -> viewModel.loadAgentFilePreview(url) },
+            fetchResource = { url, referer -> viewModel.fetchAgentFileResource(url, referer) },
+            onDownload = { link ->
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                    context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    pendingFileDownload.value = link
+                    downloadPermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                } else {
+                    viewModel.downloadAgentFile(link)
+                }
+            },
+            onOpenImage = { attachment -> zoomedAttachmentState.value = attachment },
+        )
+    }
+
     val sessionTitle = session.alias?.trim()?.takeIf { it.isNotEmpty() }
         ?: session.info.title?.trim()?.takeIf { it.isNotEmpty() }
         ?: "新会话"
@@ -469,6 +580,9 @@ fun AgentChatScreen(
         onBack = onBack,
         topBarColor = if (compactStyle) compactPalette.bgCanvas else MaterialTheme.colorScheme.surface,
         actions = {
+            if (session?.mcpServers?.isNotEmpty() == true) {
+                TextButton(onClick = { mcpPanelOpen = true }) { Text("MCP ${session.mcpServers.size}") }
+            }
             if (!compactStyle) {
                 TextButton(onClick = { notesDialogOpen = true }) { Text("备注(${notes.size})") }
             }
@@ -532,6 +646,7 @@ fun AgentChatScreen(
             }
         },
     ) { padding ->
+        CompositionLocalProvider(LocalAgentFileHandler provides agentFileHandler) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -557,6 +672,9 @@ fun AgentChatScreen(
                     CompactControlBar(viewModel, session, compactPalette)
                 } else {
                     ChatControlBar(viewModel, session)
+                }
+                session.goal?.let { goal ->
+                    GoalBanner(goal, compactPalette = if (compactStyle) compactPalette else null)
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     if (compactStyle) {
@@ -632,7 +750,7 @@ fun AgentChatScreen(
                                                                     pendingTruncate = PendingTruncate(item, "", plan, editing = false)
                                                                 }
                                                             },
-                                                            onOpenImage = { zoomedAttachment = it },
+                                                            onOpenImage = { zoomedAttachmentState.value = it },
                                                             onLongPress = { bubbleActionItem = item },
                                                         )
                                                     }
@@ -647,6 +765,12 @@ fun AgentChatScreen(
                                                 "question" -> CompactQuestionCard(item, compactPalette) { answers ->
                                                     viewModel.answerAgentQuestion(session, item.id, answers)
                                                 }
+                                                "notice" -> item.notice?.let { CompactNoticeCard(it, compactPalette) } ?: EmptyHint("提示")
+                                                "elicitation" -> item.elicitation?.let { elicitation ->
+                                                    CompactElicitationCard(item, elicitation, compactPalette) { _requestId, action, content ->
+                                                        viewModel.respondAgentElicitation(session, elicitation.requestId, action, content)
+                                                    }
+                                                } ?: EmptyHint("授权请求")
                                                 "privilege" -> item.privilege?.let { request ->
                                                     CompactPrivilegeCard(item, privilegeContext, compactPalette) { password, cancelled ->
                                                         viewModel.respondPrivilegeRequest(request.requestId, password, cancelled)
@@ -722,12 +846,15 @@ fun AgentChatScreen(
                                     onAnswerQuestion = { answers ->
                                         viewModel.answerAgentQuestion(session, item.id, answers)
                                     },
+                                    onRespondElicitation = { requestId, action, content ->
+                                        viewModel.respondAgentElicitation(session, requestId, action, content)
+                                    },
                                     onRespondPrivilege = { requestId, password, cancelled ->
                                         viewModel.respondPrivilegeRequest(requestId, password, cancelled)
                                     },
                                     privilegeContext = privilegeContext,
                                     onRetryLastMessage = { retryLastUserMessage() },
-                                    onOpenImage = { zoomedAttachment = it },
+                                    onOpenImage = { zoomedAttachmentState.value = it },
                                 )
                             }
                         }
@@ -766,6 +893,11 @@ fun AgentChatScreen(
                         }
                     }
                 }
+                AgentTaskPanel(
+                    tasks = session.tasks,
+                    palette = if (compactStyle) compactPalette else null,
+                    onStop = { taskId -> viewModel.stopAgentBackgroundTask(session, taskId) },
+                )
                 if (chat.requestError != null || chat.lastError != null) {
                     val errorText = chat.requestError?.let { error ->
                         val retry = if (error.retrying) "（第 ${error.attempt ?: 1}/${error.maxRetries ?: 0} 次重试中）" else ""
@@ -1065,33 +1197,310 @@ fun AgentChatScreen(
             if (pending.plan.adjustedForTurnBoundary) append("（已自动调整到回合边界）")
             append("，确认继续？")
         }
-        ConfirmDialog(
-            title = if (pending.editing) "编辑并重发" else "删除消息",
-            message = message,
-            confirmText = if (pending.editing) "重发" else "删除",
-            destructive = !pending.editing,
-            onConfirm = {
-                pendingTruncate = null
-                scope.launch {
-                    val item = pending.item
-                    if (pending.editing && item.attachments.isNotEmpty()) {
-                        val attachmentIds = item.attachments.map { it.id }
-                        if (!viewModel.validateAgentMessageAttachments(session, attachmentIds)) return@launch
-                    }
-                    val ok = viewModel.truncateAgentChat(session, item.id)
-                    if (!ok) return@launch
-                    if (pending.editing) {
-                        val parts = buildList {
-                            if (pending.newText.isNotBlank()) add(AgentInputPart(type = "text", text = pending.newText))
-                            item.attachments.forEach { add(AgentInputPart(type = "attachment", attachmentId = it.id)) }
+        val rewindReason = rewindUnavailableReason(session, pending.item.id)
+        var rewindChecked by remember(pending.item.id) { mutableStateOf(false) }
+        var truncateSubmitting by remember(pending.item.id) { mutableStateOf(false) }
+        var truncateError by remember(pending.item.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!truncateSubmitting) pendingTruncate = null },
+            title = { Text(if (pending.editing) "编辑并重发" else "删除消息", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(message)
+                    if (rewindReason == null) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+                            Checkbox(
+                                checked = rewindChecked,
+                                enabled = !truncateSubmitting,
+                                onCheckedChange = { rewindChecked = it },
+                            )
+                            Text("同时还原文件改动")
                         }
-                        if (parts.isNotEmpty()) {
-                            viewModel.sendAgentMessage(session, parts, pending.newText.ifBlank { "（附件）" }, item.attachments)
+                        Text(
+                            "仅还原主对话中的 Write/Edit/NotebookEdit 文件改动，Bash 命令和子代理修改不在范围内。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            rewindReason,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                    truncateError?.let { error ->
+                        Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !truncateSubmitting,
+                    onClick = {
+                        if (truncateSubmitting) return@Button
+                        truncateSubmitting = true
+                        truncateError = null
+                        scope.launch {
+                            val item = pending.item
+                            if (rewindChecked && rewindReason == null) {
+                                val rewindResult = viewModel.rewindAgentChatFiles(session, item.id)
+                                if (rewindResult == null) {
+                                    truncateError = "还原文件失败，已取消截断"
+                                    truncateSubmitting = false
+                                    return@launch
+                                }
+                            }
+                            if (pending.editing && item.attachments.isNotEmpty()) {
+                                val attachmentIds = item.attachments.map { it.id }
+                                if (!viewModel.validateAgentMessageAttachments(session, attachmentIds)) {
+                                    truncateSubmitting = false
+                                    return@launch
+                                }
+                            }
+                            val ok = viewModel.truncateAgentChat(session, item.id)
+                            if (!ok) {
+                                truncateSubmitting = false
+                                return@launch
+                            }
+                            pendingTruncate = null
+                            if (pending.editing) {
+                                val parts = buildList {
+                                    if (pending.newText.isNotBlank()) add(AgentInputPart(type = "text", text = pending.newText))
+                                    item.attachments.forEach { add(AgentInputPart(type = "attachment", attachmentId = it.id)) }
+                                }
+                                if (parts.isNotEmpty()) {
+                                    viewModel.sendAgentMessage(session, parts, pending.newText.ifBlank { "（附件）" }, item.attachments)
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    Text(if (truncateSubmitting) "处理中…" else if (pending.editing) "重发" else "删除", color = if (pending.editing) MaterialTheme.colorScheme.onPrimary else Color(0xFFFFE4E6))
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !truncateSubmitting, onClick = { pendingTruncate = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (mcpPanelOpen && session != null) {
+        AlertDialog(
+            onDismissRequest = { if (!mcpRefreshing) mcpPanelOpen = false },
+            title = { Text("MCP 服务", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    mcpError?.let { message ->
+                        Text("刷新失败：$message", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (session.mcpServers.isEmpty()) {
+                        Text("当前会话没有 MCP 服务", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    session.mcpServers.forEach { server ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
+                                .padding(8.dp),
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(server.name, fontWeight = FontWeight.Bold)
+                                Text(mcpStatusLabel(server.status), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            server.authStatus?.takeIf { it.isNotBlank() }?.let {
+                                Text("认证：${mcpAuthStatusLabel(it)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            server.toolCount?.let {
+                                Text("工具数：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            server.error?.takeIf { it.isNotBlank() }?.let {
+                                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }
             },
-            onDismiss = { pendingTruncate = null },
+            confirmButton = {
+                TextButton(
+                    enabled = !mcpRefreshing,
+                    onClick = {
+                        mcpRefreshing = true
+                        mcpError = null
+                        scope.launch {
+                            val updated = viewModel.refreshAgentChatMCP(session)
+                            if (updated == null) mcpError = "请稍后重试"
+                            mcpRefreshing = false
+                        }
+                    },
+                ) { Text(if (mcpRefreshing) "刷新中…" else "刷新") }
+            },
+            dismissButton = { TextButton(enabled = !mcpRefreshing, onClick = { mcpPanelOpen = false }) { Text("关闭") } },
+        )
+    }
+
+    if (reviewDialogOpen && session != null) {
+        AlertDialog(
+            onDismissRequest = { if (!reviewSubmitting) { reviewDialogOpen = false; reviewError = null } },
+            title = { Text("代码审查", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    listOf(
+                        "uncommittedChanges" to "未提交变更",
+                        "baseBranch" to "基准分支",
+                        "commit" to "提交",
+                        "custom" to "自定义说明",
+                    ).forEach { (value, label) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().clickable(enabled = !reviewSubmitting) {
+                                reviewType = value
+                                reviewError = null
+                            },
+                        ) {
+                            Checkbox(checked = reviewType == value, enabled = !reviewSubmitting, onCheckedChange = { reviewType = value; reviewError = null })
+                            Text(label)
+                        }
+                    }
+                    if (reviewType == "baseBranch") {
+                        OutlinedTextField(
+                            value = reviewBranch,
+                            onValueChange = { reviewBranch = it },
+                            label = { Text("基准分支") },
+                            enabled = !reviewSubmitting,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                    if (reviewType == "commit") {
+                        OutlinedTextField(
+                            value = reviewSha,
+                            onValueChange = { reviewSha = it },
+                            label = { Text("提交 SHA") },
+                            enabled = !reviewSubmitting,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                    if (reviewType == "custom") {
+                        OutlinedTextField(
+                            value = reviewInstructions,
+                            onValueChange = { reviewInstructions = it },
+                            label = { Text("自定义审查说明") },
+                            enabled = !reviewSubmitting,
+                            minLines = 3,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        )
+                    }
+                    reviewError?.let { message ->
+                        Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !reviewSubmitting,
+                    onClick = {
+                        if (reviewSubmitting) return@Button
+                        val (target, error) = buildReviewTarget(reviewType, reviewBranch, reviewSha, reviewInstructions)
+                        if (target == null) {
+                            reviewError = error
+                            return@Button
+                        }
+                        reviewSubmitting = true
+                        reviewError = null
+                        scope.launch {
+                            val ok = viewModel.startAgentChatReview(session, target)
+                            reviewSubmitting = false
+                            if (ok) {
+                                reviewDialogOpen = false
+                                reviewType = "uncommittedChanges"
+                                reviewBranch = ""
+                                reviewSha = ""
+                                reviewInstructions = ""
+                            } else {
+                                reviewError = "启动代码审查失败，请稍后重试"
+                            }
+                        }
+                    },
+                ) { Text(if (reviewSubmitting) "正在启动…" else "开始审查") }
+            },
+            dismissButton = {
+                TextButton(enabled = !reviewSubmitting, onClick = { reviewDialogOpen = false; reviewError = null }) { Text("取消") }
+            },
+        )
+    }
+
+    chatActionDialog?.let { action ->
+        val isArchive = action == "archive"
+        val isFinalDelete = action == "delete-final"
+        AlertDialog(
+            onDismissRequest = { if (!chatActionSubmitting) { chatActionDialog = null; chatActionError = null } },
+            title = {
+                Text(
+                    when {
+                        isArchive -> "归档当前会话？"
+                        isFinalDelete -> "再次确认删除？"
+                        else -> "删除当前会话？"
+                    },
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        when {
+                            isArchive -> "归档后将关闭当前会话并从会话列表移除。"
+                            isFinalDelete -> "会话历史与本地记录将被删除且无法恢复。"
+                            else -> "删除后将关闭当前会话；继续后会再次确认。"
+                        },
+                    )
+                    chatActionError?.let { message ->
+                        Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !chatActionSubmitting,
+                    onClick = {
+                        if (chatActionSubmitting || session == null) return@Button
+                        if (action == "delete") {
+                            chatActionDialog = "delete-final"
+                            chatActionError = null
+                            return@Button
+                        }
+                        chatActionSubmitting = true
+                        chatActionError = null
+                        scope.launch {
+                            val ok = if (isArchive) viewModel.archiveAgentChat(session) else viewModel.deleteAgentChat(session)
+                            chatActionSubmitting = false
+                            if (ok) {
+                                chatActionDialog = null
+                                onBack()
+                            } else {
+                                chatActionError = "操作失败，请稍后重试"
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        when {
+                            chatActionSubmitting -> "处理中…"
+                            isArchive -> "归档"
+                            isFinalDelete -> "确认删除"
+                            else -> "继续删除"
+                        },
+                        color = if (isArchive) MaterialTheme.colorScheme.onPrimary else Color(0xFFFFE4E6),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !chatActionSubmitting, onClick = { chatActionDialog = null; chatActionError = null }) { Text("取消") }
+            },
         )
     }
 
@@ -1344,7 +1753,8 @@ fun AgentChatScreen(
         )
     }
 
-    CompactImagePreviewDialog(zoomedAttachment) { zoomedAttachment = null }
+    CompactImagePreviewDialog(zoomedAttachmentState.value) { zoomedAttachmentState.value = null }
+        }
 }
 
 @Composable
@@ -1432,17 +1842,23 @@ private fun ChatControlBar(viewModel: TaskAIViewModel, session: AgentSessionReco
         )
         Box {
             OutlinedButton(onClick = { modeMenu = true }, enabled = modeAllowed) {
-                Text(if (session.info.mode == "approval") "需要审批" else "跳过权限")
+                Text(agentPermissionModeLabel(session.info.agent, session.info.mode))
             }
             DropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
-                DropdownMenuItem(text = { Text(if (session.info.mode == "bypass") "✓ 跳过权限" else "跳过权限") }, onClick = {
-                    modeMenu = false
-                    viewModel.setAgentPermissionMode(session, "bypass")
-                })
-                DropdownMenuItem(text = { Text(if (session.info.mode == "approval") "✓ 需要审批" else "需要审批") }, onClick = {
-                    modeMenu = false
-                    viewModel.setAgentPermissionMode(session, "approval")
-                })
+                agentPermissionModeOptions(session.info.agent).forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text((if (session.info.mode == option.value) "✓ " else "") + option.label)
+                                Text(option.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        },
+                        onClick = {
+                            modeMenu = false
+                            viewModel.setAgentPermissionMode(session, option.value)
+                        },
+                    )
+                }
             }
         }
         if (models.isNotEmpty()) {
@@ -1508,6 +1924,7 @@ private fun ChatItemView(
     onDelete: () -> Unit,
     onRespondApproval: (String) -> Unit,
     onAnswerQuestion: (List<AgentQuestionAnswer>) -> Unit,
+    onRespondElicitation: suspend (String, String, Map<String, Any?>?) -> Boolean,
     onRespondPrivilege: suspend (String, String, Boolean) -> Boolean,
     privilegeContext: String,
     onRetryLastMessage: () -> Unit,
@@ -1549,7 +1966,7 @@ private fun ChatItemView(
             }
         }
         "assistant" -> Column(modifier = Modifier.fillMaxWidth()) {
-            MarkdownText(item.text.orEmpty())
+            MarkdownText(item.text.orEmpty(), streaming = item.streaming)
             if (item.streaming) {
                 Text("▍", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
             }
@@ -1606,6 +2023,10 @@ private fun ChatItemView(
             ApprovalCard(item = item, approval = approval, onRespond = onRespondApproval)
         } ?: EmptyHint("审批请求")
         "question" -> QuestionCard(item = item, onAnswer = onAnswerQuestion)
+        "notice" -> item.notice?.let { NoticeCard(it) } ?: EmptyHint("提示")
+        "elicitation" -> item.elicitation?.let { elicitation ->
+            ElicitationCard(item, elicitation, onRespond = onRespondElicitation)
+        } ?: EmptyHint("授权请求")
         "privilege" -> item.privilege?.let { request ->
             PrivilegeCard(item = item, contextLabel = privilegeContext) { password, cancelled ->
                 onRespondPrivilege(request.requestId, password, cancelled)
@@ -1872,12 +2293,10 @@ private fun CollapsibleCard(
 
 @Composable
 private fun ApprovalCard(item: AgentChatItem, approval: AgentApproval, onRespond: (String) -> Unit) {
-    val actions = listOf(
-        "允许一次" to "allow-once",
-        "本次会话始终允许" to "allow-session",
-        "拒绝并继续" to "deny",
-        "拒绝并中断" to "deny-interrupt",
-    )
+    val actions = agentApprovalActions(approval)
+    val details = agentApprovalDetails(approval)
+    val isPlan = approval.kind == "plan"
+    val planText = approval.plan?.trim().orEmpty()
     val resolved = item.decision
     Surface(
         color = Color(0xFFFFFBEB),
@@ -1893,10 +2312,46 @@ private fun ApprovalCard(item: AgentChatItem, approval: AgentApproval, onRespond
             if (!approval.toolName.isNullOrBlank()) {
                 Text("工具：${approval.toolName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            approval.input?.let { input ->
+            if (isPlan) {
+                if (planText.isNotEmpty()) {
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState())
+                                .background(Color(0xFFFEF3C7), RoundedCornerShape(6.dp))
+                                .padding(8.dp),
+                        ) {
+                            MarkdownText(planText)
+                        }
+                    }
+                } else {
+                    Text("未提供计划正文，以下为原始输入。", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+            if (details.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .padding(top = 6.dp)
+                        .fillMaxWidth()
+                        .background(Color(0xFFFEF3C7).copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    details.forEach { (label, text) ->
+                        Column {
+                            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            SelectionContainer { Text(text, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+            }
+            if ((!isPlan || planText.isEmpty()) && approval.input != null) {
                 SelectionContainer {
                     Text(
-                        input.toString(),
+                        approval.input.toString(),
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier
@@ -1911,18 +2366,16 @@ private fun ApprovalCard(item: AgentChatItem, approval: AgentApproval, onRespond
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                actions.forEach { (label, value) ->
-                    val primary = value == "allow-once"
-                    val danger = value == "deny-interrupt"
+                actions.forEach { action ->
                     OutlinedButton(
-                        onClick = { onRespond(value) },
+                        onClick = { onRespond(action.value) },
                         enabled = resolved == null,
                     ) {
                         Text(
-                            label,
+                            action.label,
                             color = when {
-                                primary -> MaterialTheme.colorScheme.primary
-                                danger -> MaterialTheme.colorScheme.error
+                                action.primary -> MaterialTheme.colorScheme.primary
+                                action.danger -> MaterialTheme.colorScheme.error
                                 else -> MaterialTheme.colorScheme.onSurface
                             },
                         )
@@ -1930,18 +2383,196 @@ private fun ApprovalCard(item: AgentChatItem, approval: AgentApproval, onRespond
                 }
             }
             if (resolved != null) {
-                Text("已处理：${decisionLabel(resolved)}", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
+                Text("已处理：${agentDecisionLabel(resolved)}", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 8.dp))
             }
         }
     }
 }
 
-private fun decisionLabel(decision: String): String = when (decision) {
-    "allow-once" -> "允许一次"
-    "allow-session" -> "本次会话始终允许"
-    "deny" -> "拒绝并继续"
-    "deny-interrupt" -> "拒绝并中断"
-    else -> decision
+@Composable
+fun GoalBanner(goal: AgentGoal, compactPalette: CompactPalette? = null) {
+    val background = compactPalette?.bgSurface ?: MaterialTheme.colorScheme.surfaceVariant
+    val textColor = compactPalette?.textPrimary ?: MaterialTheme.colorScheme.onSurface
+    val muted = compactPalette?.textMuted ?: MaterialTheme.colorScheme.onSurfaceVariant
+    val duration = goal.timeUsedSeconds?.takeIf { it > 0 }?.let { seconds ->
+        if (seconds < 60) "${seconds}秒" else "${seconds / 60}分${seconds % 60}秒"
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(background)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("目标", color = textColor, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+        Text(goal.objective, color = textColor, style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+        Text(goalStatusLabel(goal.status), color = muted, style = MaterialTheme.typography.labelSmall)
+        if (goal.tokensUsed != null || goal.tokenBudget != null) {
+            val used = goal.tokensUsed ?: 0L
+            val text = if (goal.tokenBudget != null) "$used / ${goal.tokenBudget} tokens" else "$used tokens"
+            Text(text, color = muted, style = MaterialTheme.typography.labelSmall)
+        }
+        duration?.let { Text("耗时 $it", color = muted, style = MaterialTheme.typography.labelSmall) }
+    }
+}
+
+@Composable
+private fun ElicitationCard(
+    item: AgentChatItem,
+    elicitation: AgentElicitationData,
+    onRespond: suspend (String, String, Map<String, Any?>?) -> Boolean,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val values = remember(elicitation.requestId) { mutableStateMapOf<String, Any?>() }
+    var error by remember(elicitation.requestId) { mutableStateOf<String?>(null) }
+    var submitting by remember(elicitation.requestId) { mutableStateOf(false) }
+    var localResolved by remember(elicitation.requestId) { mutableStateOf<String?>(null) }
+    val resolved = item.decision ?: localResolved
+    val fields = elicitation.schema?.fields.orEmpty()
+
+    fun submit(action: String) {
+        if (submitting || !resolved.isNullOrEmpty()) return
+        error = null
+        var content: Map<String, Any?>? = null
+        if (action == "accept" && elicitation.mode == "form") {
+            val built = buildElicitationContent(fields, values.toMap())
+            if (built.second != null) {
+                error = built.second
+                return
+            }
+            content = built.first
+        }
+        submitting = true
+        scope.launch {
+            val ok = onRespond(elicitation.requestId, action, content)
+            submitting = false
+            if (ok) {
+                localResolved = action
+            } else {
+                error = "提交失败，请重试"
+            }
+        }
+    }
+
+    Surface(
+        color = Color(0xFFF5F3FF),
+        border = BorderStroke(2.dp, Color(0xFF8B5CF6).copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("MCP 授权请求", fontWeight = FontWeight.Bold, color = Color(0xFF5B21B6))
+                elicitation.serverName?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            elicitation.message?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+            }
+            if (elicitation.mode == "form") {
+                fields.forEach { field ->
+                    val label = field.title?.trim().orEmpty().ifBlank { field.name }
+                    when (field.type) {
+                        "boolean" -> Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = values[field.name] == true,
+                                enabled = resolved.isNullOrEmpty() && !submitting,
+                                onCheckedChange = { values[field.name] = it },
+                            )
+                            Text(label + if (field.required) " *" else "", style = MaterialTheme.typography.bodySmall)
+                        }
+                        "enum", "multiSelect" -> Column(modifier = Modifier.padding(top = 4.dp)) {
+                            Text(label + if (field.required) " *" else "", style = MaterialTheme.typography.labelMedium)
+                            field.options.orEmpty().forEach { option ->
+                                val current = values[field.name]
+                                val checked = if (field.type == "multiSelect") {
+                                    (current as? List<*>)?.contains(option.value) == true
+                                } else {
+                                    current == option.value
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = checked,
+                                        enabled = resolved.isNullOrEmpty() && !submitting,
+                                        onCheckedChange = { isChecked ->
+                                            if (field.type == "multiSelect") {
+                                                val selected = (values[field.name] as? List<*>)?.filterIsInstance<String>().orEmpty().toMutableList()
+                                                if (isChecked) {
+                                                    if (!selected.contains(option.value)) selected.add(option.value)
+                                                } else {
+                                                    selected.remove(option.value)
+                                                }
+                                                values[field.name] = selected
+                                            } else {
+                                                values[field.name] = if (isChecked) option.value else ""
+                                            }
+                                        },
+                                    )
+                                    Text(option.label, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                        else -> OutlinedTextField(
+                            value = values[field.name]?.toString().orEmpty(),
+                            onValueChange = { values[field.name] = it },
+                            label = { Text(label + if (field.required) " *" else "") },
+                            enabled = resolved.isNullOrEmpty() && !submitting,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+            if (elicitation.mode == "url") {
+                elicitation.url?.takeIf { it.isNotBlank() }?.let { url ->
+                    Text(url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+                    TextButton(onClick = {
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    }) { Text("打开链接") }
+                }
+            }
+            if (elicitation.mode == "unsupported") {
+                Text("当前授权表单格式不受支持，只能拒绝或取消。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp)) }
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (elicitation.mode != "unsupported") {
+                    Button(onClick = { submit("accept") }, enabled = resolved.isNullOrEmpty() && !submitting) { Text("接受") }
+                }
+                OutlinedButton(onClick = { submit("decline") }, enabled = resolved.isNullOrEmpty() && !submitting) { Text("拒绝") }
+                OutlinedButton(onClick = { submit("cancel") }, enabled = resolved.isNullOrEmpty() && !submitting) { Text("取消") }
+            }
+            resolved?.takeIf { it.isNotBlank() }?.let {
+                val label = when (it) { "accept" -> "接受"; "decline" -> "拒绝"; "cancel" -> "取消"; else -> it }
+                Text("已提交：$label", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoticeCard(notice: AgentNoticeData) {
+    val isError = notice.level == "error"
+    val color = if (isError) MaterialTheme.colorScheme.error else Color(0xFF92400E)
+    Surface(
+        color = color.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.4f)),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Text(notice.text, fontWeight = FontWeight.Bold, color = color)
+            if (!notice.details.isNullOrBlank()) {
+                Text(notice.details, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+    }
 }
 
 @Composable
@@ -2048,12 +2679,22 @@ private val appLevelCommands = listOf(
     AgentCommand(name = "clear", description = "清空当前对话", kind = "command"),
     AgentCommand(name = "btw", description = "向当前会话旁问，不打断主任务", kind = "command"),
     AgentCommand(name = "fork", description = "复制当前会话到后台新会话", kind = "command"),
+    AgentCommand(name = "compact", description = "压缩上下文（可附说明）", argumentHint = "[说明]", kind = "command"),
+)
+
+private val codexAppLevelCommands = listOf(
+    AgentCommand(name = "review", description = "选择目标并启动代码审查", kind = "command"),
+    AgentCommand(name = "rename", description = "重命名当前会话", argumentHint = "新名称", kind = "command"),
+    AgentCommand(name = "archive", description = "归档并关闭当前会话", kind = "command"),
+    AgentCommand(name = "delete", description = "删除并关闭当前会话", kind = "command"),
+    AgentCommand(name = "goal", description = "设置、查看或清除会话目标", argumentHint = "目标文本 | clear", kind = "command"),
 )
 
 private fun buildSlashPalette(info: AgentSessionInfo): List<AgentCommand> {
     val result = mutableListOf<AgentCommand>()
     val seen = mutableSetOf<String>()
-    for (command in appLevelCommands + info.commands.orEmpty()) {
+    val commands = appLevelCommands + if (info.agent == "codex") codexAppLevelCommands else emptyList()
+    for (command in commands + info.commands.orEmpty()) {
         if (command.name.isBlank() || !seen.add(command.name)) continue
         result.add(command.copy(kind = if (command.kind == "skill") "skill" else "command"))
     }
@@ -2075,8 +2716,8 @@ private fun slashCommandMatch(text: String): MatchResult? =
     Regex("^/([^\\s/]+)(?:\\s+([\\s\\S]*))?$").matchEntire(text)
 
 private fun isAppLevelCommand(agent: String, name: String): Boolean {
-    if (name == "resume" || name == "clear" || name == "fork" || name == "btw") return true
-    return agent == "codex" && (name == "new" || name == "compact" || name == "stop")
+    if (name == "resume" || name == "clear" || name == "fork" || name == "btw" || name == "compact") return true
+    return agent == "codex" && (name == "new" || name == "stop" || name == "review" || name == "rename" || name == "archive" || name == "delete" || name == "goal")
 }
 
 private fun buildAgentInputParts(

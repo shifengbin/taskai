@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -86,6 +88,7 @@ func (session *Session) claudeArguments() []string {
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
+		"--forward-subagent-text",
 		"--permission-prompt-tool=stdio",
 		"--allow-dangerously-skip-permissions",
 		"--permission-mode", claudePermissionModeArgument(session.Mode),
@@ -109,17 +112,37 @@ func (session *Session) claudeArguments() []string {
 }
 
 func claudePermissionModeArgument(mode settings.AgentChatPermissionMode) string {
-	if mode == settings.AgentChatPermissionModeApproval {
+	switch mode {
+	case settings.AgentChatPermissionModeApproval:
 		return "manual"
+	case settings.AgentChatPermissionModeAcceptEdits:
+		return "acceptEdits"
+	case settings.AgentChatPermissionModePlan:
+		return "plan"
+	case settings.AgentChatPermissionModeDontAsk:
+		return "dontAsk"
+	case settings.AgentChatPermissionModeAuto:
+		return "auto"
+	default:
+		return "bypassPermissions"
 	}
-	return "bypassPermissions"
 }
 
 func claudeControlPermissionMode(mode settings.AgentChatPermissionMode) string {
-	if mode == settings.AgentChatPermissionModeApproval {
+	switch mode {
+	case settings.AgentChatPermissionModeApproval:
 		return "default"
+	case settings.AgentChatPermissionModeAcceptEdits:
+		return "acceptEdits"
+	case settings.AgentChatPermissionModePlan:
+		return "plan"
+	case settings.AgentChatPermissionModeDontAsk:
+		return "dontAsk"
+	case settings.AgentChatPermissionModeAuto:
+		return "auto"
+	default:
+		return "bypassPermissions"
 	}
-	return "bypassPermissions"
 }
 
 func (session *Session) markReady() {
@@ -435,20 +458,53 @@ func (session *Session) sendClaudeInterrupt() error {
 	return session.sendClaudeControl("interrupt", nil)
 }
 
-func (session *Session) sendClaudePermissionMode(mode settings.AgentChatPermissionMode) error {
-	return session.sendClaudeControl("set_permission_mode", map[string]any{
+func (session *Session) sendClaudePermissionMode(requestID string, mode settings.AgentChatPermissionMode) error {
+	return session.sendClaudeControlWithID("set_permission_mode", requestID, map[string]any{
 		"mode": claudeControlPermissionMode(mode),
 	})
 }
 
+// respondClaudeControlError 回复 Claude 控制请求处理失败。
+func (session *Session) respondClaudeControlError(requestID, message string) error {
+	return session.writeJSON(map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "error",
+			"request_id": requestID,
+			"error":      message,
+		},
+	})
+}
+
+// respondClaudeApproval 回复 Claude can_use_tool 审批请求。
 func (session *Session) respondClaudeApproval(requestID string, pending pendingApproval, decision ApprovalDecision) error {
+	if decision == DecisionPlanApproveAuto || decision == DecisionPlanApproveManual || decision == DecisionPlanContinue {
+		if pending.Kind != "plan" {
+			return errors.New("计划审批决策仅适用于计划审批请求")
+		}
+		return session.respondClaudePlanApproval(requestID, pending, decision)
+	}
 	response := map[string]any{}
 	switch decision {
-	case DecisionAllowOnce, DecisionAllowSession:
+	case DecisionAllowOnce:
 		response["behavior"] = "allow"
 		if len(pending.Input) > 0 {
 			response["updatedInput"] = pending.Input
 		}
+	case DecisionAllowSession:
+		// 仅按 CLI 给出的建议规则生成会话范围权限，不再按工具名整体放行。
+		if !pending.AllowSession || len(pending.Suggestions) == 0 {
+			return errors.New("当前审批请求没有可用的始终允许规则")
+		}
+		updated, err := claudeSessionPermissionUpdates(pending.Suggestions)
+		if err != nil {
+			return err
+		}
+		response["behavior"] = "allow"
+		if len(pending.Input) > 0 {
+			response["updatedInput"] = pending.Input
+		}
+		response["updatedPermissions"] = updated
 	case DecisionDeny:
 		response["behavior"] = "deny"
 		response["message"] = "用户拒绝了此操作"
@@ -460,6 +516,11 @@ func (session *Session) respondClaudeApproval(requestID string, pending pendingA
 	default:
 		return fmt.Errorf("不支持的审批决定: %q", decision)
 	}
+	return session.writeClaudeControlResult(requestID, response)
+}
+
+// writeClaudeControlResult 写入成功控制响应。
+func (session *Session) writeClaudeControlResult(requestID string, response map[string]any) error {
 	return session.writeJSON(map[string]any{
 		"type": "control_response",
 		"response": map[string]any{
@@ -468,6 +529,57 @@ func (session *Session) respondClaudeApproval(requestID string, pending pendingA
 			"response":   response,
 		},
 	})
+}
+
+// claudeSessionPermissionUpdates 把 CLI 建议规则复制为会话范围权限更新。
+func claudeSessionPermissionUpdates(suggestions []json.RawMessage) ([]map[string]any, error) {
+	updates := make([]map[string]any, 0, len(suggestions))
+	for _, raw := range suggestions {
+		var suggestion map[string]any
+		if err := json.Unmarshal(raw, &suggestion); err != nil {
+			return nil, fmt.Errorf("解析审批建议失败: %w", err)
+		}
+		if len(suggestion) == 0 {
+			continue
+		}
+		// 目标范围一律改为 session，避免写入 localSettings 等持久化位置。
+		suggestion["destination"] = "session"
+		updates = append(updates, suggestion)
+	}
+	if len(updates) == 0 {
+		return nil, errors.New("当前审批请求没有可用的始终允许规则")
+	}
+	return updates, nil
+}
+
+// respondClaudePlanApproval 处理 Claude 计划审批的三个决策。
+func (session *Session) respondClaudePlanApproval(requestID string, pending pendingApproval, decision ApprovalDecision) error {
+	if decision == DecisionPlanContinue {
+		return session.writeClaudeControlResult(requestID, map[string]any{
+			"behavior":  "deny",
+			"message":   "请继续完善计划",
+			"interrupt": false,
+		})
+	}
+	response := map[string]any{"behavior": "allow"}
+	if len(pending.Input) > 0 {
+		response["updatedInput"] = pending.Input
+	}
+	// 先允许退出计划模式，再切换权限模式；模式切换失败不回滚已批准的工具调用。
+	if err := session.writeClaudeControlResult(requestID, response); err != nil {
+		return err
+	}
+	nextMode := settings.AgentChatPermissionModeAcceptEdits
+	if decision == DecisionPlanApproveManual {
+		nextMode = settings.AgentChatPermissionModeApproval
+	}
+	if err := session.SetMode(nextMode); err != nil {
+		session.emit(EventNotice, NoticeEventData{
+			Kind: "permission-mode", Level: "error", Text: "切换权限模式失败：" + err.Error(),
+			Details: err.Error(), Key: "permission-mode:plan:" + requestID,
+		})
+	}
+	return nil
 }
 
 func (session *Session) respondClaudeQuestion(pending pendingApproval, answers []QuestionAnswer) error {
@@ -564,10 +676,33 @@ func (session *Session) handleClaudeLine(line []byte) {
 	session.noteGoodLine()
 	switch envelope.Type {
 	case "system":
-		if envelope.Subtype == "init" {
+		switch envelope.Subtype {
+		case "init":
 			session.handleClaudeInit(line)
-		} else if envelope.Subtype == "api_error" || envelope.Subtype == "api_retry" {
+		case "api_error", "api_retry":
 			session.handleClaudeAPIError(line)
+		case "status":
+			session.handleClaudeStatus(line)
+		case "compact_boundary":
+			session.handleClaudeCompactBoundary(line)
+		case "commands_changed":
+			session.handleClaudeCommandsChanged(line)
+		case "model_refusal_fallback":
+			session.handleClaudeModelRefusal(line, true)
+		case "model_refusal_no_fallback":
+			session.handleClaudeModelRefusal(line, false)
+		case "task_started":
+			session.handleClaudeTaskStarted(line)
+		case "task_progress":
+			session.handleClaudeTaskProgress(line)
+		case "task_updated":
+			session.handleClaudeTaskUpdated(line)
+		case "task_notification":
+			session.handleClaudeTaskNotification(line)
+		case "background_tasks_changed":
+			session.handleClaudeBackgroundTasksChanged(line)
+		case "permission_denied":
+			session.handleClaudePermissionDenied(line)
 		}
 	case "stream_event":
 		session.handleClaudeStreamEvent(line)
@@ -583,7 +718,240 @@ func (session *Session) handleClaudeLine(line []byte) {
 		session.handleClaudeControlResponse(line)
 	case "command_lifecycle":
 		session.handleClaudeCommandLifecycle(line)
+	case "conversation_reset":
+		session.handleClaudeConversationReset(line)
+	case "rate_limit_event":
+		session.handleClaudeRateLimitEvent(line)
+	case "tool_progress":
+		session.handleClaudeToolProgress(line)
 	}
+}
+
+// handleClaudeRateLimitEvent 把 Claude 限流事件转换为限额条目与提示。
+func (session *Session) handleClaudeRateLimitEvent(line []byte) {
+	var message struct {
+		RateLimitInfo *struct {
+			Status      string   `json:"status"`
+			ResetsAt    *float64 `json:"resetsAt"`
+			Utilization *float64 `json:"utilization"`
+			ErrorCode   string   `json:"errorCode"`
+		} `json:"rate_limit_info"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil || message.RateLimitInfo == nil {
+		return
+	}
+	info := message.RateLimitInfo
+	status := strings.TrimSpace(info.Status)
+	if status == "" {
+		return
+	}
+	entry := RateLimitEntry{Kind: "claude", Scope: "claude", Name: status, Status: status}
+	if info.Utilization != nil {
+		used := *info.Utilization
+		if used <= 1 {
+			used *= 100
+		}
+		entry.UsedPercent = usageFloatPtr(used)
+	}
+	if info.ResetsAt != nil {
+		entry.ResetsAt = usageInt64Ptr(int64(*info.ResetsAt))
+	}
+	session.emit(EventUsage, UsageData{Source: "claude", Limits: []RateLimitEntry{entry}})
+	switch status {
+	case "allowed_warning":
+		session.emit(EventNotice, NoticeEventData{
+			Kind: "rate-limit", Level: "warning", Text: "Claude 用量接近上限",
+			Key: "rate-limit:claude:" + status,
+		})
+	case "rejected":
+		text := "Claude 请求被限流"
+		if info.ErrorCode == "credits_required" {
+			text = "Claude 额度已用尽，需要购买使用额度"
+		}
+		session.emit(EventNotice, NoticeEventData{
+			Kind: "rate-limit", Level: "error", Text: text,
+			Details: info.ErrorCode, Key: "rate-limit:claude:" + status + ":" + info.ErrorCode,
+		})
+	}
+}
+
+// handleClaudeModelRefusal 把模型拒绝后的回退或未回退状态转为提示。
+func (session *Session) handleClaudeModelRefusal(line []byte, fallback bool) {
+	var message struct {
+		OriginalModel string `json:"original_model"`
+		FallbackModel string `json:"fallback_model"`
+		Model         string `json:"model"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		return
+	}
+	original := strings.TrimSpace(message.OriginalModel)
+	if original == "" {
+		original = strings.TrimSpace(message.Model)
+	}
+	fallbackModel := strings.TrimSpace(message.FallbackModel)
+	notice := NoticeEventData{Kind: "model-rerouted", Level: "warning"}
+	if fallback {
+		if fallbackModel != "" {
+			notice.Text = fmt.Sprintf("模型 %s 拒绝了请求，已切换到 %s 重试", original, fallbackModel)
+		} else {
+			notice.Text = "模型拒绝了请求，已切换到备用模型重试"
+		}
+		notice.Key = "model-refusal:" + original + ":" + fallbackModel
+	} else {
+		if original != "" {
+			notice.Text = fmt.Sprintf("模型 %s 拒绝了请求，且没有配置备用模型", original)
+		} else {
+			notice.Text = "模型拒绝了请求，且没有配置备用模型"
+		}
+		notice.Key = "model-refusal:" + original + ":none"
+	}
+	if original != "" {
+		notice.Details = "原始模型：" + original
+	}
+	session.emit(EventNotice, notice)
+}
+
+// handleClaudeConversationReset 处理 Claude 会话重置（例如 /clear），
+// 更新会话引用并清除与旧对话绑定的缓存状态。
+func (session *Session) handleClaudeConversationReset(line []byte) {
+	var message struct {
+		NewConversationID string `json:"new_conversation_id"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		return
+	}
+	newRef := strings.TrimSpace(message.NewConversationID)
+	if newRef == "" {
+		return
+	}
+	session.mu.Lock()
+	session.sessionRef = newRef
+	session.title = ""
+	session.titleResolved = false
+	session.titleGenerating = false
+	session.claudeTitleRequest = ""
+	session.claudeTitleRequests = make(map[string]bool)
+	session.claudeTitleRetries = 0
+	session.messageLocators = make(map[string]messageLocator)
+	session.pendingSteerUUIDs = make(map[string]bool)
+	session.pendingSteers = 0
+	session.questionToolUses = make(map[string]bool)
+	model := session.model
+	models := append([]ModelInfo(nil), session.models...)
+	commands := append([]Command(nil), session.commands...)
+	skills := append([]Skill(nil), session.skills...)
+	effort := session.effort
+	mode := string(session.Mode)
+	state := session.state
+	session.mu.Unlock()
+
+	session.resetClaudePlan()
+	if tracker := session.claudeTaskTracker(); tracker.ClearFinished() {
+		session.emitTasks(tracker)
+	}
+	session.emit(EventSessionTitle, SessionTitleData{Title: ""})
+	session.emit(EventUsage, UsageData{Source: "claude", Reset: true})
+	session.emit(EventSessionReady, SessionReadyData{
+		Model: model, Models: models, SessionRef: newRef, Mode: mode, Commands: commands, Skills: skills, Effort: effort,
+	})
+	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+}
+
+// handleClaudeStatus 处理 Claude 上下文压缩状态。
+func (session *Session) handleClaudeStatus(line []byte) {
+	var message struct {
+		Status        string `json:"status"`
+		CompactResult string `json:"compact_result"`
+		CompactError  string `json:"compact_error"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		return
+	}
+	switch {
+	case message.Status == "compacting":
+		session.emit(EventCompaction, CompactionEventData{State: "started"})
+	case message.Status == "" && message.CompactResult == "success":
+		// 压缩边界由 compact_boundary 事件表示，这里只清除进行中状态。
+		session.emit(EventCompaction, CompactionEventData{State: "idle"})
+	case message.Status == "" && message.CompactResult == "failed":
+		reason := strings.TrimSpace(message.CompactError)
+		if reason == "" {
+			reason = "上下文压缩失败"
+		}
+		session.emit(EventCompaction, CompactionEventData{State: "failed", Error: reason})
+	}
+}
+
+// handleClaudeCompactBoundary 处理 Claude 压缩完成边界。
+func (session *Session) handleClaudeCompactBoundary(line []byte) {
+	var message struct {
+		CompactMetadata *struct {
+			Trigger   string `json:"trigger"`
+			PreTokens *int   `json:"pre_tokens"`
+		} `json:"compact_metadata"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		return
+	}
+	data := CompactionEventData{State: "completed"}
+	if message.CompactMetadata != nil {
+		data.Trigger = message.CompactMetadata.Trigger
+		data.PreTokens = message.CompactMetadata.PreTokens
+	}
+	session.emit(EventCompaction, data)
+}
+
+// handleClaudeCommandsChanged 处理 Claude 命令列表变更并推送最新命令。
+func (session *Session) handleClaudeCommandsChanged(line []byte) {
+	var message struct {
+		Commands []struct {
+			Name         string `json:"name"`
+			Description  string `json:"description"`
+			ArgumentHint string `json:"argumentHint"`
+			Builtin      bool   `json:"builtin"`
+		} `json:"commands"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		return
+	}
+	session.mu.Lock()
+	existing := make(map[string]Command, len(session.commands))
+	for _, command := range session.commands {
+		existing[command.Name] = command
+	}
+	commands := make([]Command, 0, len(message.Commands))
+	for _, raw := range message.Commands {
+		name := strings.TrimSpace(raw.Name)
+		if name == "" {
+			continue
+		}
+		command := Command{Name: name, Description: raw.Description, ArgumentHint: raw.ArgumentHint, Builtin: raw.Builtin, Kind: "command"}
+		if previous, ok := existing[name]; ok {
+			if command.Description == "" {
+				command.Description = previous.Description
+			}
+			if command.ArgumentHint == "" {
+				command.ArgumentHint = previous.ArgumentHint
+			}
+			if !command.Builtin {
+				command.Builtin = previous.Builtin
+			}
+			if previous.Kind == "skill" {
+				command.Kind = "skill"
+			}
+		}
+		commands = append(commands, command)
+	}
+	session.commands = commands
+	skills := append([]Skill(nil), session.skills...)
+	models := append([]ModelInfo(nil), session.models...)
+	model := session.model
+	effort := session.effort
+	session.mu.Unlock()
+	session.emit(EventCommandsUpdated, CommandsEventData{
+		Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort,
+	})
 }
 
 // handleClaudeAPIError 把模型请求失败/自动重试状态推送给前端。
@@ -723,11 +1091,12 @@ func claudeModelEffortSupported(models []ModelInfo, model, effort string) bool {
 
 func (session *Session) handleClaudeInit(line []byte) {
 	var message struct {
-		SessionID             string   `json:"session_id"`
-		Model                 string   `json:"model"`
-		SlashCommands         []string `json:"slash_commands"`
-		Skills                []string `json:"skills"`
-		TerminalSlashCommands []string `json:"terminal_slash_commands"`
+		SessionID             string            `json:"session_id"`
+		Model                 string            `json:"model"`
+		SlashCommands         []string          `json:"slash_commands"`
+		Skills                []string          `json:"skills"`
+		TerminalSlashCommands []string          `json:"terminal_slash_commands"`
+		MCPServers            []json.RawMessage `json:"mcp_servers"`
 	}
 	if err := json.Unmarshal(line, &message); err != nil {
 		session.noteBadLine(err)
@@ -737,11 +1106,26 @@ func (session *Session) handleClaudeInit(line []byte) {
 	for _, name := range message.TerminalSlashCommands {
 		hidden[name] = true
 	}
+	session.mu.Lock()
+	existingCommands := make(map[string]Command, len(session.commands))
+	for _, command := range session.commands {
+		existingCommands[command.Name] = command
+	}
+	existingSkills := make(map[string]Skill, len(session.skills))
+	for _, skill := range session.skills {
+		existingSkills[skill.Name] = skill
+	}
+	session.mu.Unlock()
 	skills := make([]Skill, 0, len(message.Skills))
 	skillNames := make(map[string]bool, len(message.Skills))
 	for _, name := range message.Skills {
 		skillNames[name] = true
-		skills = append(skills, Skill{Name: name})
+		skill := Skill{Name: name}
+		if previous, ok := existingSkills[name]; ok {
+			skill.Description = previous.Description
+			skill.Path = previous.Path
+		}
+		skills = append(skills, skill)
 	}
 	commands := make([]Command, 0, len(message.SlashCommands))
 	for _, name := range message.SlashCommands {
@@ -752,7 +1136,17 @@ func (session *Session) handleClaudeInit(line []byte) {
 		if skillNames[name] {
 			kind = "skill"
 		}
-		commands = append(commands, Command{Name: name, Kind: kind, Builtin: kind == "command"})
+		command := Command{Name: name, Kind: kind, Builtin: kind == "command"}
+		if previous, ok := existingCommands[name]; ok {
+			if previous.Description != "" {
+				command.Description = previous.Description
+			}
+			if previous.ArgumentHint != "" {
+				command.ArgumentHint = previous.ArgumentHint
+			}
+			command.Builtin = previous.Builtin || command.Builtin
+		}
+		commands = append(commands, command)
 	}
 
 	session.mu.Lock()
@@ -792,11 +1186,15 @@ func (session *Session) handleClaudeInit(line []byte) {
 		Model: model, Models: models, SessionRef: sessionRef, Mode: mode, Commands: commands, Skills: skills, Effort: effort,
 	})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
+	if message.MCPServers != nil {
+		session.emitMCP(parseClaudeMCPServers(message.MCPServers))
+	}
 }
 
 func (session *Session) handleClaudeStreamEvent(line []byte) {
 	var message struct {
-		Event struct {
+		ParentToolUseID string `json:"parent_tool_use_id"`
+		Event           struct {
 			Type    string `json:"type"`
 			Index   int    `json:"index"`
 			Message struct {
@@ -825,12 +1223,16 @@ func (session *Session) handleClaudeStreamEvent(line []byte) {
 	session.mu.Lock()
 	messageID := session.currentMessageID
 	session.mu.Unlock()
+	parentToolUseID := strings.TrimSpace(message.ParentToolUseID)
 	itemID := fmt.Sprintf("%s:%d", messageID, message.Event.Index)
+	if parentToolUseID != "" {
+		itemID = fmt.Sprintf("sub:%s:%s:%d", parentToolUseID, messageID, message.Event.Index)
+	}
 	switch message.Event.Delta.Type {
 	case "text_delta":
-		session.emitTextDelta(EventMessageDelta, itemID, message.Event.Delta.Text)
+		session.emitTextDeltaWithParent(EventMessageDelta, itemID, message.Event.Delta.Text, parentToolUseID)
 	case "thinking_delta":
-		session.emitTextDelta(EventReasoningDelta, itemID, message.Event.Delta.Thinking)
+		session.emitTextDeltaWithParent(EventReasoningDelta, itemID, message.Event.Delta.Thinking, parentToolUseID)
 	}
 }
 
@@ -848,39 +1250,77 @@ func (session *Session) handleClaudeAssistant(line []byte) {
 				Input    json.RawMessage `json:"input"`
 			} `json:"content"`
 		} `json:"message"`
+		ContextUsage    json.RawMessage `json:"context_usage"`
+		ParentToolUseID string          `json:"parent_tool_use_id"`
 	}
 	if err := json.Unmarshal(line, &message); err != nil {
-		session.noteBadLine(err)
+		// 单条助手消息负载异常只跳过，不计入坏行。
 		return
 	}
+	if len(message.ContextUsage) > 0 && strings.TrimSpace(string(message.ContextUsage)) != "null" {
+		var contextUsage struct {
+			Model        string   `json:"model"`
+			TotalTokens  *int64   `json:"total_tokens"`
+			RawMaxTokens *int64   `json:"raw_max_tokens"`
+			Percentage   *float64 `json:"percentage"`
+			Categories   []struct {
+				Name   string `json:"name"`
+				Tokens int64  `json:"tokens"`
+			} `json:"categories"`
+		}
+		if json.Unmarshal(message.ContextUsage, &contextUsage) == nil {
+			data := UsageData{
+				Source: "claude", ContextUsed: contextUsage.TotalTokens,
+				ContextMax: contextUsage.RawMaxTokens, ContextPercentage: contextUsage.Percentage,
+			}
+			for _, category := range contextUsage.Categories {
+				if category.Name != "" {
+					data.Categories = append(data.Categories, UsageCategory{Name: category.Name, Tokens: category.Tokens})
+				}
+			}
+			if data.ContextUsed != nil || data.ContextMax != nil || data.ContextPercentage != nil || len(data.Categories) > 0 {
+				session.emit(EventUsage, data)
+			}
+		}
+	}
+	parentToolUseID := strings.TrimSpace(message.ParentToolUseID)
 	for index, block := range message.Message.Content {
 		blockID := message.UUID
 		if blockID == "" {
 			blockID = message.Message.ID
 		}
 		itemID := fmt.Sprintf("%s:%d", blockID, index)
+		if parentToolUseID != "" {
+			itemID = fmt.Sprintf("sub:%s:%s:%d", parentToolUseID, blockID, index)
+		}
 		switch block.Type {
 		case "text":
 			if block.Text != "" {
-				session.emit(EventMessageCompleted, MessageCompletedData{ItemID: itemID, Text: block.Text})
+				session.emit(EventMessageCompleted, MessageCompletedData{ItemID: itemID, Text: block.Text, ParentToolUseID: parentToolUseID})
 			}
 		case "thinking":
 			if block.Thinking != "" {
-				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: itemID, Text: block.Thinking})
+				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: itemID, Text: block.Thinking, ParentToolUseID: parentToolUseID})
 			}
 		case "tool_use":
-			// AskUserQuestion 由问题卡片交互，不生成工具卡片，避免回答后卡片一直停在执行中。
-			if strings.EqualFold(block.Name, "AskUserQuestion") && len(claudeQuestions(block.Input)) > 0 {
-				continue
-			}
 			toolID := block.ID
 			if toolID == "" {
 				toolID = itemID
+			}
+			// 主对话的任务跟踪工具只更新待办面板，不再生成普通工具卡片。
+			if parentToolUseID == "" && isClaudePlanTool(block.Name) {
+				session.applyClaudePlanToolUse(toolID, block.Name, block.Input)
+				continue
+			}
+			// AskUserQuestion 由问题卡片交互，不生成工具卡片，避免回答后卡片一直停在执行中。
+			if strings.EqualFold(block.Name, "AskUserQuestion") && len(claudeQuestions(block.Input)) > 0 {
+				continue
 			}
 			displayName, title := claudeToolCall(block.Name, block.Input)
 			session.emit(EventToolStarted, ToolEventData{
 				ItemID: toolID, Name: displayName, Title: title, Status: "running", Input: block.Input,
 				FilePath: firstJSONString(block.Input, "file_path"), Diff: claudeToolDiff(block.Name, block.Input),
+				ParentToolUseID: parentToolUseID,
 			})
 		}
 	}
@@ -888,7 +1328,8 @@ func (session *Session) handleClaudeAssistant(line []byte) {
 
 func (session *Session) handleClaudeToolResult(line []byte) {
 	var message struct {
-		Message struct {
+		ParentToolUseID string `json:"parent_tool_use_id"`
+		Message         struct {
 			Content []struct {
 				Type      string          `json:"type"`
 				ToolUseID string          `json:"tool_use_id"`
@@ -914,12 +1355,18 @@ func (session *Session) handleClaudeToolResult(line []byte) {
 		if isQuestion {
 			continue
 		}
+		parentToolUseID := strings.TrimSpace(message.ParentToolUseID)
+		if parentToolUseID == "" && session.applyClaudePlanToolResult(block.ToolUseID, block.IsError, block.Content) {
+			continue
+		}
 		status := "success"
 		if block.IsError {
 			status = "error"
 		}
+		output, images, omitted := claudeToolResultContent(block.Content)
 		session.emit(EventToolCompleted, ToolEventData{
-			ItemID: block.ToolUseID, Status: status, Output: claudeContentText(block.Content),
+			ItemID: block.ToolUseID, Status: status, Output: output, Images: images, ImagesOmitted: omitted,
+			ParentToolUseID: parentToolUseID,
 		})
 	}
 }
@@ -933,10 +1380,57 @@ func (session *Session) handleClaudeResult(line []byte) {
 		SessionID        string          `json:"session_id"`
 		QueuedTurnCount  *int            `json:"queued_turn_count"`
 		UserMessageUUIDs []string        `json:"user_message_uuids"`
+		TotalCostUSD     *float64        `json:"total_cost_usd"`
+		NumTurns         *int            `json:"num_turns"`
+		DurationMS       *int64          `json:"duration_ms"`
+		ModelUsage       map[string]struct {
+			InputTokens              *int64   `json:"inputTokens"`
+			OutputTokens             *int64   `json:"outputTokens"`
+			CacheReadInputTokens     *int64   `json:"cacheReadInputTokens"`
+			CacheCreationInputTokens *int64   `json:"cacheCreationInputTokens"`
+			CostUSD                  *float64 `json:"costUSD"`
+		} `json:"modelUsage"`
 	}
 	if err := json.Unmarshal(line, &message); err != nil {
 		session.noteBadLine(err)
 		return
+	}
+	var lastUsage *TokenUsageBreakdown
+	if len(message.Usage) > 0 && strings.TrimSpace(string(message.Usage)) != "null" {
+		var detail struct {
+			InputTokens              *int64 `json:"input_tokens"`
+			OutputTokens             *int64 `json:"output_tokens"`
+			CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+		}
+		if json.Unmarshal(message.Usage, &detail) == nil {
+			if detail.InputTokens != nil || detail.OutputTokens != nil || detail.CacheCreationInputTokens != nil || detail.CacheReadInputTokens != nil {
+				lastUsage = &TokenUsageBreakdown{
+					InputTokens:              detail.InputTokens,
+					OutputTokens:             detail.OutputTokens,
+					CacheCreationInputTokens: detail.CacheCreationInputTokens,
+					CachedInputTokens:        detail.CacheReadInputTokens,
+				}
+			}
+		}
+	}
+	var modelUsage map[string]ModelUsage
+	if len(message.ModelUsage) > 0 {
+		modelUsage = make(map[string]ModelUsage, len(message.ModelUsage))
+		for name, usage := range message.ModelUsage {
+			if strings.TrimSpace(name) == "" {
+				continue
+			}
+			modelUsage[name] = ModelUsage{
+				InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
+				CachedInputTokens: usage.CacheReadInputTokens, CacheCreationInputTokens: usage.CacheCreationInputTokens,
+				CostUSD: usage.CostUSD,
+			}
+		}
+	}
+	usageData := UsageData{
+		Source: "claude", Last: lastUsage, CostUSD: message.TotalCostUSD,
+		ModelUsage: modelUsage, Turns: message.NumTurns, DurationMS: message.DurationMS,
 	}
 	session.mu.Lock()
 	if message.SessionID != "" {
@@ -981,6 +1475,9 @@ func (session *Session) handleClaudeResult(line []byte) {
 	state := session.state
 	mode := string(session.Mode)
 	session.mu.Unlock()
+	if usageData.Last != nil || usageData.CostUSD != nil || len(usageData.ModelUsage) > 0 || usageData.Turns != nil || usageData.DurationMS != nil {
+		session.emit(EventUsage, usageData)
+	}
 	session.emit(EventTurnCompleted, TurnEventData{Status: "completed", Error: errorText(turnError), Usage: message.Usage, Queued: queued})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 	if !queued {
@@ -999,15 +1496,34 @@ func (session *Session) handleClaudeControlRequest(line []byte) {
 			Input                 json.RawMessage   `json:"input"`
 			PermissionSuggestions []json.RawMessage `json:"permission_suggestions"`
 			ToolUseID             string            `json:"tool_use_id"`
+			ToolUseIDCamel        string            `json:"toolUseId"`
+			AgentID               string            `json:"agent_id"`
+			AgentIDCamel          string            `json:"agentId"`
+			BlockedPath           string            `json:"blocked_path"`
+			BlockedPathCamel      string            `json:"blockedPath"`
+			DecisionReason        string            `json:"decision_reason"`
+			DecisionReasonCamel   string            `json:"decisionReason"`
+			SuppressAlwaysAllow   bool              `json:"suppress_always_allow_rule"`
+			SuppressAlwaysAllowCC bool              `json:"suppressAlwaysAllowRule"`
 		} `json:"request"`
 	}
 	if err := json.Unmarshal(line, &message); err != nil {
-		session.noteBadLine(err)
+		// 单条控制请求负载异常只跳过，不计入坏行；无法取得 request_id 时也无法回复。
 		return
 	}
-	if message.Request.Subtype != "can_use_tool" || message.RequestID == "" {
+	if message.RequestID == "" {
 		return
 	}
+	if message.Request.Subtype != "can_use_tool" {
+		// 未知控制请求必须回复错误，否则 CLI 会一直等待响应。
+		_ = session.respondClaudeControlError(message.RequestID, "unsupported control request: "+message.Request.Subtype)
+		return
+	}
+	toolUseID := firstNonEmptyString(message.Request.ToolUseID, message.Request.ToolUseIDCamel)
+	agentID := firstNonEmptyString(message.Request.AgentID, message.Request.AgentIDCamel)
+	blockedPath := firstNonEmptyString(message.Request.BlockedPath, message.Request.BlockedPathCamel)
+	decisionReason := firstNonEmptyString(message.Request.DecisionReason, message.Request.DecisionReasonCamel)
+	suppressAlwaysAllow := message.Request.SuppressAlwaysAllow || message.Request.SuppressAlwaysAllowCC
 	if strings.EqualFold(message.Request.ToolName, "AskUserQuestion") {
 		questions := claudeQuestions(message.Request.Input)
 		if len(questions) > 0 {
@@ -1016,36 +1532,178 @@ func (session *Session) handleClaudeControlRequest(line []byte) {
 				RequestID: message.RequestID, Agent: AgentClaude, Kind: "question", Method: "can_use_tool",
 				ToolName: "AskUserQuestion", Input: message.Request.Input,
 			}
-			if message.Request.ToolUseID != "" {
-				session.questionToolUses[message.Request.ToolUseID] = true
+			if toolUseID != "" {
+				session.questionToolUses[toolUseID] = true
 			}
 			session.mu.Unlock()
 			session.emit(EventQuestionRequested, QuestionEventData{RequestID: message.RequestID, Questions: questions})
 			return
 		}
 	}
-	session.mu.Lock()
-	allowed := session.allowedTools[message.Request.ToolName]
-	if !allowed {
+	// 计划审批需要展示计划正文和三个专用决策。
+	if strings.EqualFold(message.Request.ToolName, "ExitPlanMode") {
+		plan := claudeExitPlanText(message.Request.Input, session.Directory)
+		session.mu.Lock()
 		session.pendingApprovals[message.RequestID] = pendingApproval{
-			RequestID: message.RequestID, Agent: AgentClaude, Kind: "tool", ToolName: message.Request.ToolName, Input: message.Request.Input,
+			RequestID: message.RequestID, Agent: AgentClaude, Kind: "plan", Method: "can_use_tool",
+			ToolName: message.Request.ToolName, Input: message.Request.Input,
 		}
-	}
-	session.mu.Unlock()
-	if allowed {
-		_ = session.respondClaudeApproval(message.RequestID, pendingApproval{
-			Agent: AgentClaude, Kind: "tool", ToolName: message.Request.ToolName, Input: message.Request.Input,
-		}, DecisionAllowOnce)
+		session.mu.Unlock()
+		// 计划审批统一使用固定标题，避免展示内部工具名 ExitPlanMode。
+		session.emit(EventApprovalRequested, ApprovalEventData{
+			RequestID: message.RequestID, Kind: "plan", Title: "计划审批", Description: message.Request.Description,
+			ToolName: message.Request.ToolName, Input: message.Request.Input, Plan: plan,
+			AllowSession: false, BlockedPath: blockedPath, DecisionReason: decisionReason,
+			AgentID: agentID, ToolUseID: toolUseID,
+			Options: []string{
+				string(DecisionPlanApproveAuto),
+				string(DecisionPlanApproveManual),
+				string(DecisionPlanContinue),
+			},
+		})
 		return
 	}
+	allowSession := len(message.Request.PermissionSuggestions) > 0 && !suppressAlwaysAllow
+	session.mu.Lock()
+	session.pendingApprovals[message.RequestID] = pendingApproval{
+		RequestID: message.RequestID, Agent: AgentClaude, Kind: "tool", Method: "can_use_tool",
+		ToolName: message.Request.ToolName, Input: message.Request.Input,
+		Suggestions:  append([]json.RawMessage(nil), message.Request.PermissionSuggestions...),
+		AllowSession: allowSession,
+	}
+	session.mu.Unlock()
 	title := message.Request.DisplayName
 	if title == "" {
 		title = message.Request.ToolName
 	}
+	options := []string{string(DecisionAllowOnce)}
+	if allowSession {
+		options = append(options, string(DecisionAllowSession))
+	}
+	options = append(options, string(DecisionDeny), string(DecisionDenyInterrupt))
 	session.emit(EventApprovalRequested, ApprovalEventData{
 		RequestID: message.RequestID, Kind: "tool", Title: title, Description: message.Request.Description,
-		ToolName: message.Request.ToolName, Input: message.Request.Input,
-		Options: []string{string(DecisionAllowOnce), string(DecisionAllowSession), string(DecisionDeny), string(DecisionDenyInterrupt)},
+		ToolName: message.Request.ToolName, Input: message.Request.Input, AllowSession: allowSession,
+		BlockedPath: blockedPath, DecisionReason: decisionReason, AgentID: agentID, ToolUseID: toolUseID,
+		Options: options,
+	})
+}
+
+const maxClaudePlanFileSize = 256 * 1024
+
+// claudeExitPlanText 从 ExitPlanMode 输入提取计划正文，必要时受限读取计划文件。
+func claudeExitPlanText(input json.RawMessage, directory string) string {
+	if len(input) == 0 {
+		return ""
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(input, &payload); err != nil {
+		return ""
+	}
+	textValue := func(keys ...string) string {
+		for _, key := range keys {
+			raw, found := payload[key]
+			if !found || len(raw) == 0 {
+				continue
+			}
+			var value string
+			if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+				return value
+			}
+		}
+		return ""
+	}
+	if plan := textValue("plan", "content"); plan != "" {
+		return plan
+	}
+	path := textValue("planFilePath", "plan_file_path", "filePath", "file_path")
+	if path == "" {
+		return ""
+	}
+	return readClaudePlanFile(directory, path)
+}
+
+// readClaudePlanFile 只读取会话工作目录内且不超过大小限制的普通文件。
+func readClaudePlanFile(directory, rawPath string) string {
+	if strings.TrimSpace(directory) == "" || !filepath.IsAbs(rawPath) {
+		return ""
+	}
+	candidate := filepath.Clean(rawPath)
+	if !pathInside(directory, candidate) {
+		return ""
+	}
+	root, err := filepath.Abs(directory)
+	if err != nil {
+		return ""
+	}
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return ""
+	}
+	canonicalPath, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return ""
+	}
+	if !pathInside(canonicalRoot, canonicalPath) {
+		return ""
+	}
+	file, err := os.Open(canonicalPath)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxClaudePlanFileSize {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxClaudePlanFileSize+1))
+	if err != nil || len(data) > maxClaudePlanFileSize {
+		return ""
+	}
+	return string(data)
+}
+
+// handleClaudePermissionDenied 把权限拒绝系统消息转换为提示事件。
+func (session *Session) handleClaudePermissionDenied(line []byte) {
+	var message struct {
+		ToolName         string `json:"tool_name"`
+		ToolUseID        string `json:"tool_use_id"`
+		AgentID          string `json:"agent_id"`
+		DecisionReason   string `json:"decision_reason"`
+		DecisionReasonTy string `json:"decision_reason_type"`
+		Message          string `json:"message"`
+	}
+	if err := json.Unmarshal(line, &message); err != nil {
+		return
+	}
+	toolName := strings.TrimSpace(message.ToolName)
+	toolUseID := strings.TrimSpace(message.ToolUseID)
+	decisionReason := strings.TrimSpace(message.DecisionReason)
+	reasonType := strings.TrimSpace(message.DecisionReasonTy)
+	fallback := strings.TrimSpace(message.Message)
+	text := "权限被拒绝"
+	if toolName != "" {
+		text = "权限被拒绝：" + toolName
+	} else if fallback != "" {
+		text = fallback
+	}
+	details := make([]string, 0, 3)
+	if decisionReason != "" {
+		details = append(details, "原因："+decisionReason)
+	}
+	if reasonType != "" {
+		details = append(details, "决定来源："+reasonType)
+	}
+	if fallback != "" && fallback != decisionReason {
+		details = append(details, fallback)
+	}
+	key := "permission-denied:" + toolUseID + ":" + reasonType
+	if toolUseID == "" {
+		key = "permission-denied:" + toolName + ":" + decisionReason
+	}
+	session.emit(EventNotice, NoticeEventData{
+		Kind: "permission-denied", Level: "warning", Text: text,
+		Details: strings.Join(details, "\n"), Key: key, ToolUseID: toolUseID,
 	})
 }
 
@@ -1072,6 +1730,7 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 					SupportsEffort        bool     `json:"supportsEffort"`
 					SupportedEffortLevels []string `json:"supportedEffortLevels"`
 				} `json:"models"`
+				McpServers []json.RawMessage `json:"mcpServers"`
 			} `json:"response"`
 		} `json:"response"`
 	}
@@ -1097,7 +1756,65 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 	if isEffortRequest {
 		delete(session.pendingEffortChanges, message.Response.RequestID)
 	}
+	modeChange, isModeRequest := session.pendingModeChanges[message.Response.RequestID]
+	if isModeRequest {
+		delete(session.pendingModeChanges, message.Response.RequestID)
+		active := session.pendingModeRequest == message.Response.RequestID
+		if active {
+			session.pendingModeRequest = ""
+		}
+		// 非最新请求或被关闭的会话只清理记录，不覆盖当前模式。
+		isModeRequest = active && !session.closed && session.state != StateExited
+	}
+	rewindCh, isRewindRequest := session.pendingRewinds[message.Response.RequestID]
+	if isRewindRequest {
+		delete(session.pendingRewinds, message.Response.RequestID)
+	}
+	mcpStatusCh, isMCPStatusRequest := session.pendingMCPStatus[message.Response.RequestID]
+	if isMCPStatusRequest {
+		delete(session.pendingMCPStatus, message.Response.RequestID)
+	}
 	session.mu.Unlock()
+	if session.handleClaudeStopTaskResponse(message.Response.RequestID, message.Response.Subtype, message.Response.Error) {
+		return
+	}
+	if isRewindRequest {
+		if rewindCh != nil {
+			result, err := parseClaudeRewindResult(line, message.Response.Subtype, message.Response.Error)
+			select {
+			case rewindCh <- rewindFilesOutcome{result: result, err: err}:
+			default:
+			}
+		}
+		return
+	}
+	if isMCPStatusRequest {
+		if mcpStatusCh != nil {
+			subtype, errMsg, rawResponse, ok := parseClaudeControlResponseRaw(line)
+			var outcome claudeMCPStatusOutcome
+			if !ok {
+				outcome.err = errors.New("解析 MCP 状态响应失败")
+			} else {
+				outcome.servers, outcome.err = parseClaudeMCPStatusResponse(subtype, errMsg, rawResponse)
+			}
+			select {
+			case mcpStatusCh <- outcome:
+			default:
+			}
+		}
+		return
+	}
+	if isModeRequest {
+		failure := ""
+		if message.Response.Subtype == "error" {
+			failure = strings.TrimSpace(message.Response.Error)
+			if failure == "" {
+				failure = "CLI 拒绝了模式切换"
+			}
+		}
+		session.finishClaudePermissionMode(message.Response.RequestID, modeChange, failure)
+		return
+	}
 	if isSideQuestion {
 		if sideQuestionCh != nil {
 			result := sideQuestionResult{}
@@ -1182,6 +1899,9 @@ func (session *Session) handleClaudeControlResponse(line []byte) {
 			Value: model.Value, DisplayName: model.DisplayName, Description: model.Description, ResolvedModel: model.ResolvedModel,
 			SupportsEffort: model.SupportsEffort, EffortLevels: effortLevels,
 		})
+	}
+	if message.Response.Response.McpServers != nil {
+		session.emitMCP(parseClaudeMCPServers(message.Response.Response.McpServers))
 	}
 	if len(commands) == 0 && len(models) == 0 {
 		return
@@ -1432,27 +2152,8 @@ func firstJSONString(raw json.RawMessage, keys ...string) string {
 }
 
 func claudeContentText(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
-		return text
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(raw, &blocks); err == nil {
-		parts := make([]string, 0, len(blocks))
-		for _, block := range blocks {
-			if block.Text != "" {
-				parts = append(parts, block.Text)
-			}
-		}
-		return strings.Join(parts, "\n")
-	}
-	return string(raw)
+	text, _, _ := claudeToolResultContent(raw)
+	return text
 }
 
 func errorText(err error) string {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -114,8 +115,13 @@ const (
 type AgentChatPermissionMode string
 
 const (
-	AgentChatPermissionModeBypass   AgentChatPermissionMode = "bypass"
-	AgentChatPermissionModeApproval AgentChatPermissionMode = "approval"
+	AgentChatPermissionModeBypass      AgentChatPermissionMode = "bypass"
+	AgentChatPermissionModeApproval    AgentChatPermissionMode = "approval"
+	AgentChatPermissionModeAcceptEdits AgentChatPermissionMode = "acceptEdits"
+	AgentChatPermissionModePlan        AgentChatPermissionMode = "plan"
+	AgentChatPermissionModeDontAsk     AgentChatPermissionMode = "dontAsk"
+	AgentChatPermissionModeAuto        AgentChatPermissionMode = "auto"
+	AgentChatPermissionModeReadOnly    AgentChatPermissionMode = "readOnly"
 
 	DefaultAgentChatPermissionMode = AgentChatPermissionModeBypass
 )
@@ -148,6 +154,34 @@ func NormalizeAgentChatPermissionMode(mode AgentChatPermissionMode) AgentChatPer
 	default:
 		return DefaultAgentChatPermissionMode
 	}
+}
+
+// AgentChatPermissionModes 返回指定代理支持的会话权限模式，顺序即界面展示顺序。
+func AgentChatPermissionModes(agentKind string) []AgentChatPermissionMode {
+	switch agentKind {
+	case AgentKindClaude:
+		return []AgentChatPermissionMode{
+			AgentChatPermissionModeBypass,
+			AgentChatPermissionModeApproval,
+			AgentChatPermissionModeAcceptEdits,
+			AgentChatPermissionModePlan,
+			AgentChatPermissionModeDontAsk,
+			AgentChatPermissionModeAuto,
+		}
+	case AgentKindCodex:
+		return []AgentChatPermissionMode{
+			AgentChatPermissionModeBypass,
+			AgentChatPermissionModeApproval,
+			AgentChatPermissionModeReadOnly,
+		}
+	default:
+		return nil
+	}
+}
+
+// AgentChatPermissionModeSupported 判断模式是否属于指定代理的会话模式表。
+func AgentChatPermissionModeSupported(agentKind string, mode AgentChatPermissionMode) bool {
+	return slices.Contains(AgentChatPermissionModes(agentKind), mode)
 }
 
 // NormalizeAgentChatBackground 校验聊天背景文件名，只允许空值或受管理的安全文件名。

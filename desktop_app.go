@@ -40,6 +40,12 @@ func newApp(dataDirectory string) *App {
 				Filters: []runtime.FileFilter{{DisplayName: "图片或视频", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.mp4;*.webm"}},
 			})
 		},
+		SaveFile: func(ctx context.Context, defaultFilename string) (string, error) {
+			return runtime.SaveFileDialog(ctx, runtime.SaveDialogOptions{
+				Title:           "保存文件",
+				DefaultFilename: defaultFilename,
+			})
+		},
 		WindowMaximise:    runtime.WindowMaximise,
 		WindowIsMaximised: runtime.WindowIsMaximised,
 		PrepareStartup: func() {

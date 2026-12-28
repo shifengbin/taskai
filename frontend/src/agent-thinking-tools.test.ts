@@ -181,3 +181,27 @@ describe('toolExecutionSummary', () => {
     expect(toolExecutionSummary(tool('t1', {title: undefined, input: {command: 'cat package.json'}}))).toBe('cat package.json')
   })
 })
+
+describe('groupThinkingWithTools 连续思考合并', () => {
+  it('把连续思考条目合并为一个思考区域并保留后续工具', () => {
+    const entries = groupThinkingWithTools([
+      {id: 'r1', kind: 'reasoning', text: '摘要'},
+      {id: 'r2', kind: 'reasoning', text: '正文'},
+      tool('t1'),
+    ])
+    expect(entries).toHaveLength(1)
+    const group = entries[0]
+    expect(group.kind === 'thinking-tools' && group.key).toBe('thinking-r1')
+    expect(group.kind === 'thinking-tools' && group.thinking.text).toBe('摘要\n\n正文')
+    expect(group.kind === 'thinking-tools' && group.tools.map((item) => item.id)).toEqual(['t1'])
+  })
+
+  it('第一条思考为空时使用合并后的文本和非空 ID', () => {
+    const entries = groupThinkingWithTools([
+      {id: 'r1', kind: 'reasoning', text: '  '},
+      {id: 'r2', kind: 'reasoning', text: '正文'},
+    ])
+    expect(entries).toHaveLength(1)
+    expect(entries[0].kind === 'thinking-tools' && entries[0].thinking.text).toBe('正文')
+  })
+})

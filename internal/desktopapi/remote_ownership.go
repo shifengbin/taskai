@@ -639,10 +639,12 @@ func (app *App) setAgentPermissionModeAs(clientID, taskID, sessionID, mode strin
 	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
 		return err
 	}
+	info, found := app.agents.Get(taskID, sessionID)
+	if !found {
+		return fmt.Errorf("代理会话不存在")
+	}
 	parsed := settings.AgentChatPermissionMode(mode)
-	switch parsed {
-	case settings.AgentChatPermissionModeBypass, settings.AgentChatPermissionModeApproval:
-	default:
+	if !settings.AgentChatPermissionModeSupported(info.Agent, parsed) {
 		return fmt.Errorf("不支持的代理权限模式: %q", mode)
 	}
 	return app.agents.SetMode(taskID, sessionID, parsed)
@@ -739,12 +741,20 @@ func (app *App) removeAgentAttachmentAs(clientID, taskID, sessionID, attachmentI
 	return app.agents.RemoveAttachment(taskID, sessionID, attachmentID)
 }
 
-// compactAgentChatAs 校验归属后压缩代理会话。
-func (app *App) compactAgentChatAs(clientID, taskID, sessionID string) error {
+// compactAgentChatAs 校验归属后压缩代理会话，instruction 为可选压缩说明。
+func (app *App) compactAgentChatAs(clientID, taskID, sessionID, instruction string) error {
 	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
 		return err
 	}
-	return app.agents.Compact(taskID, sessionID)
+	return app.agents.Compact(taskID, sessionID, instruction)
+}
+
+// stopAgentChatBackgroundTaskAs 校验归属后停止后台任务。
+func (app *App) stopAgentChatBackgroundTaskAs(clientID, taskID, sessionID, backgroundTaskID string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.StopTask(taskID, sessionID, backgroundTaskID)
 }
 
 // agentCatalogEvent 判断代理事件是否需要刷新跨端会话目录。
@@ -753,9 +763,104 @@ func agentCatalogEvent(eventType string) bool {
 	case agent.EventSessionReady, agent.EventSessionState, agent.EventSessionTitle,
 		agent.EventTurnStarted, agent.EventTurnCompleted, agent.EventApprovalRequested,
 		agent.EventApprovalResolved, agent.EventQuestionRequested, agent.EventQuestionAnswered,
+		agent.EventElicitation, agent.EventElicitationDone,
 		agent.EventExited, agent.EventCommandsUpdated, agent.EventError:
 		return true
 	default:
 		return false
 	}
+}
+
+// rewindAgentChatFilesAs 校验归属后还原 Claude 会话文件。
+func (app *App) rewindAgentChatFilesAs(clientID, taskID, sessionID, messageID string) (agent.RewindFilesResult, error) {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return agent.RewindFilesResult{}, err
+	}
+	return app.agents.RewindFiles(taskID, sessionID, messageID)
+}
+
+// refreshAgentChatMCPAs 校验归属后刷新 MCP 服务状态。
+func (app *App) refreshAgentChatMCPAs(clientID, taskID, sessionID string) ([]agent.MCPServerStatus, error) {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return nil, err
+	}
+	return app.agents.RefreshMCP(taskID, sessionID)
+}
+
+// respondAgentChatElicitationAs 校验归属后响应 MCP 授权请求。
+func (app *App) respondAgentChatElicitationAs(clientID, taskID, sessionID, requestID, action string, content map[string]any) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	err := app.agents.RespondElicitation(taskID, sessionID, requestID, action, content)
+	if err != nil && strings.Contains(err.Error(), "授权请求不存在") {
+		return remote.NewError(404, "not_found", err.Error())
+	}
+	return err
+}
+
+// startAgentChatReviewAs 校验归属后启动 Codex 代码审查。
+func (app *App) startAgentChatReviewAs(clientID, taskID, sessionID string, target agent.ReviewTarget) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.StartReview(taskID, sessionID, target)
+}
+
+// renameAgentChatAs 校验归属后重命名 Codex 会话。
+func (app *App) renameAgentChatAs(clientID, taskID, sessionID, name string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.RenameThread(taskID, sessionID, name)
+}
+
+// archiveAgentChatAs 校验归属后归档 Codex 会话并清理归属记录。
+func (app *App) archiveAgentChatAs(clientID, taskID, sessionID string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	if err := app.agents.ArchiveThread(taskID, sessionID); err != nil {
+		return err
+	}
+	app.deleteSessionOwner("agent", taskID, sessionID)
+	app.publishSessionCatalogEvent()
+	return nil
+}
+
+// deleteAgentChatAs 校验归属后删除 Codex 会话并清理归属记录。
+func (app *App) deleteAgentChatAs(clientID, taskID, sessionID string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	if err := app.agents.DeleteThread(taskID, sessionID); err != nil {
+		return err
+	}
+	app.deleteSessionOwner("agent", taskID, sessionID)
+	app.publishSessionCatalogEvent()
+	return nil
+}
+
+// setAgentChatGoalAs 校验归属后设置 Codex 会话目标。
+func (app *App) setAgentChatGoalAs(clientID, taskID, sessionID, objective string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.SetGoal(taskID, sessionID, objective)
+}
+
+// clearAgentChatGoalAs 校验归属后清除 Codex 会话目标。
+func (app *App) clearAgentChatGoalAs(clientID, taskID, sessionID string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.ClearGoal(taskID, sessionID)
+}
+
+// refreshAgentChatSkillsAs 校验归属后刷新 Codex 技能列表。
+func (app *App) refreshAgentChatSkillsAs(clientID, taskID, sessionID string) error {
+	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
+		return err
+	}
+	return app.agents.RefreshSkills(taskID, sessionID)
 }

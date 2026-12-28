@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -159,6 +160,9 @@ func (session *Session) startCodex() error {
 	session.emit(EventCommandsUpdated, CommandsEventData{Commands: commands, Skills: skills, Models: models, Model: model, Effort: effort})
 	session.markReady()
 	go session.refreshCodexModels()
+	go session.refreshCodexRateLimits()
+	go session.refreshCodexMCPInitial()
+	go session.refreshCodexGoal()
 	return nil
 }
 
@@ -182,30 +186,45 @@ func (session *Session) refreshCodexModels() {
 
 func codexInitializeParams() map[string]any {
 	return map[string]any{
-		"clientInfo":   map[string]any{"name": "taskai", "title": "TaskAI", "version": "dev"},
-		"capabilities": map[string]any{"experimentalApi": true},
+		"clientInfo": map[string]any{"name": "taskai", "title": "TaskAI", "version": "dev"},
+		"capabilities": map[string]any{
+			"experimentalApi":                true,
+			"requiredHumanApproval":          true,
+			"mcpServerOpenaiFormElicitation": true,
+			"extensions":                     map[string]any{"openai/form": map[string]any{}},
+		},
 	}
 }
 
 func codexApprovalPolicy(mode settings.AgentChatPermissionMode) string {
-	if mode == settings.AgentChatPermissionModeApproval {
+	switch mode {
+	case settings.AgentChatPermissionModeApproval, settings.AgentChatPermissionModeReadOnly:
 		return "on-request"
+	default:
+		return "never"
 	}
-	return "never"
 }
 
 func codexSandboxMode(mode settings.AgentChatPermissionMode) string {
-	if mode == settings.AgentChatPermissionModeApproval {
+	switch mode {
+	case settings.AgentChatPermissionModeApproval:
 		return "workspace-write"
+	case settings.AgentChatPermissionModeReadOnly:
+		return "read-only"
+	default:
+		return "danger-full-access"
 	}
-	return "danger-full-access"
 }
 
 func codexSandboxPolicy(mode settings.AgentChatPermissionMode) map[string]any {
-	if mode == settings.AgentChatPermissionModeApproval {
+	switch mode {
+	case settings.AgentChatPermissionModeApproval:
 		return map[string]any{"type": "workspaceWrite"}
+	case settings.AgentChatPermissionModeReadOnly:
+		return map[string]any{"type": "readOnly"}
+	default:
+		return map[string]any{"type": "dangerFullAccess"}
 	}
-	return map[string]any{"type": "dangerFullAccess"}
 }
 
 func codexAppCommands() []Command {
@@ -213,13 +232,31 @@ func codexAppCommands() []Command {
 		{Name: "new", Description: "新建会话", Kind: "command", Builtin: true},
 		{Name: "compact", Description: "压缩上下文", Kind: "command", Builtin: true},
 		{Name: "stop", Description: "中断当前回合", Kind: "command", Builtin: true},
+		{Name: "review", Description: "选择目标并启动代码审查", Kind: "command", Builtin: true},
+		{Name: "rename", Description: "重命名当前会话", ArgumentHint: "新名称", Kind: "command", Builtin: true},
+		{Name: "archive", Description: "归档并关闭当前会话", Kind: "command", Builtin: true},
+		{Name: "delete", Description: "删除并关闭当前会话", Kind: "command", Builtin: true},
+		{Name: "goal", Description: "设置、查看或清除会话目标", ArgumentHint: "目标文本 | clear", Kind: "command", Builtin: true},
 	}
 }
 
 func (session *Session) fetchCodexSkills() []Skill {
-	result, err := session.rpcRequest("skills/list", map[string]any{"cwds": []string{session.Directory}}, handshakeTimeout)
+	skills, err := session.fetchCodexSkillsWithReload(false)
 	if err != nil {
 		return nil
+	}
+	return skills
+}
+
+// fetchCodexSkillsWithReload 读取技能列表；forceReload 为 true 时跳过服务端缓存。
+func (session *Session) fetchCodexSkillsWithReload(forceReload bool) ([]Skill, error) {
+	params := map[string]any{"cwds": []string{session.Directory}}
+	if forceReload {
+		params["forceReload"] = true
+	}
+	result, err := session.rpcRequest("skills/list", params, handshakeTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("读取技能列表失败: %w", err)
 	}
 	var response struct {
 		Data []struct {
@@ -232,7 +269,7 @@ func (session *Session) fetchCodexSkills() []Skill {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(result, &response); err != nil {
-		return nil
+		return nil, fmt.Errorf("解析技能列表失败: %w", err)
 	}
 	skills := make([]Skill, 0)
 	for _, entry := range response.Data {
@@ -243,7 +280,7 @@ func (session *Session) fetchCodexSkills() []Skill {
 			skills = append(skills, Skill{Name: skill.Name, Description: skill.Description, Path: skill.Path})
 		}
 	}
-	return skills
+	return skills, nil
 }
 
 func (session *Session) fetchCodexModels() []ModelInfo {
@@ -649,8 +686,55 @@ func (session *Session) sendCodexInterruptNoWait(turnID string) error {
 
 func (session *Session) respondCodexApproval(requestID string, pending pendingApproval, decision ApprovalDecision) error {
 	switch pending.Method {
-	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-		nativeDecision := "decline"
+	case "item/commandExecution/requestApproval":
+		var params struct {
+			Kind                            string          `json:"kind"`
+			ProposedExecpolicyAmendment     []string        `json:"proposedExecpolicyAmendment"`
+			ProposedNetworkPolicyAmendments json.RawMessage `json:"proposedNetworkPolicyAmendments"`
+		}
+		_ = json.Unmarshal(pending.Params, &params)
+		kind := strings.TrimSpace(params.Kind)
+		if kind == "" {
+			kind = "command"
+		}
+		if kind == "humanCommand" && decision != DecisionAllowOnce && decision != DecisionDeny && decision != DecisionDenyInterrupt {
+			return fmt.Errorf("受管人工命令不支持审批决定: %q", decision)
+		}
+		var nativeDecision any
+		switch decision {
+		case DecisionAllowOnce:
+			nativeDecision = "accept"
+		case DecisionAllowSession:
+			nativeDecision = "acceptForSession"
+		case DecisionAllowExecPolicy:
+			if len(params.ProposedExecpolicyAmendment) == 0 {
+				return errors.New("当前审批请求没有 execpolicy 建议")
+			}
+			nativeDecision = map[string]any{
+				"acceptWithExecpolicyAmendment": map[string]any{
+					"execpolicy_amendment": append([]string(nil), params.ProposedExecpolicyAmendment...),
+				},
+			}
+		case DecisionAllowNetwork:
+			amendment, found := codexFirstAllowedNetworkAmendment(params.ProposedNetworkPolicyAmendments)
+			if !found {
+				return errors.New("当前审批请求没有可用的网络放行建议")
+			}
+			nativeDecision = map[string]any{
+				"applyNetworkPolicyAmendment": map[string]any{
+					"network_policy_amendment": amendment,
+				},
+			}
+		case DecisionDeny:
+			nativeDecision = "decline"
+		case DecisionDenyInterrupt:
+			nativeDecision = "cancel"
+		default:
+			return fmt.Errorf("不支持的审批决定: %q", decision)
+		}
+		return session.rpcRespond(pending.RPCID, map[string]any{"decision": nativeDecision})
+	case "item/fileChange/requestApproval":
+		nativeDecision := ""
 		switch decision {
 		case DecisionAllowOnce:
 			nativeDecision = "accept"
@@ -665,6 +749,11 @@ func (session *Session) respondCodexApproval(requestID string, pending pendingAp
 		}
 		return session.rpcRespond(pending.RPCID, map[string]any{"decision": nativeDecision})
 	case "item/permissions/requestApproval":
+		switch decision {
+		case DecisionAllowOnce, DecisionAllowSession, DecisionDeny, DecisionDenyInterrupt:
+		default:
+			return fmt.Errorf("不支持的审批决定: %q", decision)
+		}
 		var params struct {
 			Permissions json.RawMessage `json:"permissions"`
 		}
@@ -682,6 +771,30 @@ func (session *Session) respondCodexApproval(requestID string, pending pendingAp
 	default:
 		return fmt.Errorf("不支持的 codex 审批类型: %q", pending.Method)
 	}
+}
+
+// codexNetworkPolicyAmendment 表示 Codex 网络策略修正项。
+type codexNetworkPolicyAmendment struct {
+	Action string `json:"action"`
+	Host   string `json:"host"`
+}
+
+// codexFirstAllowedNetworkAmendment 返回建议列表中第一条允许主机的网络策略。
+func codexFirstAllowedNetworkAmendment(raw json.RawMessage) (map[string]any, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var entries []codexNetworkPolicyAmendment
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, false
+	}
+	for _, entry := range entries {
+		host := strings.TrimSpace(entry.Host)
+		if strings.EqualFold(strings.TrimSpace(entry.Action), "allow") && host != "" {
+			return map[string]any{"action": "allow", "host": host}, true
+		}
+	}
+	return nil, false
 }
 
 func (session *Session) respondCodexQuestion(requestID string, pending pendingApproval, answers []QuestionAnswer) error {
@@ -742,6 +855,18 @@ func (session *Session) rpcRespond(id json.RawMessage, result any) error {
 		return errors.New("JSON-RPC 请求 ID 为空")
 	}
 	return session.writeJSON(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "result": result})
+}
+
+// rpcRespondError 返回 JSON-RPC 错误响应，避免代理一直等待未知请求。
+func (session *Session) rpcRespondError(id json.RawMessage, code int, message string) error {
+	if len(id) == 0 {
+		return errors.New("JSON-RPC 请求 ID 为空")
+	}
+	return session.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(id),
+		"error":   map[string]any{"code": code, "message": message},
+	})
 }
 
 func (session *Session) handleLine(line []byte) {
@@ -836,13 +961,43 @@ func (session *Session) handleCodexNotification(message codexMessage) {
 		if json.Unmarshal(message.Params, &params) == nil {
 			session.emitTextDelta(EventMessageDelta, params.ItemID, params.Delta)
 		}
-	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+	case "item/plan/delta":
+		session.handleCodexPlanDelta(message.Params)
+	case "item/reasoning/textDelta":
 		var params struct {
 			ItemID string `json:"itemId"`
 			Delta  string `json:"delta"`
 		}
-		if json.Unmarshal(message.Params, &params) == nil {
-			session.emitTextDelta(EventReasoningDelta, params.ItemID, params.Delta)
+		if json.Unmarshal(message.Params, &params) == nil && params.ItemID != "" {
+			session.emitTextDelta(EventReasoningDelta, params.ItemID+":content", params.Delta)
+		}
+	case "item/reasoning/summaryTextDelta":
+		var params struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil && params.ItemID != "" {
+			session.mu.Lock()
+			if session.codexReasoningSummaries == nil {
+				session.codexReasoningSummaries = make(map[string]bool)
+			}
+			if params.Delta != "" {
+				session.codexReasoningSummaries[params.ItemID] = true
+			}
+			session.mu.Unlock()
+			session.emitTextDelta(EventReasoningDelta, params.ItemID+":summary", params.Delta)
+		}
+	case "item/reasoning/summaryPartAdded":
+		var params struct {
+			ItemID string `json:"itemId"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil && params.ItemID != "" {
+			session.mu.Lock()
+			started := session.codexReasoningSummaries[params.ItemID]
+			session.mu.Unlock()
+			if started {
+				session.emitTextDelta(EventReasoningDelta, params.ItemID+":summary", "\n\n")
+			}
 		}
 	case "item/commandExecution/outputDelta":
 		var params struct {
@@ -886,6 +1041,42 @@ func (session *Session) handleCodexNotification(message codexMessage) {
 				session.setSessionTitle(*params.ThreadName)
 			}
 		}
+	case "item/commandExecution/terminalInteraction":
+		var params struct {
+			ItemID string `json:"itemId"`
+			Stdin  string `json:"stdin"`
+		}
+		if json.Unmarshal(message.Params, &params) == nil && params.ItemID != "" && params.Stdin != "" {
+			session.emit(EventToolUpdated, ToolEventData{ItemID: params.ItemID, OutputDelta: "\n[输入] " + params.Stdin + "\n"})
+		}
+	case "thread/compacted":
+		session.emit(EventCompaction, CompactionEventData{State: "completed"})
+	case "mcpServer/startupStatus/updated":
+		session.handleCodexMCPStartupStatus(message.Params)
+	case "skills/changed":
+		go session.refreshCodexSkillsFromServer()
+	case "thread/goal/updated":
+		session.handleCodexGoalUpdated(message.Params)
+	case "thread/goal/cleared":
+		session.emitGoal(nil)
+	case "turn/plan/updated":
+		session.handleCodexTurnPlanUpdated(message.Params)
+	case "thread/tokenUsage/updated":
+		session.handleCodexTokenUsage(message.Params)
+	case "account/rateLimits/updated":
+		session.handleCodexRateLimitsUpdate(message.Params)
+	case "model/rerouted":
+		session.handleCodexModelRerouted(message.Params)
+	case "model/verification":
+		session.handleCodexModelVerification(message.Params)
+	case "model/safetyBuffering/updated":
+		session.handleCodexModelSafetyBuffering(message.Params)
+	case "warning":
+		session.handleCodexWarning(message.Params)
+	case "configWarning":
+		session.handleCodexConfigWarning(message.Params)
+	case "deprecationNotice":
+		session.handleCodexDeprecationNotice(message.Params)
 	case "error":
 		var params struct {
 			Error struct {
@@ -1165,22 +1356,44 @@ type codexFileChange struct {
 	Diff string `json:"diff"`
 }
 
+type codexItemError struct {
+	Message string `json:"message"`
+}
+
+type collabAgentState struct {
+	Status  string  `json:"status"`
+	Message *string `json:"message"`
+}
+
 type codexItem struct {
-	ID               string            `json:"id"`
-	Type             string            `json:"type"`
-	Text             string            `json:"text"`
-	Command          string            `json:"command"`
-	Cwd              string            `json:"cwd"`
-	AggregatedOutput string            `json:"aggregatedOutput"`
-	ExitCode         *int              `json:"exitCode"`
-	DurationMS       int64             `json:"durationMs"`
-	Status           string            `json:"status"`
-	Summary          []string          `json:"summary"`
-	Content          []string          `json:"content"`
-	Changes          []codexFileChange `json:"changes"`
-	Server           string            `json:"server"`
-	Tool             string            `json:"tool"`
-	Result           json.RawMessage   `json:"result"`
+	ID                string                      `json:"id"`
+	Type              string                      `json:"type"`
+	Text              string                      `json:"text"`
+	Command           string                      `json:"command"`
+	Cwd               string                      `json:"cwd"`
+	AggregatedOutput  string                      `json:"aggregatedOutput"`
+	ExitCode          *int                        `json:"exitCode"`
+	DurationMS        int64                       `json:"durationMs"`
+	Status            string                      `json:"status"`
+	Summary           []string                    `json:"summary"`
+	Content           []string                    `json:"content"`
+	Changes           []codexFileChange           `json:"changes"`
+	Server            string                      `json:"server"`
+	Tool              string                      `json:"tool"`
+	Result            json.RawMessage             `json:"result"`
+	Error             *codexItemError             `json:"error"`
+	Query             string                      `json:"query"`
+	Path              string                      `json:"path"`
+	Action            json.RawMessage             `json:"action"`
+	Results           json.RawMessage             `json:"results"`
+	Prompt            string                      `json:"prompt"`
+	SenderThreadID    string                      `json:"senderThreadId"`
+	ReceiverThreadIDs []string                    `json:"receiverThreadIds"`
+	AgentsStates      map[string]collabAgentState `json:"agentsStates"`
+	AgentPath         string                      `json:"agentPath"`
+	AgentThreadID     string                      `json:"agentThreadId"`
+	Kind              string                      `json:"kind"`
+	Review            string                      `json:"review"`
 }
 
 func (session *Session) handleCodexItem(params json.RawMessage, completed bool) {
@@ -1188,7 +1401,7 @@ func (session *Session) handleCodexItem(params json.RawMessage, completed bool) 
 		Item codexItem `json:"item"`
 	}
 	if err := json.Unmarshal(params, &message); err != nil {
-		session.noteBadLine(err)
+		// 单条 item 负载异常只跳过，不影响整个会话的坏行统计。
 		return
 	}
 	item := message.Item
@@ -1202,12 +1415,11 @@ func (session *Session) handleCodexItem(params json.RawMessage, completed bool) 
 		}
 	case "reasoning":
 		if completed {
-			text := strings.Join(item.Summary, "\n")
-			if text == "" {
-				text = strings.Join(item.Content, "\n")
+			if text := strings.Join(item.Summary, "\n"); text != "" {
+				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: item.ID + ":summary", Text: text})
 			}
-			if text != "" {
-				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: item.ID, Text: text})
+			if text := strings.Join(item.Content, "\n"); text != "" {
+				session.emit(EventReasoningComplete, MessageCompletedData{ItemID: item.ID + ":content", Text: text})
 			}
 		}
 	case "commandExecution":
@@ -1244,21 +1456,198 @@ func (session *Session) handleCodexItem(params json.RawMessage, completed bool) 
 			title = item.Tool
 		}
 		if completed {
-			output := ""
-			if len(item.Result) > 0 {
-				output = string(item.Result)
+			output, images, omitted := codexMcpToolResult(item.Result)
+			errorMessage := ""
+			if item.Error != nil {
+				errorMessage = strings.TrimSpace(item.Error.Message)
+			}
+			status := item.Status
+			if errorMessage != "" || strings.EqualFold(item.Status, "failed") {
+				status = "error"
 			}
 			session.emit(EventToolCompleted, ToolEventData{
-				ItemID: item.ID, Name: name, Title: title, Status: item.Status, Output: output, DurationMS: item.DurationMS,
+				ItemID: item.ID, Name: name, Title: title, Status: status, Output: output,
+				Error: errorMessage, DurationMS: item.DurationMS, Images: images, ImagesOmitted: omitted,
 			})
 		} else {
 			session.emit(EventToolStarted, ToolEventData{ItemID: item.ID, Name: name, Title: title, Status: item.Status})
 		}
+	case "webSearch":
+		title := codexWebSearchTitle(item)
+		if completed {
+			session.emit(EventToolCompleted, ToolEventData{
+				ItemID: item.ID, Name: "web-search", Title: title, Status: "success",
+				Output: codexWebSearchOutput(item),
+			})
+		} else {
+			input, _ := json.Marshal(map[string]any{"query": item.Query, "action": item.Action})
+			session.emit(EventToolStarted, ToolEventData{
+				ItemID: item.ID, Name: "web-search", Title: title, Status: "running", Input: input,
+			})
+		}
+	case "imageView":
+		if completed {
+			images, omitted := readToolImageFile(item.Path)
+			session.emit(EventToolCompleted, ToolEventData{
+				ItemID: item.ID, Name: "image-view", Title: item.Path, Status: "success",
+				FilePath: item.Path, Images: images, ImagesOmitted: omitted,
+			})
+		}
+	case "contextCompaction":
+		if completed {
+			session.emit(EventCompaction, CompactionEventData{State: "completed"})
+		}
+	case "collabAgentToolCall":
+		session.handleCodexCollabToolCall(item, completed)
+	case "subAgentActivity":
+		if completed {
+			session.handleCodexSubAgentActivity(item)
+		}
 	case "plan":
-		if completed && item.Text != "" {
-			session.emit(EventToolCompleted, ToolEventData{ItemID: item.ID, Name: "plan", Title: "计划", Output: item.Text, Status: item.Status})
+		session.handleCodexPlanItem(item.ID, item.Text, completed)
+	case "enteredReviewMode", "exitedReviewMode":
+		if completed {
+			text := "开始代码审查"
+			if item.Type == "exitedReviewMode" {
+				text = "代码审查完成"
+			}
+			session.emit(EventNotice, NoticeEventData{
+				Kind: "review", Level: "info", Text: text,
+				Details: strings.TrimSpace(item.Review), Key: "review:" + item.ID,
+			})
 		}
 	}
+}
+
+// handleCodexTurnPlanUpdated 处理 Codex 结构化计划步骤更新。
+func (session *Session) handleCodexTurnPlanUpdated(params json.RawMessage) {
+	var message struct {
+		Explanation string `json:"explanation"`
+		Plan        []struct {
+			Step   string `json:"step"`
+			Status string `json:"status"`
+		} `json:"plan"`
+	}
+	if json.Unmarshal(params, &message) != nil {
+		return
+	}
+	steps := make([]PlanStep, 0, len(message.Plan))
+	for index, step := range message.Plan {
+		text := strings.TrimSpace(step.Step)
+		if text == "" {
+			continue
+		}
+		steps = append(steps, PlanStep{ID: "step-" + strconv.Itoa(index+1), Text: text, Status: mapCodexPlanStatus(step.Status)})
+	}
+	session.mu.Lock()
+	session.codexPlan.Steps = steps
+	session.codexPlan.Explanation = strings.TrimSpace(message.Explanation)
+	plan := session.codexPlan
+	session.mu.Unlock()
+	session.emitPlan(plan)
+}
+
+// handleCodexPlanItem 处理 Codex plan item 的开始与完成。
+func (session *Session) handleCodexPlanItem(itemID, text string, completed bool) {
+	session.mu.Lock()
+	if completed {
+		if session.codexPlanItemID == "" || session.codexPlanItemID == itemID {
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				session.codexPlan.Text = trimmed
+			}
+			session.codexPlan.Draft = false
+			session.codexPlanItemID = itemID
+		}
+	} else {
+		session.codexPlanItemID = itemID
+		session.codexPlan.Text = ""
+		session.codexPlan.Draft = true
+	}
+	plan := session.codexPlan
+	session.mu.Unlock()
+	session.emitPlan(plan)
+}
+
+// handleCodexPlanDelta 处理 Codex plan item 的流式正文增量。
+func (session *Session) handleCodexPlanDelta(params json.RawMessage) {
+	var message struct {
+		ItemID string `json:"itemId"`
+		Delta  string `json:"delta"`
+	}
+	if json.Unmarshal(params, &message) != nil || strings.TrimSpace(message.ItemID) == "" || message.Delta == "" {
+		return
+	}
+	session.mu.Lock()
+	if session.codexPlanItemID == "" {
+		session.codexPlanItemID = message.ItemID
+	}
+	if session.codexPlanItemID != message.ItemID {
+		session.mu.Unlock()
+		return
+	}
+	session.codexPlan.Text += message.Delta
+	session.codexPlan.Draft = true
+	plan := session.codexPlan
+	session.mu.Unlock()
+	session.emitPlan(plan)
+}
+
+// codexWebSearchTitle 生成搜索工具卡片的标题，优先显示查询词或动作地址。
+func codexWebSearchTitle(item codexItem) string {
+	if query := strings.TrimSpace(item.Query); query != "" {
+		return query
+	}
+	if summary := codexWebSearchActionSummary(item.Action); summary != "" {
+		return summary
+	}
+	return "Web 搜索"
+}
+
+// codexWebSearchActionSummary 把 Codex 搜索动作转换为简短说明。
+func codexWebSearchActionSummary(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var action struct {
+		Type    string   `json:"type"`
+		Query   string   `json:"query"`
+		Queries []string `json:"queries"`
+		URL     string   `json:"url"`
+		Pattern string   `json:"pattern"`
+	}
+	if json.Unmarshal(raw, &action) != nil {
+		return ""
+	}
+	switch action.Type {
+	case "search":
+		if len(action.Queries) > 0 {
+			return "搜索：" + strings.Join(action.Queries, " / ")
+		}
+		if action.Query != "" {
+			return "搜索：" + action.Query
+		}
+	case "openPage":
+		if action.URL != "" {
+			return "打开：" + action.URL
+		}
+	case "findInPage":
+		if action.URL != "" {
+			return strings.TrimSpace("查找：" + action.URL + " " + action.Pattern)
+		}
+	}
+	return ""
+}
+
+// codexWebSearchOutput 组合搜索动作说明与结果摘要，避免输出过长。
+func codexWebSearchOutput(item codexItem) string {
+	parts := make([]string, 0, 2)
+	if summary := codexWebSearchActionSummary(item.Action); summary != "" {
+		parts = append(parts, summary)
+	}
+	if len(item.Results) > 0 && strings.TrimSpace(string(item.Results)) != "null" {
+		parts = append(parts, truncateToolText(string(item.Results)))
+	}
+	return strings.Join(parts, "\n")
 }
 
 func fileChangeSummary(changes []codexFileChange) (string, int, int, string) {
@@ -1301,35 +1690,75 @@ func (session *Session) handleCodexServerRequest(message codexMessage) {
 	requestID := rawIDString(message.ID)
 	pending := pendingApproval{RequestID: requestID, Agent: AgentCodex, Method: message.Method, Params: message.Params, RPCID: append(json.RawMessage(nil), message.ID...)}
 	var title, description string
+	options := []string{string(DecisionAllowOnce), string(DecisionAllowSession), string(DecisionDeny), string(DecisionDenyInterrupt)}
+	allowSession := true
+	details := ApprovalEventData{}
 	switch message.Method {
 	case "item/commandExecution/requestApproval":
 		var params struct {
-			Command string `json:"command"`
-			Reason  string `json:"reason"`
+			Command                         string          `json:"command"`
+			Cwd                             string          `json:"cwd"`
+			Reason                          string          `json:"reason"`
+			CommandActions                  json.RawMessage `json:"commandActions"`
+			Kind                            string          `json:"kind"`
+			ProposedExecpolicyAmendment     []string        `json:"proposedExecpolicyAmendment"`
+			ProposedNetworkPolicyAmendments json.RawMessage `json:"proposedNetworkPolicyAmendments"`
 		}
 		_ = json.Unmarshal(message.Params, &params)
+		kind := strings.TrimSpace(params.Kind)
+		if kind == "" {
+			kind = "command"
+		}
 		pending.Kind = "command"
 		title = "执行命令"
+		if kind == "humanCommand" {
+			title = "受管人工命令"
+			options = []string{string(DecisionAllowOnce), string(DecisionDeny), string(DecisionDenyInterrupt)}
+			allowSession = false
+		} else {
+			options = []string{string(DecisionAllowOnce), string(DecisionAllowSession)}
+			if len(params.ProposedExecpolicyAmendment) > 0 {
+				options = append(options, string(DecisionAllowExecPolicy))
+			}
+			if _, found := codexFirstAllowedNetworkAmendment(params.ProposedNetworkPolicyAmendments); found {
+				options = append(options, string(DecisionAllowNetwork))
+			}
+			options = append(options, string(DecisionDeny), string(DecisionDenyInterrupt))
+		}
 		description = params.Command
 		if params.Reason != "" {
-			description += "\n" + params.Reason
+			if description != "" {
+				description += "\n"
+			}
+			description += params.Reason
 		}
+		details.Cwd = strings.TrimSpace(params.Cwd)
+		details.CommandActions = params.CommandActions
+		details.ApprovalKind = kind
+		details.ExecPolicyAmendment = append([]string(nil), params.ProposedExecpolicyAmendment...)
+		details.NetworkPolicyAmendments = params.ProposedNetworkPolicyAmendments
 	case "item/fileChange/requestApproval":
 		var params struct {
-			Reason string `json:"reason"`
+			Reason    string `json:"reason"`
+			GrantRoot string `json:"grantRoot"`
 		}
 		_ = json.Unmarshal(message.Params, &params)
 		pending.Kind = "file-change"
 		title = "修改文件"
 		description = params.Reason
+		details.GrantRoot = strings.TrimSpace(params.GrantRoot)
 	case "item/permissions/requestApproval":
 		var params struct {
-			Reason string `json:"reason"`
+			Reason      string          `json:"reason"`
+			Permissions json.RawMessage `json:"permissions"`
+			Cwd         string          `json:"cwd"`
 		}
 		_ = json.Unmarshal(message.Params, &params)
 		pending.Kind = "permissions"
 		title = "申请权限"
 		description = params.Reason
+		details.Permissions = params.Permissions
+		details.Cwd = strings.TrimSpace(params.Cwd)
 	case "item/tool/requestUserInput":
 		var params struct {
 			Questions []struct {
@@ -1365,18 +1794,145 @@ func (session *Session) handleCodexServerRequest(message codexMessage) {
 		session.mu.Unlock()
 		session.emit(EventQuestionRequested, QuestionEventData{RequestID: requestID, Questions: questions})
 		return
+	case "item/tool/call":
+		// TaskAI 未声明动态工具，返回符合协议的失败结果，避免代理等待。
+		_ = session.rpcRespond(pending.RPCID, map[string]any{
+			"success":      false,
+			"errorMessage": "TaskAI 未声明可调用的动态工具",
+		})
+		return
+	case "mcpServer/elicitation/request":
+		session.handleCodexElicitationRequest(requestID, pending.RPCID, message.Params)
+		return
 	default:
-		// Unknown server requests must not leave the agent waiting forever.
-		_ = session.rpcRespond(pending.RPCID, map[string]any{})
+		// 未知请求必须返回 JSON-RPC 错误，不能用空结果假装成功。
+		_ = session.rpcRespondError(pending.RPCID, -32601, "Method not supported: "+message.Method)
 		return
 	}
 	session.mu.Lock()
 	session.pendingApprovals[requestID] = pending
 	session.mu.Unlock()
-	session.emit(EventApprovalRequested, ApprovalEventData{
-		RequestID: requestID, Kind: pending.Kind, Title: title, Description: description, Input: message.Params,
-		Options: []string{string(DecisionAllowOnce), string(DecisionAllowSession), string(DecisionDeny), string(DecisionDenyInterrupt)},
+	details.RequestID = requestID
+	details.Kind = pending.Kind
+	details.Title = title
+	details.Description = description
+	details.Input = message.Params
+	details.Options = options
+	details.AllowSession = allowSession
+	session.emit(EventApprovalRequested, details)
+}
+
+// codexCollabToolLabel 返回 Codex 多代理工具调用的展示名称。
+func codexCollabToolLabel(tool string) string {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "spawnagent":
+		return "创建子代理"
+	case "sendinput":
+		return "通知子代理"
+	case "resumeagent":
+		return "恢复子代理"
+	case "wait":
+		return "等待子代理"
+	case "closeagent":
+		return "关闭子代理"
+	case "sendmessage":
+		return "发送子代理消息"
+	case "followuptask":
+		return "跟进子代理任务"
+	case "interruptagent":
+		return "中断子代理"
+	case "listagents":
+		return "列出子代理"
+	default:
+		return "子代理操作"
+	}
+}
+
+// handleCodexCollabToolCall 把 collabAgentToolCall 映射为子代理工具卡片。
+func (session *Session) handleCodexCollabToolCall(item codexItem, completed bool) {
+	label := codexCollabToolLabel(item.Tool)
+	title := label
+	if targets := strings.TrimSpace(strings.Join(item.ReceiverThreadIDs, ", ")); targets != "" {
+		title = label + " · " + targets
+	}
+	input, _ := json.Marshal(map[string]any{
+		"tool": item.Tool, "prompt": item.Prompt, "receiverThreadIds": item.ReceiverThreadIDs,
 	})
+	if !completed {
+		session.emit(EventToolStarted, ToolEventData{
+			ItemID: item.ID, Name: "subagent", Title: title, Status: "running", Input: input,
+		})
+		return
+	}
+	status := "completed"
+	switch strings.ToLower(strings.TrimSpace(item.Status)) {
+	case "failed":
+		status = "failed"
+	case "interrupted":
+		status = "interrupted"
+	}
+	output, errorMessage := codexCollabAgentsOutput(item.AgentsStates)
+	if errorMessage == "" && status == "failed" {
+		errorMessage = "子代理调用失败"
+	}
+	session.emit(EventToolCompleted, ToolEventData{
+		ItemID: item.ID, Name: "subagent", Title: title, Status: status,
+		Input: input, Output: output, Error: errorMessage,
+	})
+}
+
+// codexCollabAgentsOutput 汇总目标子代理状态，按线程 ID 排序保证输出稳定。
+func codexCollabAgentsOutput(states map[string]collabAgentState) (string, string) {
+	if len(states) == 0 {
+		return "", ""
+	}
+	keys := make([]string, 0, len(states))
+	for key := range states {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	lines := make([]string, 0, len(keys))
+	errorMessage := ""
+	for _, key := range keys {
+		state := states[key]
+		line := strings.TrimSpace(key + ": " + state.Status)
+		if state.Message != nil && strings.TrimSpace(*state.Message) != "" {
+			message := strings.TrimSpace(*state.Message)
+			line += " - " + message
+			if state.Status == "errored" && errorMessage == "" {
+				errorMessage = message
+			}
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n"), errorMessage
+}
+
+// handleCodexSubAgentActivity 把子代理活动映射为任务面板条目。
+func (session *Session) handleCodexSubAgentActivity(item codexItem) {
+	id := strings.TrimSpace(item.AgentThreadID)
+	if id == "" {
+		id = strings.TrimSpace(item.ID)
+	}
+	if id == "" {
+		return
+	}
+	status := "running"
+	switch strings.ToLower(strings.TrimSpace(item.Kind)) {
+	case "completed":
+		status = "completed"
+	case "interrupted":
+		status = "stopped"
+	case "started", "interacted":
+		status = "running"
+	}
+	description := firstNonEmptyString(item.AgentPath, item.AgentThreadID, "子代理")
+	tracker := session.codexTaskTracker()
+	if tracker.Upsert(TaskEntry{
+		ID: id, Kind: "subagent", Description: description, Status: status, Stoppable: false,
+	}) {
+		session.emitTasks(tracker)
+	}
 }
 
 func codexCommandDisplay(command string) (string, string) {

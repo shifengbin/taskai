@@ -40,7 +40,6 @@ func startCodexSessionForTest(t *testing.T, directory, model, effort string, eve
 		done:              make(chan struct{}),
 		pendingRPC:        make(map[string]chan rpcResponse),
 		pendingApprovals:  make(map[string]pendingApproval),
-		allowedTools:      make(map[string]bool),
 		questionToolUses:  make(map[string]bool),
 		pendingSteerUUIDs: make(map[string]bool),
 		attachments:       make(map[string]Attachment),

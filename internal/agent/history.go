@@ -46,13 +46,17 @@ type HistoryItem struct {
 	Additions  *int   `json:"additions,omitempty"`
 	Deletions  *int   `json:"deletions,omitempty"`
 	Diff       string `json:"diff,omitempty"`
+	// Compaction 是历史记录中的上下文压缩条目信息。
+	Compaction *CompactionEventData `json:"compaction,omitempty"`
 }
 
 // HistoryPage 是历史记录的一页；NextCursor 指向更早一页的结束位置。
+// Plan 只在最新一页（首次加载）返回，用于恢复计划面板。
 type HistoryPage struct {
 	Items      []HistoryItem `json:"items"`
 	NextCursor string        `json:"nextCursor"`
 	HasMore    bool          `json:"hasMore"`
+	Plan       *PlanState    `json:"plan,omitempty"`
 }
 
 // AttachmentPathCheck 是粘贴路径检查的结果。
@@ -75,6 +79,7 @@ type historySource struct {
 type historyCacheEntry struct {
 	signature string
 	items     []HistoryItem
+	plan      *PlanState
 }
 
 var historyCacheState = struct {
@@ -127,11 +132,18 @@ func ReadExternalHistory(directory, agentKind, sessionRef, cursor string) (Histo
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	items, err := cachedHistoryItems(source)
+	items, plan, err := cachedHistoryItems(source)
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	return historyPage(items, cursor)
+	page, err := historyPage(items, cursor)
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	if strings.TrimSpace(cursor) == "" && plan != nil {
+		page.Plan = plan
+	}
+	return page, nil
 }
 
 // CheckAttachmentPaths 检查粘贴的路径是普通文件、文件夹还是不存在。
@@ -168,25 +180,27 @@ func ReleaseAgentHistory(agentKind, sessionRef string) {
 	historyCacheState.Unlock()
 }
 
-func cachedHistoryItems(source historySource) ([]HistoryItem, error) {
+func cachedHistoryItems(source historySource) ([]HistoryItem, *PlanState, error) {
 	key := source.agent + "\x00" + source.sessionRef
 	historyCacheState.Lock()
 	if entry, found := historyCacheState.entries[key]; found && entry.signature == source.signature {
 		items := entry.items
+		plan := entry.plan
 		historyCacheState.Unlock()
-		return items, nil
+		return items, plan, nil
 	}
 	historyCacheState.Unlock()
 
 	var items []HistoryItem
+	var plan *PlanState
 	var err error
 	if source.agent == AgentClaude {
-		items, err = parseClaudeHistory(source.files[0])
+		items, plan, err = parseClaudeHistory(source.files[0])
 	} else {
-		items, err = parseCodexHistory(source)
+		items, plan, err = parseCodexHistory(source)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	historyCacheState.Lock()
@@ -198,9 +212,9 @@ func cachedHistoryItems(source historySource) ([]HistoryItem, error) {
 		}
 		historyCacheState.order = append(historyCacheState.order, key)
 	}
-	historyCacheState.entries[key] = historyCacheEntry{signature: source.signature, items: items}
+	historyCacheState.entries[key] = historyCacheEntry{signature: source.signature, items: items, plan: plan}
 	historyCacheState.Unlock()
-	return items, nil
+	return items, plan, nil
 }
 
 func historyPage(items []HistoryItem, cursor string) (HistoryPage, error) {

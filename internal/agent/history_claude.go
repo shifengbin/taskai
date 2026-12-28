@@ -281,10 +281,12 @@ func findClaudeHistorySource(directory, sessionRef string) (historySource, error
 }
 
 // parseClaudeHistory 把 Claude JSONL 解析成聊天条目，保留消息、思考、工具调用和结果。
-func parseClaudeHistory(path string) ([]HistoryItem, error) {
+// 同时重放任务跟踪工具得到最终计划状态；任务工具不生成普通工具条目。
+func parseClaudeHistory(path string) ([]HistoryItem, *PlanState, error) {
 	items := make([]HistoryItem, 0)
 	toolIndex := make(map[string]int)
 	messageIndex := 0
+	planTracker := newClaudePlanTracker()
 	err := scanHistoryLines(path, func(line []byte) error {
 		var entry claudeHistoryLine
 		if json.Unmarshal(line, &entry) != nil || entry.IsMeta || entry.IsSidechain {
@@ -312,6 +314,9 @@ func parseClaudeHistory(path string) ([]HistoryItem, error) {
 						parts = append(parts, block.Text)
 					}
 				case "tool_result":
+					if planTracker.HandleToolResult(block.ToolUseID, block.IsError, block.Content) {
+						continue
+					}
 					completeClaudeHistoryTool(items, toolIndex, block)
 				}
 			}
@@ -350,6 +355,9 @@ func parseClaudeHistory(path string) ([]HistoryItem, error) {
 					if toolID == "" {
 						toolID = itemID
 					}
+					if planTracker.HandleToolUse(toolID, block.Name, block.Input) {
+						continue
+					}
 					name, title := claudeToolCall(block.Name, block.Input)
 					items = append(items, HistoryItem{
 						ID: toolID, Kind: "tool", Name: name, Title: title, Status: "running",
@@ -363,10 +371,14 @@ func parseClaudeHistory(path string) ([]HistoryItem, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	finishInterruptedHistoryTools(items)
-	return items, nil
+	plan := planTracker.Snapshot()
+	if len(plan.Steps) == 0 {
+		return items, nil, nil
+	}
+	return items, &plan, nil
 }
 
 func completeClaudeHistoryTool(items []HistoryItem, toolIndex map[string]int, block claudeHistoryBlock) {

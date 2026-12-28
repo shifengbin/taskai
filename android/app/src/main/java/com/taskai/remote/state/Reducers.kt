@@ -7,9 +7,16 @@ import com.taskai.remote.model.AgentChatItem
 import com.taskai.remote.model.AgentChatState
 import com.taskai.remote.model.AgentCommandsUpdatedData
 import com.taskai.remote.model.AgentErrorData
+import com.taskai.remote.model.AgentElicitationData
+import com.taskai.remote.model.AgentElicitationResolvedData
 import com.taskai.remote.model.AgentEvent
 import com.taskai.remote.model.AgentExitedData
+import com.taskai.remote.model.AgentGoal
+import com.taskai.remote.model.AgentGoalEventData
+import com.taskai.remote.model.AgentMCPData
+import com.taskai.remote.model.AgentMCPServer
 import com.taskai.remote.model.AgentMessageData
+import com.taskai.remote.model.AgentNoticeData
 import com.taskai.remote.model.AgentQuestion
 import com.taskai.remote.model.AgentQuestionData
 import com.taskai.remote.model.AgentRequestError
@@ -19,6 +26,9 @@ import com.taskai.remote.model.AgentSessionInfo
 import com.taskai.remote.model.AgentSessionReadyData
 import com.taskai.remote.model.AgentSessionStateData
 import com.taskai.remote.model.AgentSessionTitleData
+import com.taskai.remote.model.AgentTaskData
+import com.taskai.remote.model.AgentTaskEntry
+import com.taskai.remote.model.AgentUsageResetData
 import com.taskai.remote.model.AgentToolData
 import com.taskai.remote.model.AgentTurnData
 import com.taskai.remote.model.AgentUserMessageData
@@ -28,6 +38,7 @@ import com.taskai.remote.model.PrivilegeResolvedData
 import com.taskai.remote.model.RealtimeStatusEvent
 import com.taskai.remote.model.TaskRecord
 import com.taskai.remote.model.TerminalEvent
+import com.taskai.remote.model.normalizeAgentPermissionMode
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -50,6 +61,9 @@ data class AgentSessionRecord(
     val alias: String? = null,
     val readOnly: Boolean = false,
     val error: String? = null,
+    val tasks: List<AgentTaskEntry> = emptyList(),
+    val mcpServers: List<AgentMCPServer> = emptyList(),
+    val goal: AgentGoal? = null,
 ) {
     val id: String get() = info.id
     val taskId: String get() = info.taskId
@@ -62,6 +76,14 @@ data class AgentSessionRecord(
         if (title.isNotEmpty()) return title
         return if (info.agent == "codex") "Codex" else "Claude"
     }
+}
+
+/** 返回消息不能还原文件的原因；null 表示可以还原。 */
+fun rewindUnavailableReason(session: AgentSessionRecord, messageId: String): String? {
+    if (session.info.agent != "claude") return "Codex 会话不支持还原文件改动。"
+    if (session.readOnly || session.state == "exited" || session.state == "starting") return "当前会话不是实时会话，无法还原文件改动。"
+    if (messageId.isBlank()) return "这条消息没有可用的检查点标识。"
+    return null
 }
 
 fun createAgentSessionRecord(info: AgentSessionInfo): AgentSessionRecord {
@@ -182,8 +204,6 @@ private inline fun <reified T> decodeEventData(data: JsonElement?): T? {
     }
 }
 
-private fun normalizeMode(mode: String?): String = if (mode == "approval") "approval" else "bypass"
-
 fun applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): AgentSessionRecord {
     val info = session.info
     return when (event.type) {
@@ -192,7 +212,7 @@ fun applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): Agen
             session.copy(
                 info = info.copy(
                     state = "idle",
-                    mode = normalizeMode(data?.mode ?: info.mode),
+                    mode = normalizeAgentPermissionMode(info.agent, data?.mode ?: info.mode),
                     sessionRef = data?.sessionRef ?: info.sessionRef,
                     model = data?.model ?: info.model,
                     effort = data?.effort ?: info.effort,
@@ -214,7 +234,7 @@ fun applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): Agen
                 else -> "idle"
             }
             session.copy(
-                info = info.copy(state = nextState, mode = normalizeMode(data?.mode ?: info.mode)),
+                info = info.copy(state = nextState, mode = normalizeAgentPermissionMode(info.agent, data?.mode ?: info.mode)),
                 status = nextStatus,
             )
         }
@@ -246,10 +266,30 @@ fun applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): Agen
                 )
             }
         }
-        "approval.requested", "question.requested" -> session.copy(status = "question")
-        "approval.resolved", "question.answered" -> {
+        "approval.requested", "question.requested", "elicitation.requested" -> session.copy(status = "question")
+        "approval.resolved", "question.answered", "elicitation.resolved" -> {
             if (session.status != "question") session
             else session.copy(status = if (info.state == "working") "working" else "idle")
+        }
+        "task.updated" -> {
+            val data = decodeEventData<AgentTaskData>(event.data)
+            session.copy(tasks = data?.tasks ?: emptyList())
+        }
+        "mcp.updated" -> {
+            val data = decodeEventData<AgentMCPData>(event.data)
+            session.copy(mcpServers = data?.servers ?: emptyList())
+        }
+        "goal.updated" -> {
+            val data = decodeEventData<AgentGoalEventData>(event.data)
+            session.copy(goal = data?.goal)
+        }
+        "usage.updated" -> {
+            val data = decodeEventData<AgentUsageResetData>(event.data)
+            if (data?.reset == true) {
+                session.copy(tasks = session.tasks.filter { it.status == "pending" || it.status == "running" || it.status == "stopping" })
+            } else {
+                session
+            }
         }
         "error" -> session.copy(status = "error")
         "exited" -> session.copy(info = info.copy(state = "exited"), status = "error")
@@ -299,6 +339,17 @@ fun resolveAgentQuestion(state: AgentChatState?, requestId: String): AgentChatSt
     )
 }
 
+/** 标记 MCP 授权请求已处理并移除待处理状态。 */
+fun resolveAgentElicitation(state: AgentChatState?, requestId: String, action: String): AgentChatState {
+    val current = state ?: AgentChatState()
+    return current.copy(
+        pendingApprovals = current.pendingApprovals.filterNot { it == requestId },
+        items = current.items.map { item ->
+            if (item.id == requestId && item.kind == "elicitation") item.copy(decision = action, submitted = true) else item
+        },
+    )
+}
+
 fun appendUserMessage(state: AgentChatState, id: String, text: String, attachments: List<AgentAttachment> = emptyList()): AgentChatState =
     state.copy(items = state.items + AgentChatItem(id = id, kind = "user", text = text, attachments = attachments))
 
@@ -325,22 +376,27 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
         }
         "message.delta" -> {
             val data = decodeEventData<AgentMessageData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             if (data.text.isEmpty()) state else clearRequestError(appendToItem(state, data.itemId, "assistant", data.text, streaming = true))
         }
         "message.completed" -> {
             val data = decodeEventData<AgentMessageData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             clearRequestError(completeItem(state, data.itemId, "assistant", data.text))
         }
         "reasoning.delta" -> {
             val data = decodeEventData<AgentMessageData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             if (data.text.isEmpty()) state else clearRequestError(appendToItem(state, data.itemId, "reasoning", data.text, streaming = true))
         }
         "reasoning.completed" -> {
             val data = decodeEventData<AgentMessageData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             clearRequestError(completeItem(state, data.itemId, "reasoning", data.text))
         }
         "tool.started" -> {
             val data = decodeEventData<AgentToolData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             clearRequestError(upsertItem(state, AgentChatItem(
                 id = data.itemId,
                 kind = "tool",
@@ -357,10 +413,12 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
         }
         "tool.updated" -> {
             val data = decodeEventData<AgentToolData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             clearRequestError(updateTool(state, data))
         }
         "tool.completed" -> {
             val data = decodeEventData<AgentToolData>(event.data) ?: return state
+            if (!data.parentToolUseId.isNullOrBlank()) return state
             clearRequestError(completeTool(state, data))
         }
         "turn.started", "turn.completed" -> clearRequestError(state)
@@ -374,6 +432,19 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
                 toolName = data.toolName,
                 input = data.input,
                 options = data.options,
+                allowSession = data.allowSession,
+                cwd = data.cwd,
+                commandActions = data.commandActions,
+                approvalKind = data.approvalKind,
+                grantRoot = data.grantRoot,
+                permissions = data.permissions,
+                blockedPath = data.blockedPath,
+                decisionReason = data.decisionReason,
+                agentId = data.agentId,
+                toolUseId = data.toolUseId,
+                execPolicyAmendment = data.execPolicyAmendment,
+                networkPolicyAmendments = data.networkPolicyAmendments,
+                plan = data.plan,
             )
             val next = upsertItem(state, AgentChatItem(id = data.requestId, kind = "approval", request = approval))
             next.copy(pendingApprovals = (next.pendingApprovals + data.requestId).distinct())
@@ -382,6 +453,24 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
             val data = decodeEventData<AgentQuestionData>(event.data) ?: return state
             val next = upsertItem(state, AgentChatItem(id = data.requestId, kind = "question", questions = data.questions))
             next.copy(pendingApprovals = (next.pendingApprovals + data.requestId).distinct())
+        }
+        "elicitation.requested" -> {
+            val data = decodeEventData<AgentElicitationData>(event.data) ?: return state
+            if (data.requestId.isBlank()) return state
+            val normalized = data.copy(
+                mode = if (data.mode == "form" || data.mode == "url") data.mode else "unsupported",
+            )
+            val next = upsertItem(state, AgentChatItem(id = data.requestId, kind = "elicitation", elicitation = normalized))
+            next.copy(pendingApprovals = (next.pendingApprovals + data.requestId).distinct())
+        }
+        "elicitation.resolved" -> {
+            val data = decodeEventData<AgentElicitationResolvedData>(event.data) ?: return state
+            if (data.requestId.isBlank()) state else resolveAgentElicitation(state, data.requestId, data.action)
+        }
+        "notice" -> {
+            val data = decodeEventData<AgentNoticeData>(event.data) ?: return state
+            if (data.text.isBlank()) return state
+            appendItem(state, AgentChatItem(id = "notice-${state.items.size}", kind = "notice", notice = data))
         }
         "privilege.requested" -> {
             val data = decodeEventData<PrivilegeRequestData>(event.data) ?: return state

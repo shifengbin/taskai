@@ -138,7 +138,7 @@
 
 ### Requirement: 权限模式支持全局默认与会话内切换
 
-系统 MUST 在设置中保存代理聊天默认权限模式，取值为“跳过权限”或“需要审批”，缺少设置时 MUST 使用“跳过权限”。新会话 MUST 按默认模式启动。聊天窗口 MUST 允许按会话临时切换模式，切换不得改变全局默认值。Claude 模式切换 MAY 立即生效；Codex 模式切换 MUST 从后续回合生效，并 MUST 在界面提示。
+系统 MUST 在设置中保存代理聊天默认权限模式，取值为“跳过权限”或“需要审批”，缺少设置时 MUST 使用“跳过权限”。新会话 MUST 按默认模式启动。聊天窗口 MUST 允许按会话临时切换模式，切换不得改变全局默认值。会话可用模式 MUST 按代理声明：Claude 包含跳过权限、需要审批、自动接受编辑、仅规划、不询问直接拒绝、自动；Codex 至少包含跳过权限、需要审批、只读分析，并在 CLI 支持时提供仅规划。Claude 模式切换 MUST 等待 CLI 确认，失败时 MUST 恢复原模式并提示；Codex 模式切换 MUST 从后续回合生效，并 MUST 在界面提示。非法或不支持的会话模式 MUST 被拒绝，不得改变当前模式。
 
 #### Scenario: 默认跳过权限
 
@@ -160,9 +160,34 @@
 - **WHEN** 用户在 Codex 回合执行中切换权限模式
 - **THEN** 系统从后续回合开始使用新模式，并提示当前回合不受影响
 
+#### Scenario: Claude 切换自动接受编辑
+
+- **WHEN** 用户在 Claude 会话中把模式切换为自动接受编辑
+- **THEN** 系统发送模式切换请求，确认后当前会话使用 acceptEdits 且全局默认值不变
+
+#### Scenario: Claude 进入仅规划
+
+- **WHEN** 用户在 Claude 会话中选择仅规划
+- **THEN** 会话切换到 plan 模式，后续按计划审批流程处理
+
+#### Scenario: 模式切换失败恢复
+
+- **WHEN** Claude CLI 拒绝模式切换或超时未响应
+- **THEN** 会话恢复原来的权限模式并显示错误提示
+
+#### Scenario: Codex 只读分析
+
+- **WHEN** 用户在 Codex 会话中选择只读分析
+- **THEN** 后续回合使用只读沙箱与按需审批策略
+
+#### Scenario: 不支持的会话模式
+
+- **WHEN** 客户端为某个代理提交该代理不支持的模式值
+- **THEN** 系统拒绝请求，保持原模式不变
+
 ### Requirement: 审批模式处理两种代理的审批请求
 
-审批模式下，系统 MUST 将 Claude 的 `can_use_tool` 控制请求和 Codex 的命令执行、文件修改、权限提升审批请求转换为前端审批事件，并等待用户响应。用户 MUST 能选择允许一次、本次会话始终允许、拒绝并继续、拒绝并中断。系统 MUST 将四种选择映射为两种代理对应的决策；选择“本次会话始终允许” MUST 只影响当前会话，不得写入全局设置。关闭会话或结束任务时，未处理的审批 MUST 按“拒绝并中断”处理。
+审批模式下，系统 MUST 将 Claude 的 `can_use_tool` 控制请求和 Codex 的命令执行、文件修改、权限提升、受管人工命令审批请求转换为前端审批事件，并等待用户响应。用户 MUST 能选择允许一次、本次会话始终允许、拒绝并继续、拒绝并中断（受管人工命令只提供允许、拒绝并继续、拒绝并中断）。Claude“本次会话始终允许”MUST 仅在 CLI 提供可用建议规则且未禁用时提供，响应 MUST 使用会话范围的权限更新，不得按工具名整体放行或写入本地或全局设置。Codex 命令审批在 CLI 提供建议时 MUST 提供“以后允许同类命令”和网络放行选项。关闭会话或结束任务时，未处理的审批 MUST 按“拒绝并中断”处理。
 
 #### Scenario: 允许一次
 
@@ -171,8 +196,28 @@
 
 #### Scenario: 始终允许仅当前会话
 
-- **WHEN** 用户选择本次会话始终允许
-- **THEN** 系统在该会话内放行同类操作，不修改全局设置，新会话仍然询问
+- **WHEN** Claude 审批请求带有建议规则，用户选择本次会话始终允许
+- **THEN** 系统返回会话范围的权限更新，只放行建议规则匹配的操作，不写入本地或全局设置，新会话仍然询问
+
+#### Scenario: 无建议规则不提供始终允许
+
+- **WHEN** Claude 审批请求没有建议规则或标记禁止始终允许
+- **THEN** 审批卡片不显示本次会话始终允许选项
+
+#### Scenario: Codex 同类命令放行
+
+- **WHEN** Codex 命令审批带有 execpolicy 建议且用户选择以后允许同类命令
+- **THEN** 系统按协议返回带 execpolicy 修正的允许决策
+
+#### Scenario: Codex 网络放行
+
+- **WHEN** Codex 命令审批带有网络策略建议且用户选择允许该主机
+- **THEN** 系统按协议返回带网络策略修正的允许决策
+
+#### Scenario: 受管人工命令审批
+
+- **WHEN** Codex 发送 kind 为 humanCommand 的审批请求
+- **THEN** 审批卡片只提供允许、拒绝并继续、拒绝并中断三个操作
 
 #### Scenario: 拒绝并继续
 
@@ -825,3 +870,394 @@ TaskAI MUST 为 Agent 进程提供 pkexec 兼容的授权命令；Agent 调用 `
 
 - **WHEN** 本机 sudo 配置允许当前用户无密码执行目标命令
 - **THEN** 命令不弹出密码提示，直接通过 sudo 执行并返回结果
+
+### Requirement: 未知协议请求返回合法响应
+
+系统 MUST 对无法处理的服务端请求返回合法协议响应，不得静默丢弃或以空对象代替。Codex 未知 JSON-RPC 方法 MUST 返回 JSON-RPC 错误；`item/tool/call` MUST 返回失败结果；`mcpServer/elicitation/request` 在尚未支持交互时 MUST 返回 `decline` 动作；Claude 未知 `control_request` MUST 返回错误 `control_response`。单条负载解析失败 MUST 跳过且不计入坏行。
+
+#### Scenario: Codex 未知服务端请求
+
+- **WHEN** Codex app-server 发送客户端未实现的 JSON-RPC 请求方法
+- **THEN** 系统返回 JSON-RPC 方法不存在错误，不向代理返回空结果
+
+#### Scenario: Codex 动态工具调用
+
+- **WHEN** Codex 向客户端调用 `item/tool/call`
+- **THEN** 系统返回 `success` 为 false 和错误说明，代理收到明确的失败结果
+
+#### Scenario: MCP 授权请求暂不支持交互
+
+- **WHEN** Codex 发送 `mcpServer/elicitation/request` 且客户端未展示交互界面
+- **THEN** 系统返回包含合法 `action` 字段的拒绝响应，不让 MCP 服务一直等待
+
+#### Scenario: Claude 未知控制请求
+
+- **WHEN** Claude CLI 发送非 `can_use_tool` 的 `control_request`
+- **THEN** 系统返回错误 `control_response`，不静默忽略
+
+### Requirement: Codex 扩展项与错误字段归一化
+
+系统 MUST 将 Codex 的 `webSearch`、`imageView`、`contextCompaction` 和 `mcpToolCall.error` 归一化为前端可显示事件，实时显示 MUST 与历史恢复保持一致。`reasoning` 的正文和摘要 MUST 分开累计，`item/reasoning/summaryPartAdded` MUST 开启新的摘要段。无法识别的 item 类型 MUST 跳过且不终止会话。
+
+#### Scenario: Web 搜索实时显示
+
+- **WHEN** Codex 回合中执行 `webSearch` item
+- **THEN** 时间线出现对应的搜索工具卡片，完成后显示搜索动作或结果
+
+#### Scenario: 查看图片与上下文压缩
+
+- **WHEN** Codex 输出 `imageView` 或 `contextCompaction` item
+- **THEN** 时间线分别显示图片项和上下文压缩提示
+
+#### Scenario: MCP 工具失败原因
+
+- **WHEN** Codex 的 `mcpToolCall` 完成时带有 `error`
+- **THEN** 工具卡片显示失败状态和错误说明，而不是只显示“失败”
+
+#### Scenario: 思考摘要分段
+
+- **WHEN** Codex 发送 `item/reasoning/summaryPartAdded` 后继续输出摘要增量
+- **THEN** 新摘要段与已有内容分段显示，正文和摘要不混在同一段文本中
+
+### Requirement: Claude 会话重置、命令变更与压缩状态
+
+系统 MUST 处理 Claude 的 `conversation_reset`，用 `new_conversation_id` 更新会话引用并清除缓存标题和消息定位，后续恢复、标题和截断 MUST 指向新记录。系统 MUST 处理 `commands_changed` 并替换命令列表，命令描述 MUST 与 `system/init` 合并而不互相覆盖。系统 MUST 将 `system/status` 与 `compact_boundary` 转为压缩状态和边界提示。
+
+#### Scenario: /clear 后会话引用更新
+
+- **WHEN** 用户发送 `/clear`，Claude 返回 `conversation_reset`
+- **THEN** 会话引用改为 `new_conversation_id`，标题缓存清除，后续截断和恢复针对新记录
+
+#### Scenario: 命令列表变更
+
+- **WHEN** Claude 发送 `commands_changed` 或 `system/init` 带最新命令
+- **THEN** 命令面板更新为最新命令和 skill，并保留已有描述和参数提示
+
+#### Scenario: 压缩状态与边界
+
+- **WHEN** Claude 自动或手动压缩上下文
+- **THEN** 界面展示压缩中进行状态、结果或错误，并在时间线显示压缩边界
+
+#### Scenario: 未知字段或异常负载
+
+- **WHEN** 上述消息缺少必要字段或格式异常
+- **THEN** 系统跳过该条并保持会话继续，不累计坏行
+
+### Requirement: 用量、上下文与限额事件归一化
+
+系统 MUST 将两种代理的用量信息归一化为统一事件：Claude 的每轮 `usage`、累计费用与模型用量、`context_usage`、限流事件和模型回退；Codex 的线程 token 用量与上下文窗口、账号限额更新、模型路由、模型验证/安全缓冲和警告通知。统计口径 MUST 区分本轮与会话累计；缺少字段 MUST 忽略，负载异常 MUST 跳过且不累计坏行；`conversation_reset` MUST 重置累计费用基线。
+
+#### Scenario: Claude 回合结束更新用量
+
+- **WHEN** Claude 完成一个回合并返回 `result`
+- **THEN** 系统推送本轮 token 用量、累计费用、模型用量和耗时，前端更新当前会话用量
+
+#### Scenario: Claude 上下文占用
+
+- **WHEN** Claude 返回带 `context_usage` 的 `/context` 结果
+- **THEN** 系统推送上下文已用、上限、百分比及分类明细
+
+#### Scenario: Claude 限流与模型回退
+
+- **WHEN** Claude 返回 `rate_limit_event` 或模型回退消息
+- **THEN** 系统推送对应的限额状态和模型回退提示
+
+#### Scenario: Codex 线程用量与限额
+
+- **WHEN** Codex 发送 `thread/tokenUsage/updated` 或 `account/rateLimits/updated`
+- **THEN** 系统推送上下文占用、累计 token 和限额窗口信息
+
+#### Scenario: Codex 路由与警告
+
+- **WHEN** Codex 发送 `model/rerouted`、模型验证/安全缓冲更新或 `warning` 类通知
+- **THEN** 系统推送带说明和级别的提示事件
+
+#### Scenario: 负载异常跳过
+
+- **WHEN** 用量或警告通知缺少必要字段或格式异常
+- **THEN** 系统跳过该条，保持会话继续且不累计坏行
+
+#### Scenario: 清空对话重置费用基线
+
+- **WHEN** 用户 `/clear` 后 Claude 发出 `conversation_reset`
+- **THEN** 累计费用基线重置，后续结果按新的统计周期显示
+
+### Requirement: Claude 上下文用量按需获取
+
+系统 MUST 在命令面板为 Claude 提供 `/context` 入口，并 MUST 将用户发送 `/context` 后返回的 `context_usage` 解析为上下文用量。用量面板的刷新操作 MUST 通过发送 `/context` 获取最新数据；会话执行中、正在启动或已退出时 MUST 禁用刷新并提示，不得发送请求。`/context` 返回缺少 `context_usage` 时 MUST 保留已有数据并正常显示文本结果。
+
+#### Scenario: 命令面板发送 /context
+
+- **WHEN** 用户在 Claude 会话的命令面板选择 `/context` 并发送
+- **THEN** 消息发送给 Claude，返回结果中的上下文数据更新用量面板
+
+#### Scenario: 用量面板刷新
+
+- **WHEN** 用户在用量面板点击刷新且会话空闲
+- **THEN** 系统发送 `/context` 并更新上下文用量
+
+#### Scenario: 会话执行中不可刷新
+
+- **WHEN** 会话处于执行中、启动中或已退出状态，用户点击刷新
+- **THEN** 不发送命令，并提示当前无法刷新
+
+#### Scenario: 缺少结构化字段
+
+- **WHEN** `/context` 结果只有文本没有 `context_usage`
+- **THEN** 文本仍作为助手消息显示，已有用量数据保持不变
+
+### Requirement: 计划和待办事件归一化
+
+系统 MUST 将两种代理的计划数据归一化为统一计划状态并推送给前端。Claude MUST 识别 `TaskCreate`、`TaskUpdate`、`TaskList`、`TaskGet` 与 `TodoWrite` 的输入和结果，维护待办项；Codex MUST 处理 `turn/plan/updated` 的步骤与状态、`plan` item 的增量与完成内容。计划状态 MUST 包含步骤文本、状态（待处理、进行中、已完成）和可选说明或计划正文；`status` 为 `deleted` 或已完成全量替换时 MUST 正确移除旧项；异常负载 MUST 跳过且不累计坏行。
+
+#### Scenario: Claude 创建和更新任务
+
+- **WHEN** Claude 调用 `TaskCreate` 创建任务，再调用 `TaskUpdate` 修改状态
+- **THEN** 系统按任务 ID 更新待办项，并推送最新计划状态
+
+#### Scenario: Claude TodoWrite 全量替换
+
+- **WHEN** Claude 调用 `TodoWrite` 提交完整待办列表
+- **THEN** 系统用新列表替换当前待办，保持顺序并推送计划状态
+
+#### Scenario: 删除任务
+
+- **WHEN** Claude 调用 `TaskUpdate` 将任务状态设为 `deleted`
+- **THEN** 该任务从计划状态中移除
+
+#### Scenario: Codex 计划步骤更新
+
+- **WHEN** Codex 发送 `turn/plan/updated`，包含步骤、状态和说明
+- **THEN** 系统替换计划步骤并推送最新计划状态
+
+#### Scenario: Codex 计划正文流式更新
+
+- **WHEN** Codex 发送 `item/plan/delta` 或 `plan` item 完成事件
+- **THEN** 系统更新计划正文，完成时以最终内容替换草稿
+
+#### Scenario: 计划负载异常
+
+- **WHEN** 任务工具参数或计划通知缺少必要字段或格式异常
+- **THEN** 系统跳过该条，保持会话继续且不累计坏行
+
+### Requirement: Claude 会话启用任务跟踪工具
+
+系统启动 Claude 会话时 MUST 默认向进程环境设置 `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`（环境已有该变量时 MUST 保留原值），使未默认提供任务跟踪工具的模型也能使用待办能力。该设置 MUST NOT 修改模型选择、思考等级或其他会话配置。
+
+#### Scenario: 默认启用任务工具
+
+- **WHEN** 系统启动 Claude 会话且环境中没有 `CLAUDE_CODE_ENABLE_TODO_TOOLS`
+- **THEN** 子进程环境包含 `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`
+
+#### Scenario: 保留用户配置
+
+- **WHEN** 启动环境中已设置 `CLAUDE_CODE_ENABLE_TODO_TOOLS`
+- **THEN** 子进程沿用已有值，不被覆盖
+
+### Requirement: 后台任务与子代理事件归一化
+
+系统 MUST 将 Claude 的 `task_started`、`task_progress`、`task_updated`、`task_notification`、`background_tasks_changed`、`tool_progress` 和带 `parent_tool_use_id` 的子代理消息归一化：后台任务与子代理 MUST 汇总为会话任务列表，包含标识、描述、类型、状态、进度、耗时、摘要或错误；子代理消息 MUST 带上父工具标识供前端嵌套展示。Claude 会话启动时 MUST 开启 `--forward-subagent-text`。Codex MUST 将 `collabAgentToolCall`、`subAgentActivity` 映射为工具或任务状态，并将 `terminalInteraction` 的输入追加到对应命令输出。异常负载 MUST 跳过且不累计坏行。
+
+#### Scenario: Claude 后台任务生命周期
+
+- **WHEN** Claude 先后发送 `task_started`、`task_progress`、`task_updated` 和 `task_notification`
+- **THEN** 任务列表中的同一任务更新状态、进度、耗时和摘要，不产生重复任务
+
+#### Scenario: 后台任务列表变更
+
+- **WHEN** Claude 发送 `background_tasks_changed` 或 `tool_progress`
+- **THEN** 系统更新任务列表和当前工具耗时/心跳信息
+
+#### Scenario: 子代理消息归属
+
+- **WHEN** Claude 返回 `parent_tool_use_id` 非空的助手文本、思考或工具调用
+- **THEN** 系统附带父工具标识推送事件，主对话时间线不出现未归属的子代理内容
+
+#### Scenario: Codex 多代理工具调用
+
+- **WHEN** Codex 发送 `collabAgentToolCall` 或 `subAgentActivity`
+- **THEN** 系统推送对应的子代理工具或任务状态事件
+
+#### Scenario: Codex 交互输入
+
+- **WHEN** Codex 发送 `item/commandExecution/terminalInteraction`
+- **THEN** 对应命令工具卡片追加显示输入内容
+
+#### Scenario: 异常负载跳过
+
+- **WHEN** 任务或子代理通知缺少必要字段或格式异常
+- **THEN** 系统跳过该条，保持会话继续且不累计坏行
+
+### Requirement: 停止后台任务
+
+系统 MUST 允许用户停止运行中的 Claude 后台任务或子代理，通过 CLI 控制请求结束对应任务。停止请求 MUST 有失败与超时处理；任务不存在、已结束或 CLI 不支持时 MUST 返回可读错误且不影响会话继续运行；任务状态 MUST 在停止成功或收到结束通知后更新。
+
+#### Scenario: 停止运行中的任务
+
+- **WHEN** 用户对运行中的任务点击停止
+- **THEN** 系统发送停止请求，任务状态变为停止中或已停止
+
+#### Scenario: 停止失败或任务已结束
+
+- **WHEN** 停止请求返回错误、超时或任务已不在运行
+- **THEN** 前端显示可读错误或更新为最新状态，会话继续可用
+
+#### Scenario: Codex 任务不可停止
+
+- **WHEN** 用户查看 Codex 会话的子代理任务
+- **THEN** 不提供停止操作，任务按收到的状态展示
+
+### Requirement: Claude 计划审批
+
+Claude 会话处于仅规划模式并提交 `ExitPlanMode` 审批时，系统 MUST 向界面展示计划正文和三个操作：批准并自动接受编辑、批准并逐项审批、继续规划。批准 MUST 先允许工具调用，再将会话切换到对应权限模式；继续规划 MUST 拒绝该次调用并保持仅规划模式。计划正文缺失或读取失败时 MUST 显示原始输入或可读提示，并仍可继续规划或审批；计划文件 MUST 仅在会话工作目录内读取且限制大小。
+
+#### Scenario: 批准并自动接受编辑
+
+- **WHEN** 用户查看计划审批并选择批准并自动接受编辑
+- **THEN** 系统允许退出计划模式，并把会话权限模式切换为自动接受编辑
+
+#### Scenario: 批准并逐项审批
+
+- **WHEN** 用户选择批准并逐项审批
+- **THEN** 系统允许退出计划模式，并把会话权限模式切换为需要审批
+
+#### Scenario: 继续规划
+
+- **WHEN** 用户选择继续规划
+- **THEN** 系统拒绝该次计划退出请求，会话保持仅规划模式
+
+#### Scenario: 计划正文缺失或读取失败
+
+- **WHEN** 计划审批没有计划正文或计划文件无法读取
+- **THEN** 审批卡片显示原始输入或提示，用户仍可继续规划或批准
+
+#### Scenario: 计划文件越界
+
+- **WHEN** 计划文件路径不在会话工作目录内或超过大小限制
+- **THEN** 系统不读取该文件，按缺失计划正文处理
+
+### Requirement: 审批详情与权限拒绝提示
+
+审批事件 MUST 携带展示所需详情：Claude 的阻塞路径、决定原因、子代理标识和工具调用标识；Codex 的命令工作目录、命令动作、审批类型、文件授权根目录和申请权限内容。Claude 的 `permission_denied` 系统消息 MUST 转为提示事件，包含工具名和拒绝原因。字段缺失 MUST 省略对应展示，不影响审批处理和会话状态。
+
+#### Scenario: Claude 审批详情
+
+- **WHEN** Claude 的审批请求包含阻塞路径、决定原因或子代理标识
+- **THEN** 审批事件携带这些字段，界面按可用内容展示
+
+#### Scenario: Codex 命令审批详情
+
+- **WHEN** Codex 请求命令审批并携带工作目录、命令动作和审批类型
+- **THEN** 审批事件携带这些字段，界面展示命令所在目录和动作摘要
+
+#### Scenario: Codex 权限申请详情
+
+- **WHEN** Codex 请求额外权限并携带文件系统或网络权限
+- **THEN** 审批事件携带申请内容，界面展示申请的权限范围
+
+#### Scenario: Claude 权限拒绝提示
+
+- **WHEN** Claude 发送 `permission_denied` 系统消息
+- **THEN** 系统推送提示事件，包含工具名、拒绝原因和可用的决定来源
+
+#### Scenario: 字段缺失
+
+- **WHEN** 审批请求缺少上述可选字段
+- **THEN** 系统省略对应字段并正常完成审批流程
+
+### Requirement: MCP 状态与授权请求归一化
+
+系统 MUST 将两种代理的 MCP 服务状态归一化为统一列表事件：Claude 从初始化响应和 `mcp_status` 查询获取，Codex 从 `mcpServerStatus/list`、`mcpServer/startupStatus/updated` 和刷新获取；列表包含名称、连接或认证状态、工具数量和错误信息。Codex 的 `mcpServer/elicitation/request` MUST 转为等待用户处理的授权请求（表单或 URL 模式），用户选择后返回 `accept`（可带内容）、`decline` 或 `cancel`；不支持的模式或异常负载 MUST 返回合法拒绝响应。异常负载 MUST 跳过且不累计坏行。
+
+#### Scenario: Claude MCP 状态
+
+- **WHEN** Claude 初始化响应包含 MCP 服务或用户刷新 MCP 状态
+- **THEN** 系统推送服务名称、状态和错误信息
+
+#### Scenario: Codex MCP 状态
+
+- **WHEN** Codex 会话就绪、收到启动状态通知或用户刷新
+- **THEN** 系统推送 MCP 服务状态、认证状态、工具数量和错误信息
+
+#### Scenario: 表单授权
+
+- **WHEN** Codex 发送表单模式的 MCP 授权请求，用户填写并接受
+- **THEN** 系统返回 `accept` 动作和用户填写的内容
+
+#### Scenario: URL 授权
+
+- **WHEN** Codex 发送 URL 模式的 MCP 授权请求，用户选择接受或拒绝
+- **THEN** 系统返回对应的 `accept` 或 `decline` 动作
+
+#### Scenario: 拒绝或取消授权
+
+- **WHEN** 用户拒绝或取消 MCP 授权请求
+- **THEN** 系统分别返回 `decline` 或 `cancel` 动作
+
+#### Scenario: 异常授权请求
+
+- **WHEN** MCP 授权请求模式未知或负载无法解析
+- **THEN** 系统返回合法拒绝响应，跳过异常字段且不累计坏行
+
+### Requirement: Codex 审查、会话管理与目标命令
+
+系统 MUST 支持 Codex 的 `review/start`（目标为未提交变更、基准分支、提交或自定义说明）、`thread/name/set` 重命名、`thread/archive` 归档、`thread/delete` 删除、`thread/goal/set|get|clear` 目标管理，并将 `enteredReviewMode`/`exitedReviewMode`、`thread/goal/updated`/`cleared` 与 `skills/changed` 转为统一事件（技能列表刷新）。删除会话 MUST 二次确认并在成功后移除本地会话记录与当前行；归档 MUST 关闭会话并从当前列表移除；异常负载 MUST 跳过且不累计坏行。
+
+#### Scenario: 启动代码审查
+
+- **WHEN** 用户为 Codex 会话选择审查目标并确认
+- **THEN** 系统发送 `review/start`，审查回合在会话中运行
+
+#### Scenario: 审查模式标记
+
+- **WHEN** Codex 输出进入或退出审查模式 item
+- **THEN** 系统推送对应事件，时间线显示审查开始和结束标记
+
+#### Scenario: 重命名会话
+
+- **WHEN** 用户执行重命名并提交新名称
+- **THEN** 系统发送 `thread/name/set`，成功后会话标题更新
+
+#### Scenario: 归档与删除会话
+
+- **WHEN** 用户确认归档或删除当前 Codex 会话
+- **THEN** 系统调用对应接口，成功后关闭并移除当前会话行；删除必须经过二次确认
+
+#### Scenario: 设置与清除目标
+
+- **WHEN** 用户设置或清除会话目标，或收到目标更新通知
+- **THEN** 系统调用 `thread/goal/set|clear` 或推送目标状态，前端显示最新目标
+
+#### Scenario: 技能列表刷新
+
+- **WHEN** Codex 发送 `skills/changed`
+- **THEN** 系统重新读取 `skills/list` 并更新命令面板中的技能
+
+#### Scenario: 命令失败或负载异常
+
+- **WHEN** 审查目标非法、线程不存在或通知负载异常
+- **THEN** 系统返回可读错误或跳过异常通知，会话继续可用
+
+### Requirement: Claude 压缩命令支持说明
+
+系统 MUST 支持为用户提供压缩说明的输入：Claude 带说明执行压缩时 MUST 发送 `/compact <说明>`，不带说明时发送 `/compact`；Codex 不支持说明时 MUST 提示将忽略说明并执行普通压缩，或要求用户清空说明。压缩请求失败 MUST 显示可读错误且不影响会话继续。
+
+#### Scenario: Claude 带说明压缩
+
+- **WHEN** 用户在 Claude 会话执行 `/compact 保留接口设计`
+- **THEN** 系统发送带说明的 `/compact` 命令并更新压缩状态
+
+#### Scenario: Claude 普通压缩
+
+- **WHEN** 用户执行不带说明的 `/compact`
+- **THEN** 系统发送 `/compact`，行为与现有压缩一致
+
+#### Scenario: Codex 忽略说明
+
+- **WHEN** 用户在 Codex 会话执行带说明的 `/compact`
+- **THEN** 系统提示 Codex 不支持压缩说明，仅执行普通压缩或等待用户清空
+
+#### Scenario: 压缩失败
+
+- **WHEN** 压缩命令发送失败或 CLI 返回压缩失败
+- **THEN** 前端显示可读错误，会话继续可用

@@ -26,6 +26,8 @@ const (
 	APIPrefix = "/api/remote/v1"
 	// EventPath 是 WebSocket 事件推送路径。
 	EventPath = APIPrefix + "/events"
+	// AgentFilesPathPrefix 是远程任务文件读取与下载路径前缀。
+	AgentFilesPathPrefix = "/api/v1/agent-files/"
 
 	defaultMaxBodyBytes  = 1 << 20
 	attachmentBodyBytes  = 32 << 20
@@ -45,10 +47,14 @@ type Client struct {
 // RPCInvoker 把白名单远程方法调用转交给业务编排层。
 type RPCInvoker func(ctx context.Context, client Client, method string, args json.RawMessage) (any, error)
 
+// AgentFileHandler 处理已登录的任务文件预览与下载请求。
+type AgentFileHandler func(writer http.ResponseWriter, request *http.Request, client Client) error
+
 // ServerOptions 配置远程 HTTP 服务。
 type ServerOptions struct {
 	Store             *Store
 	Invoke            RPCInvoker
+	ServeAgentFile    AgentFileHandler
 	LoginFailureDelay time.Duration // 0 使用默认 300ms，负数表示不延迟（测试用）
 	Now               func() time.Time
 }
@@ -275,6 +281,22 @@ func (server *Server) serveHTTP(writer http.ResponseWriter, request *http.Reques
 			return
 		}
 		server.handleEvents(writer, request)
+	case strings.HasPrefix(path, AgentFilesPathPrefix):
+		if request.Method != http.MethodGet && request.Method != http.MethodHead {
+			writeMethodNotAllowed(writer)
+			return
+		}
+		auth, ok := server.requireAuth(writer, request)
+		if !ok {
+			return
+		}
+		if server.options.ServeAgentFile == nil {
+			writeJSONError(writer, http.StatusNotFound, "not_found", "接口不存在")
+			return
+		}
+		if err := server.options.ServeAgentFile(writer, request, auth.client); err != nil {
+			writeError(writer, AsError(err))
+		}
 	case strings.HasPrefix(path, APIPrefix):
 		writeJSONError(writer, http.StatusNotFound, "not_found", "接口不存在")
 	default:

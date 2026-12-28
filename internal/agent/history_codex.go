@@ -36,6 +36,9 @@ type codexHistoryPayload struct {
 	Input     string                       `json:"input"`
 	CallID    string                       `json:"call_id"`
 	Output    string                       `json:"output"`
+	Query     string                       `json:"query"`
+	Text      string                       `json:"text"`
+	Action    json.RawMessage              `json:"action"`
 	Item      *codexHistoryCompletedItem   `json:"item,omitempty"`
 	Metadata  *codexHistoryMessageMetadata `json:"internal_chat_message_metadata_passthrough"`
 }
@@ -43,6 +46,8 @@ type codexHistoryPayload struct {
 type codexHistoryCompletedItem struct {
 	Type    string                `json:"type"`
 	ID      string                `json:"id"`
+	Path    string                `json:"path"`
+	Text    string                `json:"text"`
 	Content []codexHistoryContent `json:"content"`
 }
 
@@ -396,11 +401,13 @@ func codexSkillUserMessage(parts []codexHistoryContent) (string, bool) {
 }
 
 // parseCodexHistory 把 rollout 解析成聊天条目，并合并同一 thread 的多个文件。
-func parseCodexHistory(source historySource) ([]HistoryItem, error) {
+// 同时尽力解析记录中的计划项得到最终计划状态。
+func parseCodexHistory(source historySource) ([]HistoryItem, *PlanState, error) {
 	items := make([]HistoryItem, 0)
 	toolIndex := make(map[string]int)
 	seenMessages := make(map[string]bool)
 	messageCount := 0
+	var plan *PlanState
 	for fileIndex, path := range source.files {
 		capOrdinal := 0
 		if fileIndex < len(source.caps) {
@@ -417,6 +424,12 @@ func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 			}
 			if entry.Type == "event_msg" {
 				mapCodexCompletedUserItem(&items, &pendingUsers, entry.Payload)
+				appendCodexCompletedEventItem(&items, seenMessages, entry.Payload, &messageCount)
+				if entry.Payload.Type == "item_completed" && entry.Payload.Item != nil && strings.EqualFold(entry.Payload.Item.Type, "Plan") {
+					if text := strings.TrimSpace(entry.Payload.Item.Text); text != "" {
+						plan = &PlanState{Text: text}
+					}
+				}
 				return nil
 			}
 			if entry.Type != "response_item" {
@@ -424,6 +437,11 @@ func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 			}
 			payload := entry.Payload
 			switch payload.Type {
+			case "plan":
+				if text := strings.TrimSpace(payload.Text); text != "" {
+					plan = &PlanState{Text: text}
+				}
+				return nil
 			case "message":
 				if payload.Role != "user" && payload.Role != "assistant" {
 					return nil
@@ -477,11 +495,11 @@ func parseCodexHistory(source historySource) ([]HistoryItem, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	finishInterruptedHistoryTools(items)
-	return items, nil
+	return items, plan, nil
 }
 
 func appendCodexHistoryTool(items *[]HistoryItem, toolIndex map[string]int, payload codexHistoryPayload) {
@@ -492,12 +510,54 @@ func appendCodexHistoryTool(items *[]HistoryItem, toolIndex map[string]int, payl
 	if _, found := toolIndex[callID]; found {
 		return
 	}
+	if payload.Type == "web_search_call" {
+		title := strings.TrimSpace(payload.Query)
+		if title == "" {
+			title = codexWebSearchActionSummary(payload.Action)
+		}
+		if title == "" {
+			title = "Web 搜索"
+		}
+		*items = append(*items, HistoryItem{ID: callID, Kind: "tool", Name: "web-search", Title: title, Status: "success"})
+		toolIndex[callID] = len(*items) - 1
+		return
+	}
 	name := firstNonEmpty(payload.Name, payload.Type)
 	rawInput := firstNonEmpty(payload.Arguments, payload.Input)
 	*items = append(*items, HistoryItem{
 		ID: callID, Kind: "tool", Name: name, Title: codexHistoryToolTitle(name, rawInput), Status: "running",
 	})
 	toolIndex[callID] = len(*items) - 1
+}
+
+// appendCodexCompletedEventItem 把只出现在 event_msg item_completed 的项补进历史记录。
+func appendCodexCompletedEventItem(items *[]HistoryItem, seen map[string]bool, payload codexHistoryPayload, counter *int) {
+	if payload.Type != "item_completed" || payload.Item == nil {
+		return
+	}
+	item := payload.Item
+	id := strings.TrimSpace(item.ID)
+	if id == "" {
+		id = item.Type + "-" + strconv.Itoa(*counter)
+	}
+	if seen[id] {
+		return
+	}
+	switch item.Type {
+	case "ImageView":
+		if strings.TrimSpace(item.Path) == "" {
+			return
+		}
+		seen[id] = true
+		*counter++
+		*items = append(*items, HistoryItem{
+			ID: id, Kind: "tool", Name: "image-view", Title: item.Path, FilePath: item.Path, Status: "success",
+		})
+	case "ContextCompaction":
+		seen[id] = true
+		*counter++
+		*items = append(*items, HistoryItem{ID: id, Kind: "compaction", Compaction: &CompactionEventData{State: "completed"}})
+	}
 }
 
 func completeCodexHistoryTool(items []HistoryItem, toolIndex map[string]int, payload codexHistoryPayload) {

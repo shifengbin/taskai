@@ -47,6 +47,7 @@ type Options struct {
 	SelectDirectory        func(context.Context) (string, error)
 	SelectAgentAttachments func(context.Context) ([]string, error)
 	SelectBackgroundFile   func(context.Context) (string, error)
+	SaveFile               func(context.Context, string) (string, error)
 	WindowMaximise         func(context.Context)
 	WindowIsMaximised      func(context.Context) bool
 	PrepareStartup         func()
@@ -79,6 +80,7 @@ type App struct {
 	directorySelector       func(context.Context) (string, error)
 	agentAttachmentSelector func(context.Context) ([]string, error)
 	selectBackgroundFile    func(context.Context) (string, error)
+	saveFileDialog          func(context.Context, string) (string, error)
 	homeDirectory           func() (string, error)
 	commandRunner           func(string, string, string, []string, []string) error
 	commandStarter          func(string, string, string, []string, []string) (commandWaiter, error)
@@ -186,6 +188,12 @@ func NewApp(dataDirectory string, options Options) *App {
 			return "", fmt.Errorf("当前环境不支持选择背景文件")
 		}
 	}
+	saveFile := options.SaveFile
+	if saveFile == nil {
+		saveFile = func(context.Context, string) (string, error) {
+			return "", fmt.Errorf("当前环境不支持另存为")
+		}
+	}
 	windowMaximise := options.WindowMaximise
 	if windowMaximise == nil {
 		windowMaximise = func(context.Context) {}
@@ -212,6 +220,7 @@ func NewApp(dataDirectory string, options Options) *App {
 		directorySelector:       selectDirectory,
 		agentAttachmentSelector: selectAttachments,
 		selectBackgroundFile:    selectBackground,
+		saveFileDialog:          saveFile,
 		homeDirectory:           os.UserHomeDir,
 		commandRunner:           runTaskCommand,
 		commandStarter:          startTaskCommand,
@@ -1491,8 +1500,63 @@ func (app *App) RemoveAgentAttachment(taskID, sessionID, attachmentID string) er
 	return app.removeAgentAttachmentAs(localClientID, taskID, sessionID, attachmentID)
 }
 
-func (app *App) CompactAgentChat(taskID, sessionID string) error {
-	return app.compactAgentChatAs(localClientID, taskID, sessionID)
+func (app *App) CompactAgentChat(taskID, sessionID, instruction string) error {
+	return app.compactAgentChatAs(localClientID, taskID, sessionID, instruction)
+}
+
+// RewindAgentChatFiles 把 Claude 会话文件还原到指定用户消息之前的状态。
+func (app *App) RewindAgentChatFiles(taskID, sessionID, messageID string) (agent.RewindFilesResult, error) {
+	return app.rewindAgentChatFilesAs(localClientID, taskID, sessionID, messageID)
+}
+
+// RefreshAgentChatMCP 刷新会话的 MCP 服务状态。
+func (app *App) RefreshAgentChatMCP(taskID, sessionID string) ([]agent.MCPServerStatus, error) {
+	return app.refreshAgentChatMCPAs(localClientID, taskID, sessionID)
+}
+
+// RespondAgentChatElicitation 处理 MCP 授权请求。
+func (app *App) RespondAgentChatElicitation(taskID, sessionID, requestID, action string, content map[string]any) error {
+	return app.respondAgentChatElicitationAs(localClientID, taskID, sessionID, requestID, action, content)
+}
+
+// StartAgentChatReview 在 Codex 会话中启动代码审查。
+func (app *App) StartAgentChatReview(taskID, sessionID string, target agent.ReviewTarget) error {
+	return app.startAgentChatReviewAs(localClientID, taskID, sessionID, target)
+}
+
+// RenameAgentChat 重命名 Codex 会话。
+func (app *App) RenameAgentChat(taskID, sessionID, name string) error {
+	return app.renameAgentChatAs(localClientID, taskID, sessionID, name)
+}
+
+// ArchiveAgentChat 归档 Codex 会话并关闭当前会话。
+func (app *App) ArchiveAgentChat(taskID, sessionID string) error {
+	return app.archiveAgentChatAs(localClientID, taskID, sessionID)
+}
+
+// DeleteAgentChat 删除 Codex 会话并关闭当前会话。
+func (app *App) DeleteAgentChat(taskID, sessionID string) error {
+	return app.deleteAgentChatAs(localClientID, taskID, sessionID)
+}
+
+// SetAgentChatGoal 设置 Codex 会话目标。
+func (app *App) SetAgentChatGoal(taskID, sessionID, objective string) error {
+	return app.setAgentChatGoalAs(localClientID, taskID, sessionID, objective)
+}
+
+// ClearAgentChatGoal 清除 Codex 会话目标。
+func (app *App) ClearAgentChatGoal(taskID, sessionID string) error {
+	return app.clearAgentChatGoalAs(localClientID, taskID, sessionID)
+}
+
+// RefreshAgentChatSkills 刷新 Codex 会话技能列表。
+func (app *App) RefreshAgentChatSkills(taskID, sessionID string) error {
+	return app.refreshAgentChatSkillsAs(localClientID, taskID, sessionID)
+}
+
+// StopAgentChatBackgroundTask 停止运行中的后台任务或子代理。
+func (app *App) StopAgentChatBackgroundTask(taskID, sessionID, backgroundTaskID string) error {
+	return app.stopAgentChatBackgroundTaskAs(localClientID, taskID, sessionID, backgroundTaskID)
 }
 
 func (app *App) OpenTaskFolder(taskID string) error {

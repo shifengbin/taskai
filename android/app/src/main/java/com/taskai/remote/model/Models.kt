@@ -4,8 +4,12 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 @OptIn(ExperimentalSerializationApi::class)
 val AppJson: Json = Json {
@@ -520,6 +524,19 @@ data class AgentApproval(
     val toolName: String? = null,
     val input: JsonElement? = null,
     val options: List<String> = emptyList(),
+    val allowSession: Boolean? = null,
+    val cwd: String? = null,
+    val commandActions: JsonElement? = null,
+    val approvalKind: String? = null,
+    val grantRoot: String? = null,
+    val permissions: JsonElement? = null,
+    val blockedPath: String? = null,
+    val decisionReason: String? = null,
+    val agentId: String? = null,
+    val toolUseId: String? = null,
+    val execPolicyAmendment: List<String>? = null,
+    val networkPolicyAmendments: JsonElement? = null,
+    val plan: String? = null,
 )
 
 @Serializable
@@ -574,6 +591,8 @@ data class AgentChatItem(
     val diff: String? = null,
     val request: AgentApproval? = null,
     val questions: List<AgentQuestion> = emptyList(),
+    val notice: AgentNoticeData? = null,
+    val elicitation: AgentElicitationData? = null,
     val privilege: PrivilegeRequestData? = null,
     val decision: String? = null,
     val submitted: Boolean = false,
@@ -630,6 +649,7 @@ data class AgentSessionTitleData(
 data class AgentMessageData(
     val itemId: String = "",
     val text: String = "",
+    val parentToolUseId: String? = null,
 )
 
 @Serializable
@@ -648,6 +668,54 @@ data class AgentToolData(
     val filePath: String? = null,
     val additions: Int? = null,
     val deletions: Int? = null,
+    val parentToolUseId: String? = null,
+)
+
+/** 后台任务或子代理任务的统一状态。 */
+@Serializable
+data class AgentTaskEntry(
+    val id: String = "",
+    val kind: String? = null,
+    val description: String? = null,
+    val subagentType: String? = null,
+    val status: String? = null,
+    val isBackgrounded: Boolean = false,
+    val parentId: String? = null,
+    val toolUseId: String? = null,
+    val stoppable: Boolean = false,
+    val summary: String? = null,
+    val error: String? = null,
+    val lastToolName: String? = null,
+    val tokens: Long? = null,
+    val toolUses: Long? = null,
+    val durationMs: Long? = null,
+    val outputFile: String? = null,
+)
+
+@Serializable
+data class AgentTaskData(
+    val tasks: List<AgentTaskEntry> = emptyList(),
+)
+
+@Serializable
+data class AgentUsageResetData(
+    val reset: Boolean = false,
+)
+
+/** 非错误提示卡片数据，例如权限模式切换失败或权限被拒绝。 */
+@Serializable
+data class AgentNoticeData(
+    val kind: String = "",
+    val level: String = "warning",
+    val text: String = "",
+    val details: String? = null,
+    val key: String? = null,
+    val taskId: String? = null,
+    val toolUseId: String? = null,
+    val status: String? = null,
+    val summary: String? = null,
+    val outputFile: String? = null,
+    val durationMs: Long? = null,
 )
 
 @Serializable
@@ -667,7 +735,361 @@ data class AgentApprovalData(
     val toolName: String? = null,
     val input: JsonElement? = null,
     val options: List<String> = emptyList(),
+    val allowSession: Boolean? = null,
+    val cwd: String? = null,
+    val commandActions: JsonElement? = null,
+    val approvalKind: String? = null,
+    val grantRoot: String? = null,
+    val permissions: JsonElement? = null,
+    val blockedPath: String? = null,
+    val decisionReason: String? = null,
+    val agentId: String? = null,
+    val toolUseId: String? = null,
+    val execPolicyAmendment: List<String>? = null,
+    val networkPolicyAmendments: JsonElement? = null,
+    val plan: String? = null,
 )
+
+/** 会话权限模式选项。 */
+data class AgentPermissionModeOption(
+    val value: String,
+    val label: String,
+    val description: String,
+)
+
+private val claudePermissionModes = listOf(
+    AgentPermissionModeOption("bypass", "跳过权限", "不询问，直接使用完整权限"),
+    AgentPermissionModeOption("approval", "需要审批", "执行敏感操作前逐项确认"),
+    AgentPermissionModeOption("acceptEdits", "自动接受编辑", "自动允许文件修改，命令仍需审批"),
+    AgentPermissionModeOption("plan", "仅规划", "只分析和制定计划，不修改文件"),
+    AgentPermissionModeOption("dontAsk", "不询问直接拒绝", "需要审批的操作直接拒绝"),
+    AgentPermissionModeOption("auto", "自动审查", "由分类器审查后自动执行"),
+)
+
+private val codexPermissionModes = listOf(
+    AgentPermissionModeOption("bypass", "跳过权限", "不询问，直接使用完整权限"),
+    AgentPermissionModeOption("approval", "需要审批", "执行敏感操作前逐项确认"),
+    AgentPermissionModeOption("readOnly", "只读分析", "只读沙箱，修改文件需审批"),
+)
+
+/** 按代理返回会话可选的权限模式。 */
+fun agentPermissionModeOptions(agent: String): List<AgentPermissionModeOption> =
+    if (agent == "codex") codexPermissionModes else claudePermissionModes
+
+/** 返回权限模式的展示名称。 */
+fun agentPermissionModeLabel(agent: String, mode: String): String =
+    agentPermissionModeOptions(agent).firstOrNull { it.value == mode }?.label ?: mode.ifBlank { "跳过权限" }
+
+/** 规范化会话权限模式；未知或该代理不支持的值回退为跳过权限。 */
+fun normalizeAgentPermissionMode(agent: String, mode: String?): String {
+    if (mode != null && agentPermissionModeOptions(agent).any { it.value == mode }) return mode
+    return "bypass"
+}
+
+/** 审批卡片上的一个操作按钮。 */
+data class AgentApprovalAction(
+    val label: String,
+    val value: String,
+    val primary: Boolean = false,
+    val danger: Boolean = false,
+)
+
+/** 按审批请求生成可用操作，缺省时兼容旧版四按钮请求。 */
+fun agentApprovalActions(approval: AgentApproval): List<AgentApprovalAction> {
+    val isPlan = approval.kind == "plan"
+    var values = approval.options
+    if (values.isEmpty()) {
+        values = if (isPlan) listOf("plan-approve-auto", "plan-approve-manual", "plan-continue")
+        else listOf("allow-once", "allow-session", "deny", "deny-interrupt")
+    }
+    if (!isPlan && approval.allowSession == false) {
+        values = values.filterNot { it == "allow-session" }
+    }
+    val humanCommand = approval.approvalKind == "humanCommand"
+    return values.mapNotNull { value ->
+        when (value) {
+            "allow-once" -> AgentApprovalAction(if (humanCommand) "允许" else "允许一次", value, primary = true)
+            "allow-session" -> AgentApprovalAction("本次会话始终允许", value)
+            "deny" -> AgentApprovalAction("拒绝并继续", value)
+            "deny-interrupt" -> AgentApprovalAction("拒绝并中断", value, danger = true)
+            "allow-execpolicy" -> AgentApprovalAction("以后允许同类命令", value)
+            "allow-network" -> AgentApprovalAction("允许该主机", value)
+            "plan-approve-auto" -> AgentApprovalAction("批准并自动接受编辑", value, primary = true)
+            "plan-approve-manual" -> AgentApprovalAction("批准并逐项审批", value)
+            "plan-continue" -> AgentApprovalAction("继续规划", value)
+            else -> null
+        }
+    }
+}
+
+/** 返回审批决策的展示名称。 */
+fun agentDecisionLabel(decision: String): String = when (decision) {
+    "allow-once" -> "允许一次"
+    "allow-session" -> "本次会话始终允许"
+    "deny" -> "拒绝并继续"
+    "deny-interrupt" -> "拒绝并中断"
+    "allow-execpolicy" -> "以后允许同类命令"
+    "allow-network" -> "允许该主机"
+    "plan-approve-auto" -> "批准并自动接受编辑"
+    "plan-approve-manual" -> "批准并逐项审批"
+    "plan-continue" -> "继续规划"
+    else -> decision
+}
+
+private fun formatJsonField(entry: JsonObject, key: String): String? =
+    (entry[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+/** 把 Codex 命令动作数组格式化为一行一条的摘要。 */
+fun formatApprovalCommandActions(element: JsonElement?): String {
+    if (element == null || element is JsonNull) return ""
+    val array = element as? JsonArray ?: return element.toString()
+    return array.map { entry ->
+        when (entry) {
+            is JsonPrimitive -> entry.contentOrNull.orEmpty()
+            is JsonObject -> listOfNotNull(
+                formatJsonField(entry, "name"),
+                formatJsonField(entry, "command"),
+                formatJsonField(entry, "path"),
+                formatJsonField(entry, "query"),
+            ).joinToString(" · ").ifBlank { formatJsonField(entry, "type") ?: entry.toString() }
+            else -> entry.toString()
+        }
+    }.joinToString("\n")
+}
+
+private fun approvalKindLabel(kind: String): String = when (kind) {
+    "humanCommand" -> "受管人工命令"
+    "writeStdin" -> "终端输入"
+    "command" -> "命令"
+    else -> kind
+}
+
+/** 按可用字段生成审批详情，缺失字段自动省略。 */
+fun agentApprovalDetails(approval: AgentApproval): List<Pair<String, String>> {
+    val details = mutableListOf<Pair<String, String>>()
+    approval.cwd?.takeIf { it.isNotBlank() }?.let { details += "工作目录" to it }
+    approval.approvalKind?.takeIf { it.isNotBlank() }?.let { details += "审批类型" to approvalKindLabel(it) }
+    val commandActions = formatApprovalCommandActions(approval.commandActions)
+    if (commandActions.isNotBlank()) details += "命令动作" to commandActions
+    approval.grantRoot?.takeIf { it.isNotBlank() }?.let { details += "授权根目录" to it }
+    approval.permissions?.takeIf { it !is JsonNull && it.toString() != "{}" }?.let { details += "申请权限" to it.toString() }
+    approval.blockedPath?.takeIf { it.isNotBlank() }?.let { details += "阻塞路径" to it }
+    approval.decisionReason?.takeIf { it.isNotBlank() }?.let { details += "决定原因" to it }
+    approval.agentId?.takeIf { it.isNotBlank() }?.let { details += "子代理" to it }
+    approval.toolUseId?.takeIf { it.isNotBlank() }?.let { details += "工具调用" to it }
+    approval.execPolicyAmendment?.takeIf { it.isNotEmpty() }?.let { details += "同类命令放行规则" to it.joinToString("\n") }
+    approval.networkPolicyAmendments?.takeIf { it !is JsonNull && it.toString() != "[]" }?.let { details += "网络主机规则" to it.toString() }
+    return details
+}
+
+@Serializable
+data class AgentMCPServer(
+    val name: String = "",
+    val status: String = "",
+    val authStatus: String? = null,
+    val toolCount: Int? = null,
+    val error: String? = null,
+    val url: String? = null,
+)
+
+@Serializable
+data class AgentMCPData(
+    val servers: List<AgentMCPServer> = emptyList(),
+)
+
+@Serializable
+data class AgentGoal(
+    val threadId: String? = null,
+    val objective: String = "",
+    val status: String = "",
+    val tokensUsed: Long? = null,
+    val tokenBudget: Long? = null,
+    val timeUsedSeconds: Long? = null,
+    val updatedAt: Long? = null,
+)
+
+@Serializable
+data class AgentGoalEventData(
+    val goal: AgentGoal? = null,
+)
+
+@Serializable
+data class AgentElicitationOption(
+    val value: String = "",
+    val label: String = "",
+)
+
+@Serializable
+data class AgentElicitationField(
+    val name: String = "",
+    val title: String? = null,
+    val description: String? = null,
+    val type: String = "string",
+    val required: Boolean = false,
+    val options: List<AgentElicitationOption>? = null,
+)
+
+@Serializable
+data class AgentElicitationSchema(
+    val fields: List<AgentElicitationField> = emptyList(),
+)
+
+@Serializable
+data class AgentElicitationData(
+    val requestId: String = "",
+    val serverName: String? = null,
+    val message: String? = null,
+    val mode: String = "unsupported",
+    val schema: AgentElicitationSchema? = null,
+    val url: String? = null,
+    val elicitationId: String? = null,
+)
+
+@Serializable
+data class AgentElicitationResolvedData(
+    val requestId: String = "",
+    val action: String = "",
+)
+
+@Serializable
+data class AgentRewindFilesResult(
+    val canRewind: Boolean = false,
+    val filesChanged: List<String>? = null,
+    val insertions: Int = 0,
+    val deletions: Int = 0,
+    val skippedLinks: Int = 0,
+)
+
+@Serializable
+data class AgentFileLink(
+    val kind: String = "file",
+    val name: String = "",
+    val path: String = "",
+    val url: String = "",
+    val size: Long = 0,
+)
+
+@Serializable
+data class AgentReviewTarget(
+    val type: String = "uncommittedChanges",
+    val branch: String? = null,
+    val sha: String? = null,
+    val title: String? = null,
+    val instructions: String? = null,
+)
+
+/** 返回 MCP 服务连接状态的中文名称。 */
+fun mcpStatusLabel(status: String): String = when (status) {
+    "connected" -> "已连接"
+    "pending" -> "连接中"
+    "failed" -> "连接失败"
+    "needs-auth" -> "需要认证"
+    "disabled" -> "已停用"
+    "unknown", "" -> "未知"
+    else -> status
+}
+
+/** 返回 MCP 认证状态的中文名称。 */
+fun mcpAuthStatusLabel(status: String): String = when (status) {
+    "oAuth" -> "OAuth"
+    "bearerToken" -> "Bearer Token"
+    "notLoggedIn" -> "未登录"
+    "unsupported" -> "不支持认证"
+    "unknown" -> "未知"
+    else -> status
+}
+
+/** 返回 Codex 目标状态的中文名称。 */
+fun goalStatusLabel(status: String): String = when (status) {
+    "active" -> "进行中"
+    "paused" -> "已暂停"
+    "blocked" -> "受阻"
+    "usageLimited" -> "用量受限"
+    "budgetLimited" -> "预算受限"
+    "complete" -> "已完成"
+    else -> status.ifBlank { "未知" }
+}
+
+/** 校验表单授权字段并生成提交内容；返回内容或错误文案。 */
+fun buildElicitationContent(
+    fields: List<AgentElicitationField>,
+    values: Map<String, Any?>,
+): Pair<Map<String, Any>?, String?> {
+    val content = linkedMapOf<String, Any>()
+    for (field in fields) {
+        val label = field.title?.trim().orEmpty().ifBlank { field.name }
+        val raw = values[field.name]
+        when (field.type) {
+            "boolean" -> {
+                val checked = raw == true
+                if (field.required || raw != null) content[field.name] = checked
+            }
+            "multiSelect" -> {
+                val selected = (raw as? List<*>)?.filterIsInstance<String>().orEmpty()
+                if (selected.isEmpty()) {
+                    if (field.required) return null to "请选择$label"
+                    continue
+                }
+                val allowed = field.options.orEmpty().map { it.value }.toSet()
+                if (allowed.isNotEmpty() && selected.any { it !in allowed }) return null to "${label}包含无效选项"
+                content[field.name] = selected
+            }
+            "number", "integer" -> {
+                val text = raw?.toString()?.trim().orEmpty()
+                if (text.isEmpty()) {
+                    if (field.required) return null to "请填写$label"
+                    continue
+                }
+                val number = text.toDoubleOrNull()
+                if (number == null || !number.isFinite()) return null to "${label}必须是数字"
+                if (field.type == "integer" && number != Math.floor(number)) return null to "${label}必须是整数"
+                content[field.name] = if (field.type == "integer") number.toLong() else number
+            }
+            "enum" -> {
+                val text = raw?.toString()?.trim().orEmpty()
+                if (text.isEmpty()) {
+                    if (field.required) return null to "请选择$label"
+                    continue
+                }
+                val allowed = field.options.orEmpty().map { it.value }.toSet()
+                if (allowed.isNotEmpty() && text !in allowed) return null to "${label}包含无效选项"
+                content[field.name] = text
+            }
+            else -> {
+                val text = raw?.toString()?.trim().orEmpty()
+                if (text.isEmpty()) {
+                    if (field.required) return null to "请填写$label"
+                    continue
+                }
+                content[field.name] = text
+            }
+        }
+    }
+    return content to null
+}
+
+/** 校验并生成代码审查目标；返回目标或可读错误。 */
+fun buildReviewTarget(
+    type: String,
+    branch: String?,
+    sha: String?,
+    instructions: String?,
+): Pair<AgentReviewTarget?, String?> = when (type) {
+    "uncommittedChanges" -> Pair(AgentReviewTarget(type = type), null)
+    "baseBranch" -> {
+        val value = branch?.trim().orEmpty()
+        if (value.isEmpty()) Pair(null, "请填写基准分支") else Pair(AgentReviewTarget(type = type, branch = value), null)
+    }
+    "commit" -> {
+        val value = sha?.trim().orEmpty()
+        if (value.isEmpty()) Pair(null, "请填写提交 SHA") else Pair(AgentReviewTarget(type = type, sha = value), null)
+    }
+    "custom" -> {
+        val value = instructions?.trim().orEmpty()
+        if (value.isEmpty()) Pair(null, "请填写自定义审查说明") else Pair(AgentReviewTarget(type = type, instructions = value), null)
+    }
+    else -> Pair(null, "不支持的审查目标")
+}
 
 @Serializable
 data class AgentQuestionData(

@@ -56,21 +56,37 @@ export function groupThinkingWithTools(items: AgentChatItem[]): AgentChatEntry[]
       index += 1
       continue
     }
-    const tools: AgentChatItem[] = []
+    // 连续思考条目（例如 Codex 的摘要与正文）合并成一个思考区域展示。
+    const reasonings: AgentChatItem[] = [item]
     let next = index + 1
+    while (next < items.length && items[next].kind === 'reasoning') {
+      reasonings.push(items[next])
+      next += 1
+    }
+    const tools: AgentChatItem[] = []
     while (next < items.length && items[next].kind === 'tool' && !isFileChangeTool(items[next])) {
       tools.push(items[next])
       next += 1
     }
-    if (!item.text?.trim()) {
+    const thinking = mergeReasoningItems(reasonings)
+    if (!thinking.text?.trim()) {
       appendToolEntries(entries, tools)
       index = next
       continue
     }
-    entries.push({kind: 'thinking-tools', key: `thinking-${item.id}`, thinking: item, tools})
+    entries.push({kind: 'thinking-tools', key: `thinking-${thinking.id}`, thinking, tools})
     index = next
   }
   return entries
+}
+
+/** 合并连续思考条目文本，保留首条 ID 与流式状态。 */
+function mergeReasoningItems(items: AgentChatItem[]): AgentChatItem {
+  if (items.length === 1) {
+    return items[0]
+  }
+  const text = items.map((item) => item.text ?? '').filter((part) => part.trim() !== '').join('\n\n')
+  return {...items[0], text, streaming: items.some((item) => item.streaming === true)}
 }
 
 /** 精简样式把连续的思考和工具（含文件变更）聚合成一个可展开的代理活动指示器。 */

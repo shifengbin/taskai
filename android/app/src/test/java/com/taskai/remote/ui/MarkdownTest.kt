@@ -3,7 +3,9 @@ package com.taskai.remote.ui
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import com.taskai.remote.state.isLocalAgentFileTarget
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,5 +56,42 @@ class MarkdownTest {
     fun inlineMarkdownLeavesPlainTextUnchanged() {
         val plain = "普通消息包含 * 和 [ 不完整符号"
         assertEquals(plain, buildInlineMarkdown(plain).text)
+    }
+
+    @Test
+    fun parseInlineTokensRecognizesImagesLinksAndAnglePaths() {
+        val tokens = parseMarkdownInlineTokens("看图 ![截图](<my file.png>) 和 [报告](report.pdf)")
+        val image = tokens.first { it.isImage }
+        assertEquals("截图", image.text)
+        assertEquals("my file.png", image.target)
+        val link = tokens.first { it.target == "report.pdf" }
+        assertEquals("报告", link.text)
+        assertFalse(link.isImage)
+        assertTrue(isLocalAgentFileTarget(image.target!!))
+        assertTrue(isLocalAgentFileTarget(link.target!!))
+        assertTrue(isLocalAgentFileTarget("file:///tmp/demo.html"))
+        assertTrue(isLocalAgentFileTarget("<C:\\tmp\\demo.png>"))
+        assertFalse(isLocalAgentFileTarget("https://example.com/a.png"))
+        assertFalse(isLocalAgentFileTarget("javascript:alert(1)"))
+        assertFalse(isLocalAgentFileTarget("data:text/html,hi"))
+    }
+
+    @Test
+    fun buildInlineMarkdownKeepsAltTextAndStylesForImageSyntax() {
+        val annotated = buildInlineMarkdown("**粗体** ![图片](img.png) [说明](demo.html)")
+        assertEquals("粗体 图片 说明", annotated.text)
+        val spans = annotated.spanStyles.map { it.item }
+        assertTrue(spans.any { it.fontWeight == FontWeight.Bold })
+        assertTrue(spans.count { it.textDecoration == TextDecoration.Underline } >= 2)
+    }
+
+    @Test
+    fun malformedMarkdownDoesNotCrash() {
+        val samples = listOf("![未闭合](<a.png", "[空]()", "![图](", "[](", "![](<>)", "文本 [链接](no-close")
+        samples.forEach { sample ->
+            val tokens = parseMarkdownInlineTokens(sample)
+            assertTrue(tokens.isNotEmpty())
+            buildInlineMarkdown(sample)
+        }
     }
 }
