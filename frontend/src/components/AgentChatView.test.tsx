@@ -469,6 +469,10 @@ describe('AgentChatView', () => {
     expect(userBubbleRule).toContain('background: var(--compact-user-bubble-bg);')
     expect(userBubbleRule).toContain('border-color: var(--compact-user-bubble-border);')
     expect(userBubbleRule).not.toContain('--compact-accent-soft')
+    expect(userBubbleRule).toContain('max-width: 80%;')
+    const bubbleRule = compactStyles.match(/\.taskai-agent-chat\[data-display-style="compact"\] \.agent-compact-bubble \{([^}]*)\}/)?.[1] ?? ''
+    expect(bubbleRule).toContain('width: fit-content;')
+    expect(bubbleRule).toContain('max-width: 80%;')
   })
 
   it('does not show the note button when selecting text in compact style', async () => {

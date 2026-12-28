@@ -2583,7 +2583,7 @@ function ChatItemViewComponent({
             onSelectUserMessage?.(item)
           }}
           className={cn(
-            'min-w-0 max-w-[85%] px-3 py-2 text-sm text-snap-ink',
+            'min-w-0 max-w-[80%] px-3 py-2 text-sm text-snap-ink',
             displayStyle === 'compact'
               ? 'agent-compact-bubble agent-compact-bubble--user'
               : 'rounded-snap border-2 border-snap-outline bg-snap-surface-2',

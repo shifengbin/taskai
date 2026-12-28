@@ -162,7 +162,7 @@
   box-sizing: border-box;
   width: fit-content;
   min-width: 0;
-  max-width: min(100%, 720px);
+  max-width: 80%;
   border: 1px solid transparent;
   border-radius: var(--compact-radius-bubble);
   padding: 8px 12px;
@@ -174,7 +174,7 @@
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-bubble--user {
-  max-width: min(92%, 800px);
+  max-width: 80%;
   border-color: var(--compact-user-bubble-border);
   background: var(--compact-user-bubble-bg);
   box-shadow: var(--compact-user-bubble-shadow);
