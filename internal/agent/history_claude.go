@@ -225,7 +225,8 @@ func claudeUserDisplayText(text string) (string, bool) {
 		}
 		return name, true
 	}
-	if strings.HasPrefix(trimmed, "<local-command-") || strings.HasPrefix(trimmed, "<command-message>") {
+	if strings.HasPrefix(trimmed, "<local-command-") || strings.HasPrefix(trimmed, "<command-message>") ||
+		strings.HasPrefix(trimmed, "<task-notification>") || strings.HasPrefix(trimmed, "[SYSTEM NOTIFICATION - NOT USER INPUT]") {
 		return "", false
 	}
 	return text, true

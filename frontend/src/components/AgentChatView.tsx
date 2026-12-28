@@ -15,7 +15,7 @@ import {AgentSelectionActions} from './AgentSelectionActions'
 import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
 import {composeQuotedMessage} from '../agent-selection-actions'
 import {usePrefersReducedMotion} from '../motion'
-import {agentSystemNotificationTitle, parseAgentSystemNotification, type AgentSystemNotification} from '../agent-notification'
+import {parseAgentSystemNotification} from '../agent-notification'
 import {groupCompactAgentActivity, groupThinkingWithTools, toolExecutionSummary} from '../agent-thinking-tools'
 import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
 import {
@@ -2551,9 +2551,8 @@ function ChatItemViewComponent({
   onSubmitEdit?(): void
 }) {
   if (item.kind === 'user') {
-    const notification = parseAgentSystemNotification(item.text)
-    if (notification) {
-      return <SystemNotificationCard notification={notification}/>
+    if (parseAgentSystemNotification(item.text)) {
+      return null
     }
     const editing = editingText !== undefined
     const selected = item.id === selectedUserMessageID
@@ -3179,22 +3178,6 @@ function RollingExecutionText({tool, reducedMotion}: {tool: AgentChatItem; reduc
       {/* 首次渲染只静态显示；只有真正切换工具时才播放从下方进入的动画。 */}
       <span key={`in-${display.current}`} className={cn('absolute inset-x-0 bottom-0 block truncate font-mono text-sm leading-6 text-snap-ink', display.previous && 'thinking-tool-line-in')}>{display.current}</span>
     </>
-  )
-}
-
-function SystemNotificationCard({notification}: {notification: AgentSystemNotification}) {
-  return (
-    <div className="min-w-0 w-full rounded-snap border border-snap-outline/60 bg-snap-surface px-3 py-2 text-xs text-snap-muted" data-testid="agent-system-notification">
-      <details>
-        <summary className="flex min-w-0 cursor-pointer items-center gap-2 font-bold text-snap-ink">
-          <Bell className="h-4 w-4 shrink-0 text-snap-violet"/>
-          <span className="shrink-0">{agentSystemNotificationTitle(notification)}</span>
-          {notification.status && <span className="shrink-0 rounded bg-snap-violet/10 px-1 text-[10px] font-bold text-snap-violet">{notification.status}</span>}
-          <span className="min-w-0 flex-1 truncate font-normal">{notification.summary || notification.taskId || '点击查看原始内容'}</span>
-        </summary>
-        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-snap-surface-2 p-2 font-mono text-[11px]">{notification.raw}</pre>
-      </details>
-    </div>
   )
 }
 
@@ -4740,6 +4723,7 @@ function AgentTaskPanel({tasks, displayStyle, stoppingIDs, onStop}: {
   }
   const running = tasks.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping').length
   const completed = tasks.filter((task) => task.status === 'completed').length
+  const latestTask = tasks[tasks.length - 1]
   return (
     <div
       className={cn(
@@ -4763,9 +4747,10 @@ function AgentTaskPanel({tasks, displayStyle, stoppingIDs, onStop}: {
           <span className="shrink-0 text-xs text-snap-muted" data-testid="agent-task-completed-count">完成 {completed}</span>
         </button>
       </div>
-      {!collapsed && (
+      {!collapsed && latestTask && (
         <div className="mt-2 grid max-h-56 min-w-0 gap-2 overflow-y-auto">
-          {tasks.map((task) => {
+          {(() => {
+            const task = latestTask
             const stopping = stoppingIDs[task.id] || task.status === 'stopping'
             const stoppable = task.stoppable && (task.status === 'running' || task.status === 'pending' || task.status === 'stopping')
             const progress = [
@@ -4809,7 +4794,7 @@ function AgentTaskPanel({tasks, displayStyle, stoppingIDs, onStop}: {
                 )}
               </div>
             )
-          })}
+          })()}
         </div>
       )}
     </div>

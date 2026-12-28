@@ -340,20 +340,40 @@ class ReducersTest {
     }
 
     @Test
-    fun structuredTaskNoticeDoesNotDuplicateChatItems() {
+    fun taskNotificationsDoNotEnterChatTimeline() {
         var state = applyAgentEvent(
             AgentChatState(),
             agentEvent("user.message", AppJson.encodeToJsonElement(AgentUserMessageData(messageId = "u1", text = "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>"))),
         )
-        assertEquals(1, state.items.size)
-        state = applyAgentEvent(state, agentEvent("notice", null))
-        assertEquals(1, state.items.size)
-        // 相同 messageId 的通知重复到达时仍然只保留一条。
+        assertEquals(0, state.items.size)
         state = applyAgentEvent(
             state,
-            agentEvent("user.message", AppJson.encodeToJsonElement(AgentUserMessageData(messageId = "u1", text = "<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>"))),
+            agentEvent("notice", AppJson.encodeToJsonElement(AgentNoticeData(kind = "task-notification", text = "构建完成"))),
         )
-        assertEquals(1, state.items.size)
+        assertEquals(0, state.items.size)
+        state = applyAgentEvent(
+            state,
+            agentEvent("user.message", AppJson.encodeToJsonElement(AgentUserMessageData(messageId = "u2", text = "[SYSTEM NOTIFICATION - NOT USER INPUT]\n<status>stopped</status>"))),
+        )
+        assertEquals(0, state.items.size)
+    }
+
+    @Test
+    fun turnCompletedClearsFinishedTasks() {
+        var session = sessionRecord()
+        session = applyAgentSessionEvent(
+            session,
+            agentEvent(
+                "task.updated",
+                AppJson.encodeToJsonElement(AgentTaskData(tasks = listOf(
+                    AgentTaskEntry(id = "t1", description = "运行中", status = "running", stoppable = true),
+                    AgentTaskEntry(id = "t2", description = "已完成", status = "completed"),
+                    AgentTaskEntry(id = "t3", description = "失败", status = "failed"),
+                ))),
+            ),
+        )
+        session = applyAgentSessionEvent(session, agentEvent("turn.completed", AppJson.encodeToJsonElement(AgentTurnData(status = "completed"))))
+        assertEquals(listOf("t1"), session.tasks.map { it.id })
     }
 
     @Test

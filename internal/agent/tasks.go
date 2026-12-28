@@ -192,6 +192,16 @@ func (session *Session) emitTasks(tracker *taskTracker) {
 	session.emit(EventTask, TaskEventData{Tasks: tracker.List()})
 }
 
+// clearFinishedTasks 在对话回合结束时清理已完成的任务，保留仍在运行的任务。
+func (session *Session) clearFinishedTasks() {
+	if tracker := session.claudeTaskTracker(); tracker.ClearFinished() {
+		session.emitTasks(tracker)
+	}
+	if tracker := session.codexTaskTracker(); tracker.ClearFinished() {
+		session.emitTasks(tracker)
+	}
+}
+
 // handleClaudeTaskStarted 处理 Claude 后台任务或子代理开始事件。
 func (session *Session) handleClaudeTaskStarted(line []byte) {
 	var message struct {

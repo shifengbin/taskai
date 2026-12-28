@@ -507,6 +507,17 @@ describe('agent task reducer', () => {
     expect(session.tasks?.map((task) => task.id)).toEqual(['t1'])
   })
 
+  it('turn.completed 清理已结束任务并保留运行中任务', () => {
+    let session = createAgentSessionRecord(baseSession)
+    session = applyAgentSessionEvent(session, event('task.updated', {tasks: [
+      {id: 't1', description: '构建', status: 'running', stoppable: true},
+      {id: 't2', description: '已完成任务', status: 'completed'},
+      {id: 't3', description: '失败任务', status: 'failed'},
+    ]}))
+    session = applyAgentSessionEvent(session, event('turn.completed', {status: 'completed'}))
+    expect(session.tasks?.map((task) => task.id)).toEqual(['t1'])
+  })
+
   it('replayAgentTasks 回放最后一个任务快照', () => {
     const tasks = replayAgentTasks([
       event('task.updated', {tasks: [{id: 't1', description: '旧', status: 'running', stoppable: true}]}),
@@ -520,41 +531,35 @@ describe('agent task reducer', () => {
   })
 })
 
-describe('agent task notification dedupe', () => {
+describe('agent task notification filtering', () => {
   const textNotification = '<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n<summary>构建完成</summary>\n</task-notification>'
-  it('结构化通知先到，文本通知不再重复展示', () => {
-    let state = applyAgentEvent(createAgentChatState(), event('notice', {
+  it('结构化任务通知不进入聊天时间线', () => {
+    const state = applyAgentEvent(createAgentChatState(), event('notice', {
       kind: 'task-notification', level: 'info', text: '构建完成', taskId: 't1', status: 'completed', key: 'task-notification:t1:completed',
     }))
-    expect(state.items).toHaveLength(1)
-    const next = applyAgentEvent(state, event('user.message', {messageId: 'u1', text: textNotification}))
-    expect(next.items).toHaveLength(1)
+    expect(state.items).toHaveLength(0)
   })
 
-  it('文本通知先到，结构化通知不再重复展示', () => {
+  it('文本任务通知和系统通知不进入聊天时间线', () => {
     let state = applyAgentEvent(createAgentChatState(), event('user.message', {messageId: 'u1', text: textNotification}))
-    expect(state.items).toHaveLength(1)
-    const next = applyAgentEvent(state, event('notice', {
-      kind: 'task-notification', level: 'info', text: '构建完成', taskId: 't1', status: 'completed', key: 'task-notification:t1:completed',
-    }))
-    expect(next.items).toHaveLength(1)
+    state = applyAgentEvent(state, event('user.message', {messageId: 'u2', text: '[SYSTEM NOTIFICATION - NOT USER INPUT]\n<status>stopped</status>'}))
+    expect(state.items).toHaveLength(0)
   })
 
-  it('不同任务或状态的通知不合并', () => {
-    let state = applyAgentEvent(createAgentChatState(), event('notice', {
-      kind: 'task-notification', level: 'info', text: '构建完成', taskId: 't1', status: 'completed', key: 'task-notification:t1:completed',
-    }))
-    state = applyAgentEvent(state, event('user.message', {messageId: 'u1', text: '<task-notification>\n<task-id>t2</task-id>\n<status>completed</status>\n</task-notification>'}))
-    expect(state.items).toHaveLength(2)
-    state = applyAgentEvent(state, event('user.message', {messageId: 'u2', text: '<task-notification>\n<task-id>t1</task-id>\n<status>failed</status>\n</task-notification>'}))
-    expect(state.items).toHaveLength(3)
+  it('历史回放也过滤后台任务通知，普通用户消息保留', () => {
+    const state = applyAgentReplay([
+      {id: 'n1', kind: 'user', text: textNotification},
+      {id: 'u1', kind: 'user', text: '真实消息'},
+    ], [])
+    expect(state.items.map((item) => item.id)).toEqual(['u1'])
   })
 
-  it('结构化任务通知更新对应父工具状态', () => {
+  it('结构化任务通知更新对应父工具状态但不新增聊天条目', () => {
     let state = applyAgentEvent(createAgentChatState(), event('tool.started', {itemId: 'agent-1', name: 'Agent', title: '探索代码'}))
     state = applyAgentEvent(state, event('notice', {
       kind: 'task-notification', level: 'error', text: '失败', taskId: 't1', status: 'failed', toolUseId: 'agent-1', key: 'task-notification:t1:failed',
     }))
+    expect(state.items).toHaveLength(1)
     expect(state.items[0].status).toBe('error')
   })
 })

@@ -700,7 +700,12 @@ export function applyAgentSessionEvent(session: AgentSessionRecord, event: Agent
         // 附加到当前回合的消息还没处理完，继续保持执行中，避免队列提前自动发送。
         return {...session, state: 'working', status: 'working'}
       }
-      return {...session, state: 'idle', status: data.error ? 'error' : 'idle'}
+      return {
+        ...session,
+        state: 'idle',
+        status: data.error ? 'error' : 'idle',
+        tasks: pruneFinishedTasks(session.tasks),
+      }
     case 'approval.requested':
     case 'question.requested':
     case 'elicitation.requested':
@@ -864,11 +869,8 @@ export function applyAgentEvent(state: AgentChatState, event: AgentEvent): Agent
     case 'user.message': {
       const messageId = typeof data.messageId === 'string' && data.messageId ? data.messageId : `user-${state.items.length}`
       const text = typeof data.text === 'string' ? data.text : ''
-      // 结构化任务通知已经渲染时，跳过同一任务同一状态的文本通知，避免重复卡片。
-      const parsedNotification = parseAgentSystemNotification(text)
-      if (parsedNotification?.kind === 'task-notification' && parsedNotification.taskId && parsedNotification.status
-        && state.items.some((item) => item.kind === 'notice' && item.notice?.kind === 'task-notification'
-          && item.notice.taskId === parsedNotification.taskId && item.notice.status === parsedNotification.status)) {
+      // 后台任务通知只更新任务面板，不作为聊天消息插入时间线。
+      if (parseAgentSystemNotification(text)) {
         return state
       }
       const index = state.items.findIndex((item) => item.id === messageId && item.kind === 'user')
@@ -936,6 +938,10 @@ export function replayAgentTasks(events: AgentEvent[]): AgentTaskEntry[] {
       continue
     }
     if (event?.type === 'usage.updated' && event.data?.reset) {
+      tasks = tasks.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping')
+      continue
+    }
+    if (event?.type === 'turn.completed' && !event.data?.queued) {
       tasks = tasks.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping')
     }
   }
@@ -1124,10 +1130,11 @@ export function applyAgentReplay(items: AgentChatItem[], events: AgentEvent[]): 
   for (const event of events) {
     replayState = applyAgentEvent(replayState, event)
   }
-  if (items.length === 0) {
+  const visibleItems = items.filter((item) => !(item.kind === 'user' && parseAgentSystemNotification(item.text)))
+  if (visibleItems.length === 0) {
     return replayState
   }
-  const merged = items.map((item) => ({...item}))
+  const merged = visibleItems.map((item) => ({...item}))
   const matchedHistory = new Set<number>()
   for (const replayItem of replayState.items) {
     const index = findMatchingHistoryItem(merged, replayItem, matchedHistory)
@@ -1404,6 +1411,14 @@ export function normalizeTaskList(raw: unknown): AgentTaskEntry[] {
   return tasks.slice(0, maxSubagentPairs)
 }
 
+// pruneFinishedTasks 移除已完成、失败或已停止的任务，只保留仍在执行的任务。
+function pruneFinishedTasks(tasks: AgentTaskEntry[] | undefined): AgentTaskEntry[] | undefined {
+  if (!tasks) {
+    return undefined
+  }
+  return tasks.filter((task) => task.status === 'pending' || task.status === 'running' || task.status === 'stopping')
+}
+
 // routeSubagentEvent 把带 parentToolUseId 的子代理事件路由到父工具条目的嵌套列表。
 function routeSubagentEvent(state: AgentChatState, eventType: string, data: any): AgentChatState {
   const parentId = typeof data.parentToolUseId === 'string' ? data.parentToolUseId.trim() : ''
@@ -1529,13 +1544,16 @@ function applyNoticeEvent(state: AgentChatState, data: any): AgentChatState {
       return state
     }
   }
-  // 更新对应虚拟子代理容器或父工具卡片的最终状态。
+  // 后台任务通知不进入聊天时间线，只在任务面板显示；这里仅同步父工具卡片的最终状态。
   let items = state.items
-  if (notice.kind === 'task-notification' && notice.toolUseId && notice.status) {
-    const nextStatus = notice.status === 'failed' ? 'error' : notice.status === 'stopped' ? 'stopped' : 'success'
-    if (items.some((item) => item.id === notice.toolUseId && item.kind === 'tool')) {
-      items = items.map((item) => item.id === notice.toolUseId && item.kind === 'tool' ? {...item, status: nextStatus} : item)
+  if (notice.kind === 'task-notification') {
+    if (notice.toolUseId && notice.status) {
+      const nextStatus = notice.status === 'failed' ? 'error' : notice.status === 'stopped' ? 'stopped' : 'success'
+      if (items.some((item) => item.id === notice.toolUseId && item.kind === 'tool')) {
+        items = items.map((item) => item.id === notice.toolUseId && item.kind === 'tool' ? {...item, status: nextStatus} : item)
+      }
     }
+    return items === state.items ? state : {...state, items}
   }
   const noticeKey = (entry: AgentNoticeData) => entry.key ?? `${entry.kind}:${entry.text}`
   const last = items[items.length - 1]

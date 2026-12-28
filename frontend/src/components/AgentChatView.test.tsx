@@ -985,14 +985,10 @@ describe('AgentChatView', () => {
     expect(screen.getByText('项目一')).toBeInTheDocument()
   })
 
-  it('renders background task notifications as system cards', () => {
+  it('does not render background task notifications in the chat timeline', () => {
     const notification = '<task-notification>\n<task-id>task-9</task-id>\n<status>completed</status>\n<summary>后台构建完成</summary>\n</task-notification>'
     renderView({chat: chatState([{id: 'n1', kind: 'user', text: notification}])})
-    const card = screen.getByTestId('agent-system-notification')
-    expect(card).toHaveTextContent('后台任务通知')
-    expect(card).toHaveTextContent('completed')
-    expect(card).toHaveTextContent('后台构建完成')
-    expect(card).toHaveTextContent('<task-id>task-9</task-id>')
+    expect(screen.queryByTestId('agent-system-notification')).not.toBeInTheDocument()
     expect(screen.queryByTestId('agent-message-n1')).not.toBeInTheDocument()
   })
 
@@ -3238,11 +3234,11 @@ describe('AgentChatView 计划面板', () => {
 
 describe('AgentChatView 后台任务与子代理', () => {
   const tasks = [
+    {id: 't2', description: '后台构建', status: 'completed', summary: '构建成功'},
     {
       id: 't1', kind: 'subagent', description: '探索代码', subagentType: 'Explore', status: 'running',
       stoppable: true, tokens: 1200, toolUses: 2, lastToolName: 'Bash', durationMs: 1500,
     },
-    {id: 't2', description: '后台构建', status: 'completed', summary: '构建成功'},
   ]
 
   it('显示后台任务面板、数量和详情，点击停止调用回调', () => {
@@ -3256,7 +3252,7 @@ describe('AgentChatView 后台任务与子代理', () => {
     expect(within(row).getByText('Explore')).toBeInTheDocument()
     expect(within(row).getByText(/1200 tokens · 2 个工具 · 最近：Bash/)).toBeInTheDocument()
     expect(within(row).getByText('2 秒')).toBeInTheDocument()
-    expect(within(panel).getByTestId('agent-task-t2')).toHaveTextContent('构建成功')
+    expect(within(panel).queryByTestId('agent-task-t2')).not.toBeInTheDocument()
     fireEvent.click(within(row).getByTestId('agent-task-stop-t1'))
     expect(view.onStopTask).toHaveBeenCalledWith('t1')
   })

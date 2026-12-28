@@ -150,6 +150,8 @@ func TestParseClaudeHistoryRestoresLocalCommandMessages(t *testing.T) {
 		`{"type":"user","uuid":"u1","message":{"role":"user","content":"<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"}}`,
 		`{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"text","text":"<command-message>openspec-explore</command-message>\n<command-name>/openspec-explore</command-name>\n<command-args>看看代码</command-args>"}]}}`,
 		`{"type":"user","uuid":"u3","message":{"role":"user","content":"<local-command-stdout>后台任务已启动</local-command-stdout>"}}`,
+		`{"type":"user","uuid":"u5","message":{"role":"user","content":"<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>"}}`,
+		`{"type":"user","uuid":"u6","message":{"role":"user","content":"[SYSTEM NOTIFICATION - NOT USER INPUT]\n<status>stopped</status>"}}`,
 		`{"type":"user","uuid":"u4","message":{"role":"user","content":[{"type":"text","text":"真实问题"}]}}`,
 		`{"type":"assistant","uuid":"a1","message":{"id":"msg-1","role":"assistant","content":[{"type":"text","text":"回复"}]}}`,
 	)

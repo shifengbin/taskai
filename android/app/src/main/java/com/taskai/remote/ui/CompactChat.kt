@@ -1813,36 +1813,35 @@ fun AgentTaskPanel(tasks: List<AgentTaskEntry>, palette: CompactPalette?, onStop
             Text("完成 $completed", color = textMuted, fontSize = 12.sp, modifier = Modifier.padding(start = 6.dp))
         }
         if (!collapsed) {
+            val task = tasks.last()
             Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
-                tasks.forEach { task ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().border(1.dp, border, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                task.description?.takeIf { it.isNotBlank() } ?: task.id,
-                                color = textPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                            val details = buildList {
-                                task.subagentType?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                add(agentTaskStatusLabel(task.status))
-                                task.summary?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                task.error?.takeIf { it.isNotBlank() }?.let { add(it) }
-                                task.lastToolName?.takeIf { it.isNotBlank() }?.let { add("最近：$it") }
-                                task.durationMs?.let { add("${it / 1000} 秒") }
-                            }.joinToString(" · ")
-                            if (details.isNotBlank()) {
-                                Text(details, color = if (task.status == "failed") dangerText else textMuted, fontSize = 11.sp, maxLines = 2)
-                            }
+                Row(
+                    modifier = Modifier.fillMaxWidth().border(1.dp, border, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            task.description?.takeIf { it.isNotBlank() } ?: task.id,
+                            color = textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        val details = buildList {
+                            task.subagentType?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            add(agentTaskStatusLabel(task.status))
+                            task.summary?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            task.error?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            task.lastToolName?.takeIf { it.isNotBlank() }?.let { add("最近：$it") }
+                            task.durationMs?.let { add("${it / 1000} 秒") }
+                        }.joinToString(" · ")
+                        if (details.isNotBlank()) {
+                            Text(details, color = if (task.status == "failed") dangerText else textMuted, fontSize = 11.sp, maxLines = 2)
                         }
-                        if (task.stoppable && (task.status == "running" || task.status == "pending" || task.status == "stopping")) {
-                            TextButton(onClick = { onStop(task.id) }, enabled = task.status != "stopping") {
-                                Text(if (task.status == "stopping") "停止中…" else "停止", fontSize = 12.sp)
-                            }
+                    }
+                    if (task.stoppable && (task.status == "running" || task.status == "pending" || task.status == "stopping")) {
+                        TextButton(onClick = { onStop(task.id) }, enabled = task.status != "stopping") {
+                            Text(if (task.status == "stopping") "停止中…" else "停止", fontSize = 12.sp)
                         }
                     }
                 }

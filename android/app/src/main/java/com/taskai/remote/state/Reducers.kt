@@ -263,6 +263,7 @@ fun applyAgentSessionEvent(session: AgentSessionRecord, event: AgentEvent): Agen
                 session.copy(
                     info = info.copy(state = "idle"),
                     status = if (!data?.error.isNullOrEmpty()) "error" else "idle",
+                    tasks = session.tasks.filter { it.status == "pending" || it.status == "running" || it.status == "stopping" },
                 )
             }
         }
@@ -469,7 +470,7 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
         }
         "notice" -> {
             val data = decodeEventData<AgentNoticeData>(event.data) ?: return state
-            if (data.text.isBlank()) return state
+            if (data.text.isBlank() || data.kind == "task-notification") return state
             appendItem(state, AgentChatItem(id = "notice-${state.items.size}", kind = "notice", notice = data))
         }
         "privilege.requested" -> {
@@ -484,6 +485,7 @@ fun applyAgentEvent(state: AgentChatState, event: AgentEvent): AgentChatState {
         }
         "user.message" -> {
             val data = decodeEventData<AgentUserMessageData>(event.data) ?: return state
+            if (parseAgentSystemNotification(data.text) != null) return state
             val messageId = data.messageId.ifBlank { "user-${state.items.size}" }
             val index = state.items.indexOfFirst { it.id == messageId && it.kind == "user" }
             val existing = if (index >= 0) state.items[index] else null

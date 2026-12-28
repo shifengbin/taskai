@@ -102,6 +102,20 @@ func TestClaudeTaskLifecycleEvents(t *testing.T) {
 	}
 }
 
+func TestTurnCompletedClearsFinishedTasks(t *testing.T) {
+	session, events := newTestSession(AgentClaude)
+	tracker := session.claudeTaskTracker()
+	tracker.Upsert(TaskEntry{ID: "t1", Description: "运行中", Status: "running"})
+	tracker.Upsert(TaskEntry{ID: "t2", Description: "已完成", Status: "completed"})
+	tracker.Upsert(TaskEntry{ID: "t3", Description: "已停止", Status: "stopped"})
+	session.emitTasks(tracker)
+	session.finishTurn(StateIdle, "", nil)
+	tasks := lastTasksEvent(t, *events).Tasks
+	if len(tasks) != 1 || tasks[0].ID != "t1" {
+		t.Fatalf("回合结束后任务 = %#v", tasks)
+	}
+}
+
 func TestClaudeTaskStop(t *testing.T) {
 	t.Run("error response reverts task", func(t *testing.T) {
 		session, events := newTestSession(AgentClaude)

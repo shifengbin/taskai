@@ -822,6 +822,7 @@ func (session *Session) Send(parts []InputPart) error {
 	session.recordFirstMessageLocked(parts)
 	mode := string(session.Mode)
 	session.mu.Unlock()
+	session.clearFinishedTasks()
 	session.emit(EventSessionState, SessionStateData{State: StateWorking, Mode: mode})
 
 	var err error
@@ -1448,6 +1449,7 @@ func (session *Session) finishTurn(state State, turnID string, err error) {
 		data.Status = "failed"
 		data.Error = err.Error()
 	}
+	session.clearFinishedTasks()
 	session.emit(EventTurnCompleted, data)
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 }

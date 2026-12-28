@@ -730,7 +730,7 @@ fun AgentChatScreen(
                                                 "user" -> {
                                                     val notification = parseAgentSystemNotification(item.text)
                                                     if (notification != null) {
-                                                        SystemNotificationCard(notification, compact = true, palette = compactPalette)
+                                                        // 后台任务通知只在任务面板显示，不插入聊天时间线。
                                                     } else {
                                                         CompactUserBubble(
                                                             item = item,
@@ -1932,11 +1932,7 @@ private fun ChatItemView(
 ) {
     when (item.kind) {
         "user" -> {
-            val notification = parseAgentSystemNotification(item.text)
-            if (notification != null) {
-                SystemNotificationCard(notification, compact = false, palette = null)
-                return
-            }
+            if (parseAgentSystemNotification(item.text) != null) return
             Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,

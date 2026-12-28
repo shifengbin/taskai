@@ -1478,6 +1478,7 @@ func (session *Session) handleClaudeResult(line []byte) {
 	if usageData.Last != nil || usageData.CostUSD != nil || len(usageData.ModelUsage) > 0 || usageData.Turns != nil || usageData.DurationMS != nil {
 		session.emit(EventUsage, usageData)
 	}
+	session.clearFinishedTasks()
 	session.emit(EventTurnCompleted, TurnEventData{Status: "completed", Error: errorText(turnError), Usage: message.Usage, Queued: queued})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 	if !queued {

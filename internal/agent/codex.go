@@ -1120,6 +1120,7 @@ func (session *Session) handleCodexTurnCompleted(params json.RawMessage) {
 	session.currentTurnID = ""
 	mode := string(session.Mode)
 	session.mu.Unlock()
+	session.clearFinishedTasks()
 	session.emit(EventTurnCompleted, TurnEventData{
 		TurnID: message.Turn.ID, Status: message.Turn.Status, Error: errorMessage,
 	})
