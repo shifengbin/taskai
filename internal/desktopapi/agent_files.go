@@ -409,17 +409,35 @@ func (app *App) resolvePreviewRootResource(taskID, previewRelativePath, rootPath
 	if previewDir == "." {
 		previewDir = ""
 	}
-	candidate := cleanedRoot
-	if previewDir != "" {
-		candidate = filepath.ToSlash(filepath.Join(filepath.FromSlash(previewDir), filepath.FromSlash(cleanedRoot)))
+	rootCandidates := []string{cleanedRoot}
+	if filepath.Ext(cleanedRoot) == "" {
+		rootCandidates = append(rootCandidates,
+			cleanedRoot+".html",
+			filepath.ToSlash(filepath.Join(filepath.FromSlash(cleanedRoot), "index.html")),
+		)
 	}
+	var firstErr error
 	for {
-		resolved, resolveErr := app.resolveAgentTaskRelativePath(taskID, candidate)
-		if resolveErr == nil {
-			return resolved, nil
-		}
-		var fileErr *AgentFileError
-		if !errors.As(resolveErr, &fileErr) || fileErr.Status != http.StatusNotFound {
+		for _, rootCandidate := range rootCandidates {
+			candidate := rootCandidate
+			if previewDir != "" {
+				candidate = filepath.ToSlash(filepath.Join(filepath.FromSlash(previewDir), filepath.FromSlash(rootCandidate)))
+			}
+			resolved, resolveErr := app.resolveAgentTaskRelativePath(taskID, candidate)
+			if resolveErr == nil {
+				return resolved, nil
+			}
+			var fileErr *AgentFileError
+			if !errors.As(resolveErr, &fileErr) {
+				return agentFileResolution{}, resolveErr
+			}
+			if fileErr.Status == http.StatusNotFound || (fileErr.Status == http.StatusBadRequest && fileErr.Code == "not_file") {
+				// 兼容静态站点常见的无扩展名路由和目录默认首页，继续检查候选文件。
+				if firstErr == nil {
+					firstErr = resolveErr
+				}
+				continue
+			}
 			return agentFileResolution{}, resolveErr
 		}
 		if previewDir == "" {
@@ -428,11 +446,12 @@ func (app *App) resolvePreviewRootResource(taskID, previewRelativePath, rootPath
 		parent := filepath.ToSlash(filepath.Dir(filepath.FromSlash(previewDir)))
 		if parent == "." || parent == "" {
 			previewDir = ""
-			candidate = cleanedRoot
 		} else {
 			previewDir = parent
-			candidate = filepath.ToSlash(filepath.Join(filepath.FromSlash(previewDir), filepath.FromSlash(cleanedRoot)))
 		}
+	}
+	if firstErr != nil {
+		return agentFileResolution{}, firstErr
 	}
 	return agentFileResolution{}, &AgentFileError{Status: http.StatusNotFound, Code: "file_not_found", Message: "文件不存在"}
 }

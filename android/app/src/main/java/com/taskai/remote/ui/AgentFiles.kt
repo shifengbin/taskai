@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -35,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -54,6 +54,7 @@ import com.taskai.remote.net.AgentFileHttpResponse
 import com.taskai.remote.state.agentFileMimeType
 import com.taskai.remote.state.normalizeAgentFileTarget
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 
@@ -252,23 +253,10 @@ private fun blockedWebResponse(): WebResourceResponse = WebResourceResponse(
 private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler, modifier: Modifier) {
     val baseUrl = handler.baseUrl().orEmpty()
     val previewUrl = AgentFileWebPolicy.resolvePreviewUrl(link.url, baseUrl)?.toString()
+    val scope = rememberCoroutineScope()
     var retryToken by remember(link.url) { mutableStateOf(0) }
-    var html by remember(link.url, retryToken) { mutableStateOf<String?>(null) }
     var failed by remember(link.url, retryToken) { mutableStateOf(false) }
     var webView by remember(link.url, retryToken) { mutableStateOf<WebView?>(null) }
-    LaunchedEffect(link.url, retryToken, previewUrl) {
-        if (previewUrl == null) {
-            failed = true
-            return@LaunchedEffect
-        }
-        val response = handler.loadPreview(link.url)
-        if (response == null || response.status !in 200..299) {
-            failed = true
-            return@LaunchedEffect
-        }
-        val charset = response.encoding?.takeIf { it.isNotBlank() } ?: "utf-8"
-        html = runCatching { String(response.bytes, java.nio.charset.Charset.forName(charset)) }.getOrElse { String(response.bytes, Charsets.UTF_8) }
-    }
     DisposableEffect(link.url, retryToken, failed) {
         onDispose {
             webView?.stopLoading()
@@ -276,6 +264,7 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
             webView = null
         }
     }
+    // 主文档优先通过 WebView 请求拦截带 Cookie 加载；若主文档请求失败，再退回到读取后的 HTML 数据加载。
     if (previewUrl == null || failed) {
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -283,16 +272,8 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                 OutlinedButton(onClick = {
                     retryToken += 1
                     failed = false
-                    html = null
                 }) { Text("重试") }
             }
-        }
-        return
-    }
-    val pageHtml = html
-    if (pageHtml == null) {
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(modifier = Modifier.height(24.dp))
         }
         return
     }
@@ -300,7 +281,26 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
         AndroidView(
             modifier = modifier,
             factory = { ctx ->
-                val view = WebView(ctx).apply {
+                var fallbackUsed = false
+                lateinit var view: WebView
+                fun useFallback(): Boolean {
+                    if (fallbackUsed) return false
+                    fallbackUsed = true
+                    scope.launch {
+                        val response = handler.loadPreview(link.url)
+                        if (response == null || response.status !in 200..299) {
+                            failed = true
+                            return@launch
+                        }
+                        val charset = response.encoding?.takeIf { it.isNotBlank() } ?: "utf-8"
+                        val html = runCatching { String(response.bytes, java.nio.charset.Charset.forName(charset)) }
+                            .getOrElse { String(response.bytes, Charsets.UTF_8) }
+                        view.loadDataWithBaseURL(previewUrl, html, "text/html", "utf-8", null)
+                    }
+                    return true
+                }
+                view = WebView(ctx)
+                view.apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = false
                     settings.allowFileAccess = false
@@ -313,8 +313,13 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                     settings.setSupportMultipleWindows(false)
                     setBackgroundColor(android.graphics.Color.WHITE)
                     webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
-                            val mapped = AgentFileWebPolicy.mapResourceRequest(link.url, request.url.toString(), baseUrl)
+                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                            val requestUrl = request.url.toString()
+                            if (AgentFileWebPolicy.isExternalResourceRequest(requestUrl, baseUrl)) {
+                                // 外部 CDN 或第三方接口交给 WebView 正常联网，避免本地预览页面因外链脚本空白。
+                                return null
+                            }
+                            val mapped = AgentFileWebPolicy.mapResourceRequest(link.url, requestUrl, baseUrl)
                                 ?: return blockedWebResponse()
                             val response = handler.fetchResource(mapped, previewUrl) ?: return blockedWebResponse()
                             return WebResourceResponse(
@@ -332,7 +337,8 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                         }
 
                         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                            if (request.isForMainFrame) failed = true
+                            if (!request.isForMainFrame) return
+                            if (!useFallback()) failed = true
                         }
 
                         override fun onReceivedHttpError(
@@ -340,10 +346,11 @@ private fun AgentLocalHtmlFrame(link: AgentFileLink, handler: AgentFileUiHandler
                             request: WebResourceRequest,
                             errorResponse: WebResourceResponse,
                         ) {
-                            if (request.isForMainFrame && errorResponse.statusCode >= 400) failed = true
+                            if (!request.isForMainFrame || errorResponse.statusCode < 400) return
+                            if (!useFallback()) failed = true
                         }
                     }
-                    loadDataWithBaseURL(previewUrl, pageHtml, "text/html", "utf-8", null)
+                    loadUrl(previewUrl)
                 }
                 webView = view
                 view

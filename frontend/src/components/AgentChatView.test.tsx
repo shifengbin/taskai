@@ -1288,8 +1288,14 @@ describe('AgentChatView', () => {
     expect(screen.getByText('雨天').closest('button')).toBeInTheDocument()
   })
 
-  it('shows the Codex permission hint once', () => {
-    renderView({session: session({agent: 'codex', mode: 'approval'})})
+  it('shows the Codex permission hint only after an actual mode switch', async () => {
+    const user = userEvent.setup()
+    const onSetMode = vi.fn()
+    renderView({session: session({agent: 'codex', mode: 'approval'}), onSetMode})
+    expect(screen.queryByText('Codex 权限模式切换从下一个回合开始生效。')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', {name: '代理权限模式'}))
+    await user.click(await screen.findByRole('menuitemradio', {name: '跳过权限'}))
+    expect(onSetMode).toHaveBeenCalledWith('bypass')
     expect(screen.getAllByText('Codex 权限模式切换从下一个回合开始生效。')).toHaveLength(1)
   })
 

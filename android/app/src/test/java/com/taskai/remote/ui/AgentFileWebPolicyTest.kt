@@ -36,6 +36,15 @@ class AgentFileWebPolicyTest {
     }
 
     @Test
+    fun allowsExternalHttpResourcesWithoutTreatingThemAsLocalPreviewFiles() {
+        assertTrue(AgentFileWebPolicy.isExternalResourceRequest("https://cdn.example.com/app.js", baseUrl))
+        assertTrue(AgentFileWebPolicy.isExternalResourceRequest("http://crmapi.example.com/data", baseUrl))
+        assertFalse(AgentFileWebPolicy.isExternalResourceRequest("https://example.com/api/v1/agent-files/task-1/sub/demo.html", baseUrl))
+        assertFalse(AgentFileWebPolicy.isExternalResourceRequest("file:///tmp/demo.html", baseUrl))
+        assertFalse(AgentFileWebPolicy.isExternalResourceRequest("javascript:alert(1)", baseUrl))
+    }
+
+    @Test
     fun navigationOnlyAllowedOnPreviewUrl() {
         assertTrue(AgentFileWebPolicy.isAllowedNavigation(previewUrl, "https://example.com/api/v1/agent-files/task-1/sub/demo.html", baseUrl))
         assertFalse(AgentFileWebPolicy.isAllowedNavigation(previewUrl, "https://example.com/api/v1/agent-files/task-1/sub/other.html", baseUrl))

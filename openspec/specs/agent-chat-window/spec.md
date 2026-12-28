@@ -1802,7 +1802,7 @@ Codex 会话 MUST 提供 `/review` 入口并在确认前选择或填写审查目
 
 ### Requirement: 本地 HTML 文件在消息中隔离预览
 
-代理消息 Markdown 中指向任务工作目录内 HTML 文件（html、htm）的链接 MUST 在消息中显示为嵌入的页面预览，预览默认限定高度并可点击放大全屏。预览页面 MUST 能加载相对资源及以 `/` 开头的站点根路径资源（从预览 HTML 所在目录向上逐级查找任务工作目录内的站点根目录）并正常交互，且 MUST 与 TaskAI 主界面隔离：页面脚本 MUST NOT 访问 TaskAI 接口、其他本地文件或窗口能力。HTML 文件超过 2MB 或加载失败 MUST 退回链接或失败占位；Markdown 正文里的原始 HTML 标签仍 MUST NOT 被渲染。
+代理消息 Markdown 中指向任务工作目录内 HTML 文件（html、htm）的链接 MUST 在消息中显示为嵌入的页面预览，预览默认限定高度并可点击放大全屏。预览页面 MUST 能加载相对资源及以 `/` 开头的站点根路径资源（从预览 HTML 所在目录向上逐级查找任务工作目录内的站点根目录，并兼容无扩展名 `.html` 路由与目录默认 `index.html`）并正常交互，且 MUST 与 TaskAI 主界面隔离：页面脚本 MUST NOT 访问 TaskAI 接口、其他本地文件或窗口能力。HTML 文件超过 2MB 或加载失败 MUST 退回链接或失败占位；Markdown 正文里的原始 HTML 标签仍 MUST NOT 被渲染。
 
 #### Scenario: 显示 HTML 预览
 

@@ -31,6 +31,14 @@ object AgentFileWebPolicy {
     private fun hasTraversal(url: okhttp3.HttpUrl): Boolean =
         url.pathSegments.any { it == ".." } || url.encodedPath.contains("%2e%2e", ignoreCase = true)
 
+    /** 判断是否为允许 WebView 直接访问的外部 HTTP(S) 资源（不附带 TaskAI 登录信息）。 */
+    fun isExternalResourceRequest(requestUrl: String, baseUrl: String): Boolean {
+        val base = baseUrl.trim().trimEnd('/').toHttpUrlOrNull() ?: return false
+        val request = requestUrl.toHttpUrlOrNull() ?: return false
+        if (request.scheme != "http" && request.scheme != "https") return false
+        return !sameOrigin(base, request)
+    }
+
     /**
      * 把 WebView 发出的资源请求转换为实际要读取的地址；
      * 返回 null 表示应阻断（TaskAI 其他接口、目录外任务文件或外部地址）。

@@ -305,6 +305,17 @@ function AgentChatViewImpl({
   }
   const [zoomedImage, setZoomedImage] = useState<{src: string; name: string}>()
   const [fileNotice, setFileNotice] = useState<string>()
+  const [codexModeNoticeVersion, setCodexModeNoticeVersion] = useState(0)
+  useEffect(() => {
+    setCodexModeNoticeVersion(0)
+  }, [session.id])
+  useEffect(() => {
+    if (!codexModeNoticeVersion) {
+      return
+    }
+    const timer = window.setTimeout(() => setCodexModeNoticeVersion(0), 8000)
+    return () => window.clearTimeout(timer)
+  }, [codexModeNoticeVersion])
   const fileLinkCacheRef = useRef(new Map<string, AgentFileCacheEntry>())
   useEffect(() => {
     fileLinkCacheRef.current.clear()
@@ -1019,7 +1030,16 @@ function AgentChatViewImpl({
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => onSetMode(value as AgentChatPermissionMode)}>
+            <DropdownMenuRadioGroup value={session.mode} onValueChange={(value) => {
+              const nextMode = value as AgentChatPermissionMode
+              if (nextMode === session.mode) {
+                return
+              }
+              onSetMode(nextMode)
+              if (session.agent === 'codex') {
+                setCodexModeNoticeVersion((current) => current + 1)
+              }
+            }}>
               {permissionModeOptions.map((option) => (
                 <DropdownMenuRadioItem key={option.value} value={option.value} aria-label={option.label}>
                   <span className="grid gap-0.5">
@@ -1113,8 +1133,8 @@ function AgentChatViewImpl({
           {onRetryRestore && <button type="button" className="shrink-0 font-bold underline" onClick={onRetryRestore}>重试恢复</button>}
         </div>
       )}
-      {session.agent === 'codex' && (
-        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted">Codex 权限模式切换从下一个回合开始生效。</div>
+      {session.agent === 'codex' && codexModeNoticeVersion > 0 && (
+        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted" data-testid="agent-codex-mode-notice">Codex 权限模式切换从下一个回合开始生效。</div>
       )}
 
       <div className="relative flex min-h-0 min-w-0 flex-1">

@@ -189,6 +189,7 @@ func TestAgentTaskFileAssetHandler(t *testing.T) {
 	writeAgentFile(t, directory, "preview/root.js", "console.log('root')")
 	writeAgentFile(t, directory, "preview/communication/live.html", "<html>live</html>")
 	writeAgentFile(t, directory, "preview/communication/live.js", "console.log('live')")
+	writeAgentFile(t, directory, "preview/boards/index.html", "<html>board</html>")
 	writeAgentFile(t, directory, "preview/assets/logo.png", "logo-data")
 	writeAgentFile(t, directory, "large.png", "placeholder")
 	writeAgentSparseFile(t, filepath.Join(directory, "large.png"), maxAgentImageSize+1)
@@ -237,6 +238,14 @@ func TestAgentTaskFileAssetHandler(t *testing.T) {
 		live := request(http.MethodGet, "/communication/live.js", liveURL)
 		if live.Code != http.StatusOK || live.Body.String() != "console.log('live')" {
 			t.Fatalf("子目录 HTML 根路径资源响应 = %d %s", live.Code, live.Body.String())
+		}
+		extensionless := request(http.MethodGet, "/communication/live", liveURL)
+		if extensionless.Code != http.StatusOK || extensionless.Body.String() != "<html>live</html>" {
+			t.Fatalf("无扩展名 HTML 路由响应 = %d %s", extensionless.Code, extensionless.Body.String())
+		}
+		directoryIndex := request(http.MethodGet, "/boards", liveURL)
+		if directoryIndex.Code != http.StatusOK || directoryIndex.Body.String() != "<html>board</html>" {
+			t.Fatalf("目录默认首页响应 = %d %s", directoryIndex.Code, directoryIndex.Body.String())
 		}
 	})
 
@@ -364,6 +373,7 @@ func TestRemoteAgentFilePreviewAndDownload(t *testing.T) {
 	writeAgentFile(t, directory, "preview/style.css", "body{}")
 	writeAgentFile(t, directory, "preview/communication/live.html", "<html>live</html>")
 	writeAgentFile(t, directory, "preview/communication/live.js", "console.log('live')")
+	writeAgentFile(t, directory, "preview/boards/index.html", "<html>board</html>")
 	writeAgentFile(t, directory, "image.png", "image-bytes")
 	writeAgentFile(t, directory, "report.txt", "download-body")
 	writeAgentSparseFile(t, filepath.Join(directory, "large.html"), maxAgentHTMLSize+1)
@@ -432,6 +442,14 @@ func TestRemoteAgentFilePreviewAndDownload(t *testing.T) {
 	rootResponse, rootBody := getFile(RemoteAgentFilesPathPrefix+taskID+"/preview/communication/live.html?root=%2Fcommunication%2Flive.js", true)
 	if rootResponse.StatusCode != http.StatusOK || string(rootBody) != "console.log('live')" {
 		t.Fatalf("远程根路径资源响应 = %d %q", rootResponse.StatusCode, rootBody)
+	}
+	extensionlessResponse, extensionlessBody := getFile(RemoteAgentFilesPathPrefix+taskID+"/preview/communication/live.html?root=%2Fcommunication%2Flive", true)
+	if extensionlessResponse.StatusCode != http.StatusOK || string(extensionlessBody) != "<html>live</html>" {
+		t.Fatalf("远程无扩展名 HTML 路由响应 = %d %q", extensionlessResponse.StatusCode, extensionlessBody)
+	}
+	boardResponse, boardBody := getFile(RemoteAgentFilesPathPrefix+taskID+"/preview/communication/live.html?root=%2Fboards", true)
+	if boardResponse.StatusCode != http.StatusOK || string(boardBody) != "<html>board</html>" {
+		t.Fatalf("远程目录默认首页响应 = %d %q", boardResponse.StatusCode, boardBody)
 	}
 	badRootResponse, badRootBody := getFile(RemoteAgentFilesPathPrefix+taskID+"/preview/communication/live.html?root=%2F..%2Fsecret.txt", true)
 	if badRootResponse.StatusCode != http.StatusBadRequest || strings.Contains(string(badRootBody), "console.log('live')") {
