@@ -102,6 +102,7 @@ import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.math.roundToInt
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 enum class SessionGate { CHECKING, UNAUTHENTICATED, AUTHENTICATED }
 
@@ -234,6 +235,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private val historyCursors = ConcurrentHashMap<String, String>()
     private val historyHasMore = ConcurrentHashMap<String, Boolean>()
     private val historyLoading = ConcurrentHashMap<String, Boolean>()
+    private val sessionCatalogSequence = AtomicLong()
     private val refreshMutex = Mutex()
     private val terminalOps = Channel<TerminalOp>(Channel.UNLIMITED)
     private val autoSteeringSessions = ConcurrentHashMap.newKeySet<String>()
@@ -549,14 +551,45 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun refreshSessionCatalog(): List<SessionCatalogEntry> {
+        val requestId = sessionCatalogSequence.incrementAndGet()
         return try {
             val catalog = api.call<List<SessionCatalogEntry>>("ListSessionCatalog")
+            // 所有权转移期间可能并发刷新目录，忽略比后续请求更早发出的过期响应。
+            if (sessionCatalogSequence.get() != requestId) return _sessionCatalog.value
             _sessionCatalog.value = catalog
+            reconcileAgentSessionOwnership(catalog)
             catalog
         } catch (error: Exception) {
-            if ((error as? RemoteException)?.status != 401) showError(error)
+            if (sessionCatalogSequence.get() == requestId && (error as? RemoteException)?.status != 401) {
+                showError(error)
+            }
             _sessionCatalog.value.ifEmpty { emptyList() }
         }
+    }
+
+    /** 会话目录显示归属其它设备时，清理本端失效的会话记录和回放缓存，避免打开时误显示为空会话。 */
+    private fun reconcileAgentSessionOwnership(catalog: List<SessionCatalogEntry>) {
+        val local = _agentSessions.value
+        val lostIds = lostOwnershipAgentSessionIds(local.map { it.id }.toSet(), catalog)
+        if (lostIds.isEmpty()) return
+        local.filter { it.id in lostIds }.forEach { forgetAgentSessionRuntime(it, clearRecord = true) }
+    }
+
+    /** 清理单条代理会话在 Android 本端的缓存、聊天状态和本地打开记录。 */
+    private fun forgetAgentSessionRuntime(session: AgentSessionRecord, clearRecord: Boolean) {
+        hydratedAgentSessions.remove(session.id)
+        hydratingAgentSessions.remove(session.id)
+        pendingAgentEvents.remove(session.id)
+        agentSnapshotSeq.remove(session.id)
+        historyCursors.remove(session.id)
+        historyHasMore.remove(session.id)
+        historyLoading.remove(session.id)
+        if (clearRecord) {
+            _agentSessions.update { current -> current.filterNot { it.id == session.id } }
+            _agentChatStates.update { it - session.id }
+            _agentQueues.update { it - session.id }
+        }
+        removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
     }
 
     private fun restoreOpenSessions(catalogLoaded: Boolean) {
@@ -819,18 +852,30 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 current.filterNot { it.taskId == event.taskId && it.id == event.sessionId }
             }
         } else if (event.kind == "agent") {
-            _agentSessions.update { current -> current.filterNot { it.id == event.sessionId } }
-            _agentChatStates.update { it - event.sessionId }
-            _agentQueues.update { it - event.sessionId }
-            hydratedAgentSessions.remove(event.sessionId)
+            if (transferredAgent != null) {
+                forgetAgentSessionRuntime(transferredAgent, clearRecord = true)
+            } else {
+                hydratedAgentSessions.remove(event.sessionId)
+                hydratingAgentSessions.remove(event.sessionId)
+                pendingAgentEvents.remove(event.sessionId)
+                agentSnapshotSeq.remove(event.sessionId)
+                historyCursors.remove(event.sessionId)
+                historyHasMore.remove(event.sessionId)
+                historyLoading.remove(event.sessionId)
+                _agentSessions.update { current -> current.filterNot { it.id == event.sessionId } }
+                _agentChatStates.update { it - event.sessionId }
+                _agentQueues.update { it - event.sessionId }
+            }
         }
-        removeOpenSession(
-            event.kind,
-            event.taskId,
-            event.sessionId,
-            transferredAgent?.info?.sessionRef,
-            transferredAgent?.info?.agent,
-        )
+        if (event.kind != "agent" || transferredAgent == null) {
+            removeOpenSession(
+                event.kind,
+                event.taskId,
+                event.sessionId,
+                transferredAgent?.info?.sessionRef,
+                transferredAgent?.info?.agent,
+            )
+        }
         showMessage("会话所有权已转移给 ${event.ownerLabel.ifBlank { "其他设备" }}")
         _transferEvents.tryEmit(event)
     }
@@ -983,6 +1028,14 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             val info = api.call<AgentSessionInfo>("GetAgentSession", s(entry.taskId), s(entry.sessionId))
             val record = registerAgentSession(info)
+            // 所有权变化后强制重新拉取快照和历史，避免复用之前失败或过期的空聊天状态。
+            hydratedAgentSessions.remove(record.id)
+            hydratingAgentSessions.remove(record.id)
+            pendingAgentEvents.remove(record.id)
+            agentSnapshotSeq.remove(record.id)
+            historyCursors.remove(record.id)
+            historyHasMore.remove(record.id)
+            historyLoading.remove(record.id)
             hydrateAgentSession(record)
             record
         } catch (error: Exception) {
@@ -1553,14 +1606,14 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         if (!hydratedAgentSessions.add(session.id)) return
         hydratingAgentSessions.add(session.id)
         pendingAgentEvents.remove(session.id)
+        var snapshotSeq = 0L
+        var appliedState = false
         try {
-            val snapshot = try {
-                api.call<AgentSessionSnapshot>("GetAgentSessionSnapshot", s(session.taskId), s(session.id))
-            } catch (_: Exception) {
-                AgentSessionSnapshot(info = session.info)
-            }
+            val snapshot = api.call<AgentSessionSnapshot>("GetAgentSessionSnapshot", s(session.taskId), s(session.id))
+            snapshotSeq = snapshot.seq
             agentSnapshotSeq[session.id] = snapshot.seq
             val historyItems = mutableListOf<AgentChatItem>()
+            var historyError: Exception? = null
             if (!snapshot.info.sessionRef.isNullOrBlank()) {
                 try {
                     val page = api.call<AgentHistoryPage>(
@@ -1570,8 +1623,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     historyItems += page.items.map { it.toChatItem() }
                     historyCursors[session.id] = page.nextCursor
                     historyHasMore[session.id] = page.hasMore
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    if ((error as? RemoteException)?.status == 401) throw error
+                    historyError = error
                 }
+            }
+            if (historyError != null && snapshot.events.isEmpty()) {
+                throw historyError
             }
             var state = applyAgentReplay(historyItems, snapshot.events)
             val buffered = pendingAgentEvents.remove(session.id)
@@ -1583,6 +1641,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             _agentChatStates.update { it + (session.id to state) }
+            appliedState = true
             var updatedRecord = createAgentSessionRecord(snapshot.info).copy(alias = session.alias)
             for (event in snapshot.events) {
                 updatedRecord = applyAgentSessionEvent(updatedRecord, event)
@@ -1590,11 +1649,30 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             updatedRecord = updatedRecord.copy(alias = session.alias, status = session.status.takeIf { it == "unread" } ?: updatedRecord.status)
             _agentSessions.update { current -> current.map { if (it.id == session.id) updatedRecord else it } }
             syncOpenAgentState(updatedRecord)
-        } catch (_: Exception) {
+            if (historyError != null) {
+                // 历史暂时不可用时保留快照回放，下次打开会话重新拉取完整历史。
+                hydratedAgentSessions.remove(session.id)
+            }
+        } catch (error: Exception) {
             hydratedAgentSessions.remove(session.id)
+            pendingAgentEvents.remove(session.id)
+            if (selectedAgentSessionId == session.id && (error as? RemoteException)?.code != "session_not_owned") {
+                showError(error)
+            }
         } finally {
             hydratingAgentSessions.remove(session.id)
-            pendingAgentEvents.remove(session.id)
+            val remaining = pendingAgentEvents.remove(session.id)
+            if (appliedState && remaining != null) {
+                _agentChatStates.update { current ->
+                    var state = current[session.id] ?: AgentChatState()
+                    while (true) {
+                        val event = remaining.poll() ?: break
+                        if (event.seq > 0 && event.seq <= snapshotSeq) continue
+                        state = applyAgentEvent(state, event)
+                    }
+                    current + (session.id to state)
+                }
+            }
         }
     }
 

@@ -1802,7 +1802,7 @@ Codex 会话 MUST 提供 `/review` 入口并在确认前选择或填写审查目
 
 ### Requirement: 本地 HTML 文件在消息中隔离预览
 
-代理消息 Markdown 中指向任务工作目录内 HTML 文件（html、htm）的链接 MUST 在消息中显示为嵌入的页面预览，预览默认限定高度并可点击放大全屏。预览页面 MUST 能加载同目录资源并正常交互，且 MUST 与 TaskAI 主界面隔离：页面脚本 MUST NOT 访问 TaskAI 接口、其他本地文件或窗口能力。HTML 文件超过 2MB 或加载失败 MUST 退回链接或失败占位；Markdown 正文里的原始 HTML 标签仍 MUST NOT 被渲染。
+代理消息 Markdown 中指向任务工作目录内 HTML 文件（html、htm）的链接 MUST 在消息中显示为嵌入的页面预览，预览默认限定高度并可点击放大全屏。预览页面 MUST 能加载相对资源及以 `/` 开头的站点根路径资源（从预览 HTML 所在目录向上逐级查找任务工作目录内的站点根目录）并正常交互，且 MUST 与 TaskAI 主界面隔离：页面脚本 MUST NOT 访问 TaskAI 接口、其他本地文件或窗口能力。HTML 文件超过 2MB 或加载失败 MUST 退回链接或失败占位；Markdown 正文里的原始 HTML 标签仍 MUST NOT 被渲染。
 
 #### Scenario: 显示 HTML 预览
 
@@ -1818,6 +1818,11 @@ Codex 会话 MUST 提供 `/review` 入口并在确认前选择或填写审查目
 
 - **WHEN** HTML 页面引用同目录的样式、脚本或图片
 - **THEN** 预览页面正常加载这些资源并显示完整内容
+
+#### Scenario: 加载站点根路径静态资源
+
+- **WHEN** 子目录中的 HTML 页面引用以 `/` 开头的样式、脚本或图片，且目标位于任务工作目录内的上级站点根目录
+- **THEN** 预览页面从预览 HTML 所在目录向上查找并正常加载这些资源
 
 #### Scenario: 预览页面隔离
 

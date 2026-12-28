@@ -1,5 +1,7 @@
 package com.taskai.remote.state
 
+import com.taskai.remote.model.SessionCatalogEntry
+
 /** 判断两条本地打开会话记录是否指向同一个代理会话。 */
 fun sameOpenAgent(a: OpenAgentState, b: OpenAgentState): Boolean {
     if (a.taskId != b.taskId || a.agent != b.agent) return false
@@ -47,4 +49,12 @@ fun normalizeOpenAgents(
         kept.add(open)
     }
     return kept.asReversed()
+}
+
+/** 找出本地已打开但会话目录显示归属其它设备的代理会话 ID。 */
+fun lostOwnershipAgentSessionIds(localSessionIds: Set<String>, catalog: List<SessionCatalogEntry>): Set<String> {
+    val ownership = catalog
+        .filter { it.kind == "agent" }
+        .associate { it.sessionId to it.owned }
+    return localSessionIds.filter { id -> ownership[id] == false }.toSet()
 }

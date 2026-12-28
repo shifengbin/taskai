@@ -187,6 +187,8 @@ func TestAgentTaskFileAssetHandler(t *testing.T) {
 	writeAgentFile(t, directory, "preview/index.html", "<html><link rel=\"stylesheet\" href=\"style.css\"><script src=\"/root.js\"></script></html>")
 	writeAgentFile(t, directory, "preview/style.css", "body{color:red}")
 	writeAgentFile(t, directory, "preview/root.js", "console.log('root')")
+	writeAgentFile(t, directory, "preview/communication/live.html", "<html>live</html>")
+	writeAgentFile(t, directory, "preview/communication/live.js", "console.log('live')")
 	writeAgentFile(t, directory, "preview/assets/logo.png", "logo-data")
 	writeAgentFile(t, directory, "large.png", "placeholder")
 	writeAgentSparseFile(t, filepath.Join(directory, "large.png"), maxAgentImageSize+1)
@@ -230,6 +232,22 @@ func TestAgentTaskFileAssetHandler(t *testing.T) {
 		escape := request(http.MethodGet, "/../../secret.txt", previewURL)
 		if escape.Code == http.StatusOK {
 			t.Fatalf("越界 Referer 资源不应成功: %d", escape.Code)
+		}
+		liveURL := "http://wails.localhost" + AgentTaskFilesURLPrefix + taskID + "/preview/communication/live.html"
+		live := request(http.MethodGet, "/communication/live.js", liveURL)
+		if live.Code != http.StatusOK || live.Body.String() != "console.log('live')" {
+			t.Fatalf("子目录 HTML 根路径资源响应 = %d %s", live.Code, live.Body.String())
+		}
+	})
+
+	t.Run("无 Referer 时按最近 HTML 文件向上查找根路径资源", func(t *testing.T) {
+		// 子目录页面需要先请求一次，才能让缺少 Referer 的根路径资源找到站点根目录。
+		liveURL := AgentTaskFilesURLPrefix + taskID + "/preview/communication/live.html"
+		if response := request(http.MethodGet, liveURL, ""); response.Code != http.StatusOK {
+			t.Fatalf("HTML 响应 = %d", response.Code)
+		}
+		if response := request(http.MethodGet, "/communication/live.js", ""); response.Code != http.StatusOK || response.Body.String() != "console.log('live')" {
+			t.Fatalf("无 Referer 子目录根路径资源响应 = %d %s", response.Code, response.Body.String())
 		}
 	})
 
@@ -344,6 +362,8 @@ func TestRemoteAgentFilePreviewAndDownload(t *testing.T) {
 	app, taskID, directory := prepareAgentFileTask(t)
 	writeAgentFile(t, directory, "preview/index.html", "<html>preview</html>")
 	writeAgentFile(t, directory, "preview/style.css", "body{}")
+	writeAgentFile(t, directory, "preview/communication/live.html", "<html>live</html>")
+	writeAgentFile(t, directory, "preview/communication/live.js", "console.log('live')")
 	writeAgentFile(t, directory, "image.png", "image-bytes")
 	writeAgentFile(t, directory, "report.txt", "download-body")
 	writeAgentSparseFile(t, filepath.Join(directory, "large.html"), maxAgentHTMLSize+1)
@@ -406,6 +426,16 @@ func TestRemoteAgentFilePreviewAndDownload(t *testing.T) {
 		!strings.Contains(downloadResponse.Header.Get("Content-Disposition"), "attachment") ||
 		!strings.Contains(downloadResponse.Header.Get("Content-Disposition"), "report.txt") {
 		t.Fatalf("远程下载响应 = %d %q headers=%#v", downloadResponse.StatusCode, downloadBody, downloadResponse.Header)
+	}
+
+	// 远程根路径资源按预览 HTML 所在目录向上查找站点根目录。
+	rootResponse, rootBody := getFile(RemoteAgentFilesPathPrefix+taskID+"/preview/communication/live.html?root=%2Fcommunication%2Flive.js", true)
+	if rootResponse.StatusCode != http.StatusOK || string(rootBody) != "console.log('live')" {
+		t.Fatalf("远程根路径资源响应 = %d %q", rootResponse.StatusCode, rootBody)
+	}
+	badRootResponse, badRootBody := getFile(RemoteAgentFilesPathPrefix+taskID+"/preview/communication/live.html?root=%2F..%2Fsecret.txt", true)
+	if badRootResponse.StatusCode != http.StatusBadRequest || strings.Contains(string(badRootBody), "console.log('live')") {
+		t.Fatalf("远程越界根路径资源响应 = %d %s", badRootResponse.StatusCode, badRootBody)
 	}
 
 	// 未登录请求被拒绝且不返回文件内容。

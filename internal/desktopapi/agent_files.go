@@ -335,31 +335,28 @@ func copyAgentFileUnique(source, destination string) (string, error) {
 	return "", fmt.Errorf("目标位置同名文件过多")
 }
 
-// agentPreviewEntry 记录最近打开的 HTML 预览目录，供缺少 Referer 的根路径资源查找。
+// agentPreviewEntry 记录最近打开的 HTML 预览文件，供缺少 Referer 的根路径资源查找。
 type agentPreviewEntry struct {
-	taskID      string
-	relativeDir string
+	taskID       string
+	relativePath string
 }
 
-// agentPreviewRegistry 保存最近打开的桌面 HTML 预览目录，按最近使用顺序查找资源。
+// agentPreviewRegistry 保存最近打开的桌面 HTML 预览文件，按最近使用顺序查找根路径资源。
 type agentPreviewRegistry struct {
 	mu      sync.Mutex
 	entries []agentPreviewEntry
 }
 
 func (registry *agentPreviewRegistry) remember(taskID, relativePath string) {
-	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(relativePath)))
-	if dir == "." {
-		dir = ""
-	}
-	if dir == ".." || strings.HasPrefix(dir, "../") {
+	cleaned, ok := sanitizePreviewRootPath(relativePath)
+	if !ok {
 		return
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	next := []agentPreviewEntry{{taskID: taskID, relativeDir: dir}}
+	next := []agentPreviewEntry{{taskID: taskID, relativePath: cleaned}}
 	for _, entry := range registry.entries {
-		if entry.taskID == taskID && entry.relativeDir == dir {
+		if entry.taskID == taskID && entry.relativePath == cleaned {
 			continue
 		}
 		next = append(next, entry)
@@ -370,27 +367,23 @@ func (registry *agentPreviewRegistry) remember(taskID, relativePath string) {
 	registry.entries = next
 }
 
-func (registry *agentPreviewRegistry) resolve(app *App, requestPath string) (string, string, bool) {
+func (registry *agentPreviewRegistry) resolve(app *App, rootPath string) (agentFileResolution, bool) {
 	if app == nil {
-		return "", "", false
+		return agentFileResolution{}, false
 	}
 	registry.mu.Lock()
 	entries := append([]agentPreviewEntry(nil), registry.entries...)
 	registry.mu.Unlock()
 	for _, entry := range entries {
-		relativePath, ok := previewRootResourcePath(entry.relativeDir, requestPath)
-		if !ok {
-			continue
-		}
-		if _, err := app.resolveAgentTaskRelativePath(entry.taskID, relativePath); err == nil {
-			return entry.taskID, relativePath, true
+		if resolved, err := app.resolvePreviewRootResource(entry.taskID, entry.relativePath, rootPath); err == nil {
+			return resolved, true
 		}
 	}
-	return "", "", false
+	return agentFileResolution{}, false
 }
 
-// previewRootResourcePath 把 HTML 根路径资源限制在当前预览目录内。
-func previewRootResourcePath(previewDir, requestPath string) (string, bool) {
+// sanitizePreviewRootPath 把 HTML 根路径资源转换为任务工作目录内的干净相对路径。
+func sanitizePreviewRootPath(requestPath string) (string, bool) {
 	raw := strings.TrimPrefix(requestPath, "/")
 	if raw == "" || strings.ContainsRune(raw, '\x00') {
 		return "", false
@@ -399,18 +392,49 @@ func previewRootResourcePath(previewDir, requestPath string) (string, bool) {
 	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", false
 	}
+	return filepath.ToSlash(cleaned), true
+}
+
+// resolvePreviewRootResource 从预览 HTML 所在目录逐级向上查找根路径资源，结果必须仍在任务工作目录内。
+func (app *App) resolvePreviewRootResource(taskID, previewRelativePath, rootPath string) (agentFileResolution, error) {
+	cleanedRoot, ok := sanitizePreviewRootPath(rootPath)
+	if !ok {
+		return agentFileResolution{}, &AgentFileError{Status: http.StatusBadRequest, Code: "invalid_path", Message: "文件路径不正确"}
+	}
+	preview, err := app.resolveAgentTaskRelativePath(taskID, previewRelativePath)
+	if err != nil {
+		return agentFileResolution{}, err
+	}
+	previewDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(preview.link.Path)))
 	if previewDir == "." {
 		previewDir = ""
 	}
-	if previewDir == "" {
-		return filepath.ToSlash(cleaned), true
+	candidate := cleanedRoot
+	if previewDir != "" {
+		candidate = filepath.ToSlash(filepath.Join(filepath.FromSlash(previewDir), filepath.FromSlash(cleanedRoot)))
 	}
-	joined := filepath.Clean(filepath.Join(filepath.FromSlash(previewDir), cleaned))
-	relative, err := filepath.Rel(filepath.FromSlash(previewDir), joined)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return "", false
+	for {
+		resolved, resolveErr := app.resolveAgentTaskRelativePath(taskID, candidate)
+		if resolveErr == nil {
+			return resolved, nil
+		}
+		var fileErr *AgentFileError
+		if !errors.As(resolveErr, &fileErr) || fileErr.Status != http.StatusNotFound {
+			return agentFileResolution{}, resolveErr
+		}
+		if previewDir == "" {
+			break
+		}
+		parent := filepath.ToSlash(filepath.Dir(filepath.FromSlash(previewDir)))
+		if parent == "." || parent == "" {
+			previewDir = ""
+			candidate = cleanedRoot
+		} else {
+			previewDir = parent
+			candidate = filepath.ToSlash(filepath.Join(filepath.FromSlash(previewDir), filepath.FromSlash(cleanedRoot)))
+		}
 	}
-	return filepath.ToSlash(joined), true
+	return agentFileResolution{}, &AgentFileError{Status: http.StatusNotFound, Code: "file_not_found", Message: "文件不存在"}
 }
 
 // NewAgentAssetHandler 组合桌面端任务文件资源路由和原聊天背景路由。
@@ -432,39 +456,54 @@ func NewAgentAssetHandler(app *App, dataDirectory string) http.Handler {
 			app.serveDesktopTaskFile(writer, request, taskID, relativePath)
 			return
 		}
-		// WebKit 对沙箱 iframe 的样式等根路径资源可能不带 Referer，此时按最近打开的预览目录映射并再次校验。
-		if (request.Method == http.MethodGet || request.Method == http.MethodHead) &&
+		// HTML 根路径资源（如 /communication/live.js）可能相对 HTML 所在目录的上级站点根目录，
+		// 优先按 Referer 中的当前预览文件查找，WebKit 不发送 Referer 时再按最近打开的预览文件查找。
+		if app != nil && (request.Method == http.MethodGet || request.Method == http.MethodHead) &&
 			!strings.HasPrefix(request.URL.Path, "/api/") &&
 			!strings.HasPrefix(request.URL.Path, "/agent-chat-background/") &&
 			request.URL.Path != "/" {
-			if taskID, relativePath, ok := previews.resolve(app, request.URL.Path); ok {
-				app.serveDesktopTaskFile(writer, request, taskID, relativePath)
-				return
+			refererHandled := false
+			if taskID, previewPath, ok := desktopPreviewReferer(request); ok {
+				refererHandled = true
+				if resolved, err := app.resolvePreviewRootResource(taskID, previewPath, request.URL.Path); err == nil {
+					serveAgentFileContent(writer, request, resolved, false, false)
+					return
+				}
+			}
+			if !refererHandled {
+				if resolved, ok := previews.resolve(app, request.URL.Path); ok {
+					serveAgentFileContent(writer, request, resolved, false, false)
+					return
+				}
 			}
 		}
 		background.ServeHTTP(writer, request)
 	})
 }
 
-// desktopTaskFileRequest 判断请求是否指向任务文件，或带预览 Referer 的根路径资源。
+// desktopTaskFileRequest 解析 /agent-task-files/<taskId>/<relative-path> 任务文件请求。
 func desktopTaskFileRequest(request *http.Request) (taskID, relativePath string, ok bool) {
-	if strings.HasPrefix(request.URL.Path, AgentTaskFilesURLPrefix) {
-		rest := strings.TrimPrefix(request.URL.Path, AgentTaskFilesURLPrefix)
-		parts := strings.SplitN(rest, "/", 2)
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-			return "", "", false
-		}
-		decodedTask, err := url.PathUnescape(parts[0])
-		if err != nil {
-			return "", "", false
-		}
-		decodedPath, err := url.PathUnescape(parts[1])
-		if err != nil {
-			return "", "", false
-		}
-		return decodedTask, decodedPath, true
+	if !strings.HasPrefix(request.URL.Path, AgentTaskFilesURLPrefix) {
+		return "", "", false
 	}
-	// HTML 中的根路径资源（如 /preview.css）由 Referer 映射到当前预览目录。
+	rest := strings.TrimPrefix(request.URL.Path, AgentTaskFilesURLPrefix)
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return "", "", false
+	}
+	decodedTask, err := url.PathUnescape(parts[0])
+	if err != nil {
+		return "", "", false
+	}
+	decodedPath, err := url.PathUnescape(parts[1])
+	if err != nil {
+		return "", "", false
+	}
+	return decodedTask, decodedPath, true
+}
+
+// desktopPreviewReferer 从 Referer 中解析当前预览的任务和 HTML 文件路径。
+func desktopPreviewReferer(request *http.Request) (taskID, previewPath string, ok bool) {
 	referer := strings.TrimSpace(request.Header.Get("Referer"))
 	if referer == "" {
 		return "", "", false
@@ -482,16 +521,11 @@ func desktopTaskFileRequest(request *http.Request) (taskID, relativePath string,
 	if err != nil {
 		return "", "", false
 	}
-	previewPath, err := url.PathUnescape(parts[1])
+	previewValue, err := url.PathUnescape(parts[1])
 	if err != nil {
 		return "", "", false
 	}
-	previewDir := filepath.Dir(filepath.FromSlash(previewPath))
-	joined, ok := previewRootResourcePath(previewDir, request.URL.Path)
-	if !ok {
-		return "", "", false
-	}
-	return taskValue, joined, true
+	return taskValue, previewValue, true
 }
 
 func (app *App) serveDesktopTaskFile(writer http.ResponseWriter, request *http.Request, taskID, relativePath string) {
@@ -529,7 +563,15 @@ func (app *App) serveRemoteAgentFile(writer http.ResponseWriter, request *http.R
 	if err != nil {
 		return remote.NewError(http.StatusBadRequest, "invalid_path", "文件路径不正确")
 	}
-	resolved, resolveErr := app.resolveAgentTaskRelativePath(taskID, relativePath)
+	var resolved agentFileResolution
+	var resolveErr error
+	query := request.URL.Query()
+	if query.Has("root") {
+		// root 查询参数用于页面中的绝对根路径资源，相对预览 HTML 文件所在目录向上查找站点根目录。
+		resolved, resolveErr = app.resolvePreviewRootResource(taskID, relativePath, query.Get("root"))
+	} else {
+		resolved, resolveErr = app.resolveAgentTaskRelativePath(taskID, relativePath)
+	}
 	if resolveErr != nil {
 		return remoteAgentFileError(resolveErr)
 	}

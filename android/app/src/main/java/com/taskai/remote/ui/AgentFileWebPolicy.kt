@@ -46,10 +46,18 @@ object AgentFileWebPolicy {
             return request.toString()
         }
         if (path.startsWith(API_PREFIX)) return null
-        val relative = path.trimStart('/')
-        val mappedPath = directory + relative
-        if (!mappedPath.startsWith(directory)) return null
-        return preview.newBuilder().encodedPath(mappedPath).encodedQuery(request.encodedQuery).build().toString()
+        // 根路径资源交给桌面端根据预览 HTML 所在目录向上查找站点根目录，避免子目录页面找不到上级静态资源。
+        val builder = preview.newBuilder()
+            .encodedPath(preview.encodedPath)
+            .query(null)
+            .addQueryParameter("root", path)
+        for (name in request.queryParameterNames) {
+            if (name == "root") continue
+            for (value in request.queryParameterValues(name)) {
+                builder.addQueryParameter(name, value)
+            }
+        }
+        return builder.build().toString()
     }
 
     /** 主页面导航只允许停留在当前预览地址。 */

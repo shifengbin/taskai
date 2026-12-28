@@ -3,6 +3,7 @@ package com.taskai.remote.state
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import com.taskai.remote.model.SessionCatalogEntry
 import org.junit.Test
 
 class AgentOpenSessionsTest {
@@ -50,5 +51,15 @@ class AgentOpenSessionsTest {
         assertTrue(matchesOpenAgentPage(page, "t1", "old-id", null, "claude"))
         assertFalse(matchesOpenAgentPage(page, "t1", "new-id", "ref-2", "claude"))
         assertFalse(matchesOpenAgentPage(page, "t2", "old-id", "ref-1", "claude"))
+    }
+
+    @Test
+    fun lostOwnershipIdsOnlyContainSessionsPresentInCatalogAsNotOwned() {
+        val catalog = listOf(
+            SessionCatalogEntry(kind = "agent", taskId = "t1", sessionId = "s1", owned = false),
+            SessionCatalogEntry(kind = "agent", taskId = "t1", sessionId = "s2", owned = true),
+            SessionCatalogEntry(kind = "terminal", taskId = "t1", sessionId = "s3", owned = false),
+        )
+        assertEquals(setOf("s1"), lostOwnershipAgentSessionIds(setOf("s1", "s2", "s3", "s4"), catalog))
     }
 }

@@ -6,6 +6,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
 class AgentFileWebPolicyTest {
     private val baseUrl = "https://example.com"
@@ -13,10 +14,12 @@ class AgentFileWebPolicyTest {
 
     @Test
     fun mapsRootAndRelativeResourcesToPreviewDirectory() {
-        assertEquals(
-            "https://example.com/api/v1/agent-files/task-1/sub/preview.css",
-            AgentFileWebPolicy.mapResourceRequest(previewUrl, "https://example.com/preview.css", baseUrl),
-        )
+        val rootMapped = AgentFileWebPolicy.mapResourceRequest(previewUrl, "https://example.com/communication/live.js?v=1", baseUrl)
+        val rootUrl = rootMapped?.toHttpUrl()
+        assertNotNull(rootUrl)
+        assertEquals("/api/v1/agent-files/task-1/sub/demo.html", rootUrl!!.encodedPath)
+        assertEquals("/communication/live.js", rootUrl.queryParameter("root"))
+        assertEquals("1", rootUrl.queryParameter("v"))
         assertEquals(
             "https://example.com/api/v1/agent-files/task-1/sub/app.js?v=1",
             AgentFileWebPolicy.mapResourceRequest(previewUrl, "https://example.com/api/v1/agent-files/task-1/sub/app.js?v=1", baseUrl),
