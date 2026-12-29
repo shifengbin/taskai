@@ -46,6 +46,8 @@ type HistoryItem struct {
 	Additions  *int   `json:"additions,omitempty"`
 	Deletions  *int   `json:"deletions,omitempty"`
 	Diff       string `json:"diff,omitempty"`
+	// Timestamp 是该条目在原生日志中的时间戳，单位为 Unix 毫秒；缺失时为 0。
+	Timestamp int64 `json:"timestamp,omitempty"`
 	// Compaction 是历史记录中的上下文压缩条目信息。
 	Compaction *CompactionEventData `json:"compaction,omitempty"`
 }
@@ -79,6 +81,7 @@ type historySource struct {
 type historyCacheEntry struct {
 	signature string
 	items     []HistoryItem
+	turns     []*rawTimelineTurn
 	plan      *PlanState
 }
 
@@ -132,7 +135,7 @@ func ReadExternalHistory(directory, agentKind, sessionRef, cursor string) (Histo
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	items, plan, err := cachedHistoryItems(source)
+	items, _, plan, err := cachedHistoryItems(source)
 	if err != nil {
 		return HistoryPage{}, err
 	}
@@ -180,41 +183,60 @@ func ReleaseAgentHistory(agentKind, sessionRef string) {
 	historyCacheState.Unlock()
 }
 
-func cachedHistoryItems(source historySource) ([]HistoryItem, *PlanState, error) {
+var historyParseFlight flightGroup
+
+func cachedHistoryItems(source historySource) ([]HistoryItem, []*rawTimelineTurn, *PlanState, error) {
 	key := source.agent + "\x00" + source.sessionRef
 	historyCacheState.Lock()
 	if entry, found := historyCacheState.entries[key]; found && entry.signature == source.signature {
 		items := entry.items
+		turns := entry.turns
 		plan := entry.plan
 		historyCacheState.Unlock()
-		return items, plan, nil
+		return items, turns, plan, nil
 	}
 	historyCacheState.Unlock()
 
-	var items []HistoryItem
-	var plan *PlanState
-	var err error
-	if source.agent == AgentClaude {
-		items, plan, err = parseClaudeHistory(source.files[0])
-	} else {
-		items, plan, err = parseCodexHistory(source)
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-
-	historyCacheState.Lock()
-	if _, found := historyCacheState.entries[key]; !found {
-		if len(historyCacheState.order) >= historyCacheLimit {
-			oldest := historyCacheState.order[0]
-			historyCacheState.order = historyCacheState.order[1:]
-			delete(historyCacheState.entries, oldest)
+	value, err := historyParseFlight.Do(key+"\x00"+source.signature, func() (any, error) {
+		historyCacheState.Lock()
+		if entry, found := historyCacheState.entries[key]; found && entry.signature == source.signature {
+			historyCacheState.Unlock()
+			return entry, nil
 		}
-		historyCacheState.order = append(historyCacheState.order, key)
+		historyCacheState.Unlock()
+
+		var items []HistoryItem
+		var plan *PlanState
+		var parseErr error
+		if source.agent == AgentClaude {
+			items, plan, parseErr = parseClaudeHistory(source.files[0])
+		} else {
+			items, plan, parseErr = parseCodexHistory(source)
+		}
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		turns := buildRawTurnFromHistoryItems(items)
+		entry := historyCacheEntry{signature: source.signature, items: items, turns: turns, plan: plan}
+
+		historyCacheState.Lock()
+		if _, found := historyCacheState.entries[key]; !found {
+			if len(historyCacheState.order) >= historyCacheLimit {
+				oldest := historyCacheState.order[0]
+				historyCacheState.order = historyCacheState.order[1:]
+				delete(historyCacheState.entries, oldest)
+			}
+			historyCacheState.order = append(historyCacheState.order, key)
+		}
+		historyCacheState.entries[key] = entry
+		historyCacheState.Unlock()
+		return entry, nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	historyCacheState.entries[key] = historyCacheEntry{signature: source.signature, items: items, plan: plan}
-	historyCacheState.Unlock()
-	return items, plan, nil
+	entry := value.(historyCacheEntry)
+	return entry.items, entry.turns, entry.plan, nil
 }
 
 func historyPage(items []HistoryItem, cursor string) (HistoryPage, error) {

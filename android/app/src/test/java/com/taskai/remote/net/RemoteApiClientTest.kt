@@ -1,6 +1,8 @@
 package com.taskai.remote.net
 
 import com.taskai.remote.model.AgentReviewTarget
+import com.taskai.remote.model.AgentTimelineTarget
+import com.taskai.remote.model.AgentTimelineWatch
 import com.taskai.remote.model.AppJson
 import com.taskai.remote.model.LoginResult
 import com.taskai.remote.model.TaskRecord
@@ -287,6 +289,103 @@ class RemoteApiClientTest {
         assertEquals("https://taskai.example.com:8443", withPort.originHeader())
         val defaultHttpsPort = RemoteApiClient({ "https://taskai.example.com:443" }, MemorySessionCookieStorage())
         assertEquals("https://taskai.example.com", defaultHttpsPort.originHeader())
+    }
+
+    @Test
+    fun agentTimelineAndCapabilityRpcWrappersSendExpectedArgs() = withServer { server, baseUrl ->
+        fun ok(result: String) = MockResponse().setResponseCode(200).setBody("""{"result":$result}""")
+        server.enqueue(ok("""{"agents":[{"id":"claude","displayName":"Claude","color":"cobalt","permissionModes":[{"value":"bypass","label":"跳过权限","default":true}],"capabilities":{"rewindFiles":true,"messageEdit":true}}]}"""))
+        server.enqueue(ok("""{"view":"compact","turns":[{"id":"t1","status":"completed","entries":[{"id":"u1","kind":"user","text":"你好"}]}],"nextCursor":"c1","hasMore":true,"seq":12}"""))
+        server.enqueue(ok("""{"turnId":"t1","steps":[{"id":"s1","kind":"reasoning"}],"nextCursor":"10","hasMore":true}"""))
+        server.enqueue(ok("""{"detail":{"stepId":"s1","turnId":"t1","kind":"tool","output":"part"},"nextCursor":"output:10","hasMore":true,"truncated":true,"seq":13}"""))
+        server.enqueue(ok("""{"turnId":"t1","files":[{"path":"/a","additions":2,"deletions":1}],"summary":{"fileCount":1,"additions":2,"deletions":1},"seq":13}"""))
+        server.enqueue(ok("null"))
+        server.enqueue(ok("""{"view":"detailed","turns":[],"seq":14}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(404)
+                .setBody("""{"error":{"code":"detail_expired","message":"详情已失效，请刷新时间线"}}"""),
+        )
+
+        val api = RemoteApiClient({ baseUrl }, MemorySessionCookieStorage("taskai_remote_session=token-1"))
+        val target = AgentTimelineTarget(taskId = "t1", sessionId = "s1")
+        runBlocking {
+            val catalog = api.getAgentCatalog()
+            assertEquals("Claude", catalog.agents.single().displayName)
+            assertTrue(catalog.agents.single().capabilities.rewindFiles)
+            assertTrue(catalog.agents.single().permissionModes.single().default)
+
+            val timeline = api.getAgentTimeline(target, "compact", "cursor-1")
+            assertEquals("compact", timeline.view)
+            assertEquals("你好", timeline.turns.single().entries.single().text)
+            assertEquals("c1", timeline.nextCursor)
+            assertEquals(12L, timeline.seq)
+
+            val steps = api.getAgentTurnSteps(target, "t1", "10")
+            assertEquals("s1", steps.steps.single().id)
+            assertTrue(steps.hasMore)
+
+            val detail = api.getAgentStepDetail(target, "s1", "output:10")
+            assertEquals("part", detail.detail.output)
+            assertEquals("output:10", detail.nextCursor)
+            assertTrue(detail.truncated)
+
+            val files = api.getAgentTurnFileChanges(target, "t1")
+            assertEquals("/a", files.files.single().path)
+            assertEquals(2, files.summary.additions)
+
+            api.setAgentDetailWatch("t1", "s1", AgentTimelineWatch(turnIds = listOf("t1"), stepIds = listOf("s1"), fileChangeTurnIds = listOf("t1")))
+            val truncated = api.truncateAgentChat("t1", "s1", "u1")
+            assertEquals("detailed", truncated.view)
+            assertEquals(14L, truncated.seq)
+
+            try {
+                api.getAgentStepDetail(target, "gone")
+                fail("expected RemoteException")
+            } catch (error: RemoteException) {
+                assertEquals(404, error.status)
+                assertEquals("detail_expired", error.code)
+                assertEquals("详情已失效，请刷新时间线", error.message)
+            }
+        }
+
+        fun nextArgs(): Pair<String, JsonArray> {
+            val request = server.takeRequest()
+            val body = AppJson.parseToJsonElement(request.body.readUtf8()) as JsonObject
+            return request.path.orEmpty().substringAfterLast('/') to (body["args"] as JsonArray)
+        }
+        var request = nextArgs()
+        assertEquals("GetAgentCatalog", request.first)
+        assertTrue(request.second.isEmpty())
+        request = nextArgs()
+        assertEquals("GetAgentTimeline", request.first)
+        val targetArg = request.second[0] as JsonObject
+        assertEquals("t1", targetArg["taskId"]!!.jsonPrimitive.content)
+        assertEquals("s1", targetArg["sessionId"]!!.jsonPrimitive.content)
+        assertEquals("compact", request.second[1].jsonPrimitive.content)
+        assertEquals("cursor-1", request.second[2].jsonPrimitive.content)
+        assertEquals("0", request.second[3].jsonPrimitive.content)
+        request = nextArgs()
+        assertEquals("GetAgentTurnSteps", request.first)
+        assertEquals("t1", request.second[1].jsonPrimitive.content)
+        assertEquals("10", request.second[2].jsonPrimitive.content)
+        request = nextArgs()
+        assertEquals("GetAgentStepDetail", request.first)
+        assertEquals("s1", request.second[1].jsonPrimitive.content)
+        assertEquals("output:10", request.second[2].jsonPrimitive.content)
+        request = nextArgs()
+        assertEquals("GetAgentTurnFileChanges", request.first)
+        assertEquals("t1", request.second[1].jsonPrimitive.content)
+        request = nextArgs()
+        assertEquals("SetAgentDetailWatch", request.first)
+        assertEquals("t1", request.second[0].jsonPrimitive.content)
+        assertEquals("s1", request.second[1].jsonPrimitive.content)
+        val watch = request.second[2] as JsonObject
+        assertEquals("t1", (watch["turnIds"] as JsonArray).single().jsonPrimitive.content)
+        assertEquals("s1", (watch["stepIds"] as JsonArray).single().jsonPrimitive.content)
+        assertEquals("t1", (watch["fileChangeTurnIds"] as JsonArray).single().jsonPrimitive.content)
+        request = nextArgs()
+        assertEquals("TruncateAgentChat", request.first)
+        assertEquals(listOf("t1", "s1", "u1"), request.second.map { it.jsonPrimitive.content })
     }
 
     @Test

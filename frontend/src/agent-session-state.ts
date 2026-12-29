@@ -90,7 +90,7 @@ function isOpenAgentSession(value: unknown): value is OpenAgentSession {
   }
   const session = value as Partial<OpenAgentSession>
   return typeof session.taskId === 'string' && session.taskId !== ''
-    && (session.agent === 'claude' || session.agent === 'codex')
+    && typeof session.agent === 'string' && session.agent !== ''
     && typeof session.sessionRef === 'string' && session.sessionRef !== ''
     && (session.command === undefined || typeof session.command === 'string')
     && (session.title === undefined || typeof session.title === 'string')
@@ -103,7 +103,7 @@ function isSessionSelection(value: unknown): value is AgentSessionSelection {
   }
   const selection = value as Partial<AgentSessionSelection>
   return typeof selection.taskId === 'string' && selection.taskId !== ''
-    && (selection.agent === 'claude' || selection.agent === 'codex')
+    && typeof selection.agent === 'string' && selection.agent !== ''
     && typeof selection.sessionRef === 'string' && selection.sessionRef !== ''
 }
 

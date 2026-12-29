@@ -2,10 +2,17 @@ package com.taskai.remote.net
 
 import com.taskai.remote.CredentialStorage
 import com.taskai.remote.SecretCipher
+import com.taskai.remote.model.AgentCatalog
+import com.taskai.remote.model.AgentDetailPage
+import com.taskai.remote.model.AgentFileChangesPage
 import com.taskai.remote.model.AgentFileLink
 import com.taskai.remote.model.AgentMCPServer
 import com.taskai.remote.model.AgentReviewTarget
 import com.taskai.remote.model.AgentRewindFilesResult
+import com.taskai.remote.model.AgentStepListPage
+import com.taskai.remote.model.AgentTimelinePage
+import com.taskai.remote.model.AgentTimelineTarget
+import com.taskai.remote.model.AgentTimelineWatch
 import com.taskai.remote.model.AppJson
 import com.taskai.remote.model.LoginResult
 import kotlinx.coroutines.Dispatchers
@@ -228,6 +235,72 @@ class RemoteApiClient(
     suspend fun callUnit(method: String, vararg args: JsonElement) {
         callRaw(method, JsonArray(args.toList()))
     }
+
+    /** 获取后端代理能力目录，用于动态渲染入口、显示信息和可用操作。 */
+    suspend fun getAgentCatalog(): AgentCatalog = call("GetAgentCatalog")
+
+    /** 读取统一时间线页；view 为 compact 或 detailed。 */
+    suspend fun getAgentTimeline(
+        target: AgentTimelineTarget,
+        view: String,
+        cursor: String = "",
+        limit: Int = 0,
+    ): AgentTimelinePage = call(
+        "GetAgentTimeline",
+        AppJson.encodeToJsonElement(AgentTimelineTarget.serializer(), target),
+        JsonPrimitive(view),
+        JsonPrimitive(cursor),
+        JsonPrimitive(limit),
+    )
+
+    /** 按需读取某轮次的步骤轻量列表。 */
+    suspend fun getAgentTurnSteps(
+        target: AgentTimelineTarget,
+        turnId: String,
+        cursor: String = "",
+        limit: Int = 0,
+    ): AgentStepListPage = call(
+        "GetAgentTurnSteps",
+        AppJson.encodeToJsonElement(AgentTimelineTarget.serializer(), target),
+        JsonPrimitive(turnId),
+        JsonPrimitive(cursor),
+        JsonPrimitive(limit),
+    )
+
+    /** 按需读取单个步骤详情；截断时 nextCursor 原样回传继续加载。 */
+    suspend fun getAgentStepDetail(
+        target: AgentTimelineTarget,
+        stepId: String,
+        cursor: String = "",
+        limit: Int = 0,
+    ): AgentDetailPage = call(
+        "GetAgentStepDetail",
+        AppJson.encodeToJsonElement(AgentTimelineTarget.serializer(), target),
+        JsonPrimitive(stepId),
+        JsonPrimitive(cursor),
+        JsonPrimitive(limit),
+    )
+
+    /** 读取某轮次按路径合并后的文件更改列表。 */
+    suspend fun getAgentTurnFileChanges(target: AgentTimelineTarget, turnId: String): AgentFileChangesPage = call(
+        "GetAgentTurnFileChanges",
+        AppJson.encodeToJsonElement(AgentTimelineTarget.serializer(), target),
+        JsonPrimitive(turnId),
+    )
+
+    /** 登记当前展开查看的轮次、步骤和文件更改订阅。 */
+    suspend fun setAgentDetailWatch(taskId: String, sessionId: String, watch: AgentTimelineWatch) {
+        callVoid(
+            "SetAgentDetailWatch",
+            JsonPrimitive(taskId),
+            JsonPrimitive(sessionId),
+            AppJson.encodeToJsonElement(AgentTimelineWatch.serializer(), watch),
+        )
+    }
+
+    /** 截断消息并返回刷新后的时间线页。 */
+    suspend fun truncateAgentChat(taskId: String, sessionId: String, messageId: String): AgentTimelinePage =
+        call("TruncateAgentChat", JsonPrimitive(taskId), JsonPrimitive(sessionId), JsonPrimitive(messageId))
 
     /** 切换代理会话权限模式，模式合法性由服务端按代理类型校验。 */
     suspend fun setAgentPermissionMode(taskId: String, sessionId: String, mode: String) {

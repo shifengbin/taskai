@@ -90,11 +90,19 @@ export function FinishTask(arg1:string):Promise<task.Task>;
 
 export function ForkAgentChat(arg1:string,arg2:string):Promise<agent.SessionInfo>;
 
+export function GetAgentCatalog():Promise<agent.AgentCatalog>;
+
 export function GetAgentChatBackgroundBaseURL():Promise<string>;
 
 export function GetAgentSession(arg1:string,arg2:string):Promise<agent.SessionInfo>;
 
-export function GetAgentSessionSnapshot(arg1:string,arg2:string):Promise<agent.SessionSnapshot>;
+export function GetAgentStepDetail(arg1:agent.TimelineTarget,arg2:string,arg3:string,arg4:number):Promise<agent.TimelineDetailPage>;
+
+export function GetAgentTimeline(arg1:agent.TimelineTarget,arg2:string,arg3:string,arg4:number):Promise<agent.TimelinePage>;
+
+export function GetAgentTurnFileChanges(arg1:agent.TimelineTarget,arg2:string):Promise<agent.TimelineFileChangesPage>;
+
+export function GetAgentTurnSteps(arg1:agent.TimelineTarget,arg2:string,arg3:string,arg4:number):Promise<agent.TimelineStepListPage>;
 
 export function GetGitLabImportDefaults():Promise<gitlab.ConnectionDefaults>;
 
@@ -155,8 +163,6 @@ export function PlanAgentTruncate(arg1:string,arg2:string,arg3:string):Promise<a
 export function PrepareQuit():Promise<void>;
 
 export function PublishTaskGitRepository(arg1:string,arg2:string):Promise<repositorygit.Repository>;
-
-export function ReadAgentSessionHistory(arg1:string,arg2:string,arg3:string,arg4:string):Promise<agent.HistoryPage>;
 
 export function RefreshAgentChatMCP(arg1:string,arg2:string):Promise<Array<agent.MCPServerStatus>>;
 
@@ -230,6 +236,8 @@ export function SendAgentMessage(arg1:string,arg2:string,arg3:Array<agent.InputP
 
 export function SetAgentChatGoal(arg1:string,arg2:string,arg3:string):Promise<void>;
 
+export function SetAgentDetailWatch(arg1:string,arg2:string,arg3:agent.TimelineWatch):Promise<void>;
+
 export function SetAgentEffort(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function SetAgentModel(arg1:string,arg2:string,arg3:string):Promise<void>;
@@ -260,7 +268,7 @@ export function TestRemoteAccessOrigin(arg1:string):Promise<void>;
 
 export function TransferSessionOwnership(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
-export function TruncateAgentChat(arg1:string,arg2:string,arg3:string):Promise<agent.HistoryPage>;
+export function TruncateAgentChat(arg1:string,arg2:string,arg3:string):Promise<agent.TimelinePage>;
 
 export function UpdateTask(arg1:string,arg2:string,arg3:string,arg4:string):Promise<task.Task>;
 

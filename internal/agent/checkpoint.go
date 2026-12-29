@@ -48,9 +48,13 @@ func (session *Session) resolveClaudeCheckpointIDLocked(messageID string) (strin
 // RewindFiles 还原 Claude 会话文件到目标用户消息之前的状态。
 func (session *Session) RewindFiles(messageID string) (RewindFilesResult, error) {
 	session.mu.Lock()
-	if session.Agent != AgentClaude {
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.RewindFiles }) {
+		legacy := ""
+		if session.Agent == AgentClaude || session.Agent == AgentCodex {
+			legacy = "只有 Claude 会话支持还原文件改动"
+		}
 		session.mu.Unlock()
-		return RewindFilesResult{}, errors.New("只有 Claude 会话支持还原文件改动")
+		return RewindFilesResult{}, agentUnsupportedError(session.Agent, "还原文件改动", legacy)
 	}
 	if session.closed || session.state == StateExited {
 		session.mu.Unlock()

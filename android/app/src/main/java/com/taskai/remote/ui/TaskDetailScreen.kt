@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,8 +50,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.taskai.remote.model.AgentDescriptor
 import com.taskai.remote.model.GitRepositoryRecord
 import com.taskai.remote.model.SettingsRecord
+import com.taskai.remote.model.agentColorToken
+import com.taskai.remote.model.agentDisplayName
 import com.taskai.remote.model.TaskExtraInfo
 import com.taskai.remote.model.TaskRecord
 import com.taskai.remote.state.AgentSessionRecord
@@ -125,6 +129,7 @@ fun TaskDetailScreen(
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val terminals by viewModel.terminals.collectAsStateWithLifecycle()
     val agents by viewModel.agentSessions.collectAsStateWithLifecycle()
+    val agentCatalog by viewModel.agentCatalog.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val task = tasks.firstOrNull { it.id == taskId }
     val scope = rememberCoroutineScope()
@@ -141,6 +146,10 @@ fun TaskDetailScreen(
     val gitCommitMessages = remember { mutableStateMapOf<String, String>() }
     val gitBusyPaths = remember { mutableStateMapOf<String, Boolean>() }
     val gitErrors = remember { mutableStateMapOf<String, String>() }
+
+    LaunchedEffect(agentCatalog) {
+        if (agentCatalog == null) viewModel.loadAgentCatalog(silent = true)
+    }
 
     LaunchedEffect(taskId) {
         viewModel.rememberLastTaskPage(taskId)
@@ -279,6 +288,7 @@ fun TaskDetailScreen(
                     settings = settings,
                     terminals = terminals.filter { it.taskId == task.id },
                     agents = agents.filter { it.taskId == task.id },
+                    agentDescriptors = agentCatalog?.agents.orEmpty().sortedBy { it.autoMenuOrder },
                     palette = palette,
                     onCopyLifecycleInput = {
                         scope.launch {
@@ -572,6 +582,7 @@ private fun ProjectTabContent(
     settings: SettingsRecord?,
     terminals: List<TerminalRecord>,
     agents: List<AgentSessionRecord>,
+    agentDescriptors: List<AgentDescriptor>,
     palette: DetailPalette,
     onCopyLifecycleInput: () -> Unit,
     onCreateTerminal: () -> Unit,
@@ -582,10 +593,17 @@ private fun ProjectTabContent(
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         DetailSection(title = "终端与代理会话", palette = palette) {
             DetailCard(palette) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DetailSessionAction("新建终端", palette, Modifier.weight(1f), onCreateTerminal)
-                    DetailSessionAction("Claude", palette, Modifier.weight(1f)) { onStartAgent("claude") }
-                    DetailSessionAction("Codex", palette, Modifier.weight(1f)) { onStartAgent("codex") }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    DetailSessionAction("新建终端", palette, Modifier, onCreateTerminal)
+                    agentDescriptors.forEach { descriptor ->
+                        val label = descriptor.displayName.ifBlank { descriptor.id }
+                        if (label.isNotBlank()) {
+                            DetailSessionAction(label, palette, Modifier) { onStartAgent(descriptor.id) }
+                        }
+                    }
                 }
                 if (terminals.isEmpty() && agents.isEmpty()) {
                     Text(
@@ -650,9 +668,15 @@ private fun ProjectTabContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val agentColor = when (agentColorToken(session.info.agent)) {
+                                "cobalt" -> palette.cobalt
+                                "violet" -> palette.violet
+                                "amber" -> palette.amber
+                                else -> palette.muted
+                            }
                             Text(
-                                "${if (session.info.agent == "codex") "Codex" else "Claude"} · ${detailAgentStatusLabel(session.status)}",
-                                color = palette.muted,
+                                "${agentDisplayName(session.info.agent)} · ${detailAgentStatusLabel(session.status)}",
+                                color = agentColor,
                                 fontSize = 11.sp,
                             )
                         }

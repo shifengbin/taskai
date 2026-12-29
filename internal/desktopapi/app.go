@@ -244,8 +244,14 @@ func NewApp(dataDirectory string, options Options) *App {
 		},
 	})
 	app.terminals = terminal.NewManager(terminal.NewBackend(), app.publishTerminalEvent)
-	app.agents = agent.NewManager(app.publishAgentEvent)
+	syncAgentMenuDefinitions()
+	app.agents = agent.NewManager(nil)
+	app.agents.SetTimelinePublisher(app.publishAgentEvent)
 	app.agents.SetEnvironmentProvider(app.privilegeProcessEnvironment)
+	app.agents.SetTaskDirectoryResolver(func(taskID string) (string, error) {
+		_, directory, _, err := app.taskOperationContext(taskID)
+		return directory, err
+	})
 	app.tasks = lifecycle.New(repository, applicationTaskCloser{agents: app.agents, terminals: app.terminals}, time.Now)
 	app.lifecycleCommandRunner = lifecycle.NewCommandChainRunner(lifecycle.NewShellCommandExecutor())
 	app.repositoryGitService = repositorygit.NewService()
@@ -1407,11 +1413,6 @@ func (app *App) ListAgentSessionHistory(taskID string) ([]agent.ExternalSessionS
 	return agent.ListExternalSessions(directory)
 }
 
-// ReadAgentSessionHistory 读取一个原生会话的历史分页。
-func (app *App) ReadAgentSessionHistory(taskID, agentKind, sessionRef, cursor string) (agent.HistoryPage, error) {
-	return app.readAgentSessionHistoryAs(localClientID, taskID, agentKind, sessionRef, cursor)
-}
-
 // CheckAgentAttachmentPaths 检查粘贴路径是普通文件、文件夹还是不存在。
 func (app *App) CheckAgentAttachmentPaths(paths []string) ([]agent.AttachmentPathCheck, error) {
 	return agent.CheckAttachmentPaths(paths), nil
@@ -1464,8 +1465,8 @@ func (app *App) PlanAgentTruncate(taskID, sessionID, messageID string) (agent.Tr
 	return app.planAgentTruncateAs(localClientID, taskID, sessionID, messageID)
 }
 
-// TruncateAgentChat 截断指定用户消息及之后的内容，并返回截断后的最新历史页。
-func (app *App) TruncateAgentChat(taskID, sessionID, messageID string) (agent.HistoryPage, error) {
+// TruncateAgentChat 截断指定用户消息及之后的内容，并返回截断后的最新时间线页。
+func (app *App) TruncateAgentChat(taskID, sessionID, messageID string) (agent.TimelinePage, error) {
 	return app.truncateAgentChatAs(localClientID, taskID, sessionID, messageID)
 }
 

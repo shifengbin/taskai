@@ -422,6 +422,17 @@ func parseCodexHistory(source historySource) ([]HistoryItem, *PlanState, error) 
 			if capOrdinal > 0 && entry.Ordinal >= capOrdinal {
 				return nil
 			}
+			itemStart := len(items)
+			defer func() {
+				if timestamp := parseHistoryTime(firstNonEmpty(entry.Timestamp, entry.Payload.Timestamp)); !timestamp.IsZero() {
+					millis := timestamp.UnixMilli()
+					for index := itemStart; index < len(items); index++ {
+						if items[index].Timestamp == 0 {
+							items[index].Timestamp = millis
+						}
+					}
+				}
+			}()
 			if entry.Type == "event_msg" {
 				mapCodexCompletedUserItem(&items, &pendingUsers, entry.Payload)
 				appendCodexCompletedEventItem(&items, seenMessages, entry.Payload, &messageCount)

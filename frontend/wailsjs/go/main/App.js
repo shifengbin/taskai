@@ -154,6 +154,10 @@ export function ForkAgentChat(arg1, arg2) {
   return window['go']['main']['App']['ForkAgentChat'](arg1, arg2);
 }
 
+export function GetAgentCatalog() {
+  return window['go']['main']['App']['GetAgentCatalog']();
+}
+
 export function GetAgentChatBackgroundBaseURL() {
   return window['go']['main']['App']['GetAgentChatBackgroundBaseURL']();
 }
@@ -162,8 +166,20 @@ export function GetAgentSession(arg1, arg2) {
   return window['go']['main']['App']['GetAgentSession'](arg1, arg2);
 }
 
-export function GetAgentSessionSnapshot(arg1, arg2) {
-  return window['go']['main']['App']['GetAgentSessionSnapshot'](arg1, arg2);
+export function GetAgentStepDetail(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GetAgentStepDetail'](arg1, arg2, arg3, arg4);
+}
+
+export function GetAgentTimeline(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GetAgentTimeline'](arg1, arg2, arg3, arg4);
+}
+
+export function GetAgentTurnFileChanges(arg1, arg2) {
+  return window['go']['main']['App']['GetAgentTurnFileChanges'](arg1, arg2);
+}
+
+export function GetAgentTurnSteps(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['GetAgentTurnSteps'](arg1, arg2, arg3, arg4);
 }
 
 export function GetGitLabImportDefaults() {
@@ -284,10 +300,6 @@ export function PrepareQuit() {
 
 export function PublishTaskGitRepository(arg1, arg2) {
   return window['go']['main']['App']['PublishTaskGitRepository'](arg1, arg2);
-}
-
-export function ReadAgentSessionHistory(arg1, arg2, arg3, arg4) {
-  return window['go']['main']['App']['ReadAgentSessionHistory'](arg1, arg2, arg3, arg4);
 }
 
 export function RefreshAgentChatMCP(arg1, arg2) {
@@ -432,6 +444,10 @@ export function SendAgentMessage(arg1, arg2, arg3) {
 
 export function SetAgentChatGoal(arg1, arg2, arg3) {
   return window['go']['main']['App']['SetAgentChatGoal'](arg1, arg2, arg3);
+}
+
+export function SetAgentDetailWatch(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SetAgentDetailWatch'](arg1, arg2, arg3);
 }
 
 export function SetAgentEffort(arg1, arg2, arg3) {

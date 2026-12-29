@@ -282,6 +282,16 @@
   justify-content: center;
 }
 
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-content--summary {
+  min-height: 32px;
+  gap: 12px;
+  padding: 2px 4px;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-content--summary .agent-compact-activity-toggle {
+  flex: 0 1 auto;
+}
+
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-toggle {
   display: flex;
   min-width: 0;
@@ -487,7 +497,7 @@
   transition: transform 160ms ease;
 }
 
-.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity[data-open] .agent-compact-chevron {
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity-toggle[aria-expanded="true"] .agent-compact-chevron {
   transform: rotate(90deg);
 }
 
@@ -495,11 +505,12 @@
   display: grid;
   width: 100%;
   min-width: 0;
+  padding: 0 0 8px 8px;
   animation: agent-compact-steps-in 180ms ease-out;
 }
 
-.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity[data-live] .agent-compact-steps-panel {
-  padding: 0 0 8px 40px;
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-activity[data-avatar] .agent-compact-steps-panel {
+  padding-left: 48px;
 }
 
 @keyframes agent-compact-steps-in {
@@ -533,12 +544,18 @@
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-step {
   display: flex;
   min-width: 0;
-  align-items: flex-start;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   color: var(--compact-text-secondary);
   font-size: 13px;
   line-height: 18px;
   overflow-wrap: anywhere;
+}
+
+.taskai-agent-chat[data-display-style="compact"] .agent-compact-step-detail {
+  width: 100%;
+  min-width: 0;
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-step-icon {

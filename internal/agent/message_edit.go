@@ -297,6 +297,9 @@ func (manager *Manager) PlanTruncate(taskID, sessionID, messageID string) (Trunc
 	if session == nil {
 		return TruncatePlan{}, errors.New("代理会话不存在")
 	}
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.MessageEdit }) {
+		return TruncatePlan{}, agentUnsupportedError(session.Agent, "编辑消息", "")
+	}
 	return session.planTruncate(messageID)
 }
 
@@ -305,6 +308,9 @@ func (manager *Manager) Truncate(taskID, sessionID, messageID string) (HistoryPa
 	session := manager.session(taskID, sessionID)
 	if session == nil {
 		return HistoryPage{}, errors.New("代理会话不存在")
+	}
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.MessageDelete }) {
+		return HistoryPage{}, agentUnsupportedError(session.Agent, "删除消息", "")
 	}
 	return session.truncate(messageID)
 }
@@ -540,4 +546,7 @@ func (session *Session) clearReplayContent() {
 	session.replayBytes = 0
 	session.replayTruncated = true
 	session.replayMu.Unlock()
+	if session.timeline != nil {
+		session.timeline.Reset()
+	}
 }

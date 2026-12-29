@@ -78,6 +78,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -91,31 +92,46 @@ import com.taskai.remote.model.AgentElicitationField
 import com.taskai.remote.model.AgentGoal
 import com.taskai.remote.model.AgentNoticeData
 import com.taskai.remote.model.AgentReviewTarget
+import com.taskai.remote.model.AgentTimelineEntry
+import com.taskai.remote.model.AgentTimelineStep
+import com.taskai.remote.model.AgentTimelineStepDetail
+import com.taskai.remote.model.AgentTimelineTurn
 import com.taskai.remote.model.agentApprovalActions
 import com.taskai.remote.model.agentApprovalDetails
+import com.taskai.remote.model.agentAppCommands
 import com.taskai.remote.model.agentDecisionLabel
+import com.taskai.remote.model.agentDescriptor
+import com.taskai.remote.model.agentDisplayName
+import com.taskai.remote.model.agentHandlesAppCommand
 import com.taskai.remote.model.agentPermissionModeLabel
 import com.taskai.remote.model.agentPermissionModeOptions
+import com.taskai.remote.model.agentSupports
 import com.taskai.remote.model.buildElicitationContent
 import com.taskai.remote.model.buildReviewTarget
 import com.taskai.remote.model.goalStatusLabel
 import com.taskai.remote.model.mcpAuthStatusLabel
 import com.taskai.remote.model.mcpStatusLabel
 import com.taskai.remote.model.AgentAttachment
-import com.taskai.remote.model.AgentChatItem
-import com.taskai.remote.model.AgentChatState
 import com.taskai.remote.model.AgentHistorySummary
 import com.taskai.remote.model.AgentInputPart
 import com.taskai.remote.model.AgentQuestion
 import com.taskai.remote.model.AgentQuestionAnswer
 import com.taskai.remote.model.AgentSessionInfo
 import com.taskai.remote.model.AgentSkill
+import com.taskai.remote.state.AGENT_TIMELINE_VIEW_COMPACT
+import com.taskai.remote.state.AGENT_TIMELINE_VIEW_DETAILED
+import com.taskai.remote.state.AgentFileChangesState
+import com.taskai.remote.state.AgentStepDetailState
+import com.taskai.remote.state.AgentTimelineState
+import com.taskai.remote.state.AgentTurnStepsState
 import com.taskai.remote.state.formatQuoteBlock
 import com.taskai.remote.state.formatTerminalNotes
+import com.taskai.remote.state.lastUserEntry
 import com.taskai.remote.state.terminalEventKey
 import com.taskai.remote.model.AgentTruncatePlan
 import com.taskai.remote.state.AgentSessionRecord
 import com.taskai.remote.state.AgentSystemNotification
+import com.taskai.remote.state.createEmptyTimelineState
 import com.taskai.remote.state.rewindUnavailableReason
 import com.taskai.remote.state.agentSystemNotificationTitle
 import com.taskai.remote.state.composeQuotedMessage
@@ -123,16 +139,22 @@ import com.taskai.remote.state.parseAgentSystemNotification
 import com.taskai.remote.state.AttachmentValidator
 import com.taskai.remote.state.QueuedAgentMessage
 import com.taskai.remote.state.TaskAIViewModel
+import com.taskai.remote.state.timelineGroupStepIds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private data class PendingTruncate(
-    val item: AgentChatItem,
+    val item: AgentTimelineEntry,
     val newText: String,
     val plan: AgentTruncatePlan,
     val editing: Boolean,
+)
+
+private data class DetailedTimelineRow(
+    val turnId: String,
+    val entry: AgentTimelineEntry,
 )
 
 @Composable
@@ -143,7 +165,8 @@ fun AgentChatScreen(
     onOpenAgent: (String) -> Unit,
 ) {
     val sessions by viewModel.agentSessions.collectAsStateWithLifecycle()
-    val chatStates by viewModel.agentChatStates.collectAsStateWithLifecycle()
+    val timelineStates by viewModel.agentTimelineStates.collectAsStateWithLifecycle()
+    val agentCatalog by viewModel.agentCatalog.collectAsStateWithLifecycle()
     val queues by viewModel.agentQueues.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val localUi by viewModel.localUi.collectAsStateWithLifecycle()
@@ -152,11 +175,13 @@ fun AgentChatScreen(
     val session = sessions.firstOrNull { it.id == sessionId }
     val taskTitle = tasks.firstOrNull { it.id == session?.taskId }?.title.orEmpty()
     val privilegeContext = listOfNotNull(
-        session?.info?.agent?.let { "Agent：${if (it == "codex") "Codex" else "Claude"}" },
+        session?.info?.agent?.takeIf { it.isNotBlank() }?.let { "Agent：${agentDisplayName(it)}" },
         taskTitle.takeIf { it.isNotBlank() }?.let { "任务：$it" },
         session?.displayName()?.let { "会话：$it" },
     ).joinToString(" · ")
-    val chat = chatStates[sessionId] ?: AgentChatState()
+    val compactStyle = settings?.agentChatDisplayStyle == "compact"
+    val desiredTimelineView = if (compactStyle) AGENT_TIMELINE_VIEW_COMPACT else AGENT_TIMELINE_VIEW_DETAILED
+    val chat = timelineStates[sessionId] ?: createEmptyTimelineState(desiredTimelineView)
     val queue = queues[sessionId].orEmpty()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -165,15 +190,13 @@ fun AgentChatScreen(
     var pendingAttachments by remember(sessionId) { mutableStateOf<List<AgentAttachment>>(emptyList()) }
     var uploading by remember { mutableStateOf(false) }
     var moreMenuOpen by remember { mutableStateOf(false) }
-    var hasMoreHistory by remember(sessionId) { mutableStateOf(false) }
-    var loadingHistory by remember { mutableStateOf(false) }
     var sideQuestionOpen by remember { mutableStateOf(false) }
     var sideQuestionDraft by remember { mutableStateOf("") }
     var clearSideQuestionsOpen by remember { mutableStateOf(false) }
     var expandedSideQuestions by remember(sessionId) { mutableStateOf<Set<String>>(emptySet()) }
     var quotedSelection by remember(sessionId) { mutableStateOf<String?>(null) }
     var paletteDismissed by remember(sessionId) { mutableStateOf(false) }
-    var bubbleActionItem by remember(sessionId) { mutableStateOf<AgentChatItem?>(null) }
+    var bubbleActionItem by remember(sessionId) { mutableStateOf<AgentTimelineEntry?>(null) }
     var notesDialogOpen by remember { mutableStateOf(false) }
     var noteOriginalDraft by remember { mutableStateOf("") }
     var noteNoteDraft by remember { mutableStateOf("") }
@@ -182,7 +205,7 @@ fun AgentChatScreen(
     var closeOpen by remember { mutableStateOf(false) }
     var historyOpen by remember { mutableStateOf(false) }
     var historyList by remember { mutableStateOf<List<AgentHistorySummary>?>(null) }
-    var editItem by remember { mutableStateOf<AgentChatItem?>(null) }
+    var editItem by remember { mutableStateOf<AgentTimelineEntry?>(null) }
     var editText by remember { mutableStateOf("") }
     var pendingTruncate by remember { mutableStateOf<PendingTruncate?>(null) }
     var mcpPanelOpen by remember { mutableStateOf(false) }
@@ -217,12 +240,12 @@ fun AgentChatScreen(
     LaunchedEffect(input) {
         paletteDismissed = false
     }
-    LaunchedEffect(session?.id) {
+    LaunchedEffect(session?.id, compactStyle) {
         if (session != null) {
+            if (agentCatalog == null) viewModel.loadAgentCatalog(silent = true)
             viewModel.selectAgentSession(session)
             viewModel.rememberLastAgentPage(session)
-            viewModel.hydrateAgentSession(session)
-            hasMoreHistory = viewModel.agentHistoryHasMore(session.id)
+            viewModel.switchAgentTimelineView(session, desiredTimelineView)
         }
     }
     DisposableEffect(sessionId) {
@@ -293,80 +316,35 @@ fun AgentChatScreen(
         return
     }
 
-    val compactStyle = settings?.agentChatDisplayStyle == "compact"
     val appBackground = LocalAppBackgroundMedia.current
     val reducedMotion = rememberReducedMotion()
     val hasVisibleAppBackground = appBackground != null && (!appBackground.isVideo || !reducedMotion)
     val darkPalette = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val compactPalette = remember(darkPalette) { CompactPalette.of(darkPalette) }
-    val compactEntries = remember(chat.items, compactStyle) {
-        if (compactStyle) groupCompactAgentActivity(chat.items) else emptyList()
-    }
     val activeAgentSession = session.state == "working" || session.state == "starting"
-    val lastCompactEntry = compactEntries.lastOrNull()
-    val lastChatItem = chat.items.lastOrNull()
-    val showPendingThinking = compactStyle &&
-        activeAgentSession &&
-        session.status != "question" &&
-        lastCompactEntry !is CompactChatEntry.Activity &&
-        !(lastChatItem?.kind == "assistant" && lastChatItem.streaming)
-    val activityStarts = remember(sessionId) { mutableMapOf<String, Long>() }
-    var activityDurations by remember(sessionId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    var pendingTurnStart by remember(sessionId) { mutableStateOf<Long?>(null) }
-    LaunchedEffect(compactEntries, activeAgentSession, session.status, session.id, showPendingThinking) {
-        if (!compactStyle) return@LaunchedEffect
-        val now = System.currentTimeMillis()
-        if (showPendingThinking && pendingTurnStart == null) {
-            pendingTurnStart = now
-        }
-        val presentKeys = mutableSetOf<String>()
-        val nextDurations = activityDurations.toMutableMap()
-        var durationsChanged = false
-        for (index in compactEntries.indices) {
-            val entry = compactEntries[index]
-            if (entry !is CompactChatEntry.Activity) continue
-            presentKeys.add(entry.key)
-            val live = index == compactEntries.lastIndex && activeAgentSession && session.status != "question"
-            if (live) {
-                if (!activityStarts.containsKey(entry.key)) {
-                    activityStarts[entry.key] = pendingTurnStart ?: now
-                    pendingTurnStart = null
-                }
-                continue
-            }
-            val start = activityStarts.remove(entry.key)
-            if (start != null) {
-                nextDurations[entry.key] = maxOf(0L, now - start)
-                durationsChanged = true
-                continue
-            }
-            val pendingStart = pendingTurnStart
-            if (pendingStart != null) {
-                pendingTurnStart = null
-                if (!nextDurations.containsKey(entry.key)) {
-                    nextDurations[entry.key] = maxOf(0L, now - pendingStart)
-                    durationsChanged = true
-                }
-            }
-        }
-        val iterator = activityStarts.keys.iterator()
-        while (iterator.hasNext()) {
-            if (iterator.next() !in presentKeys) iterator.remove()
-        }
-        if (!activeAgentSession) {
-            pendingTurnStart = null
-        }
-        if (durationsChanged) {
-            activityDurations = nextDurations
-        }
+    val canEditMessages = agentSupports(session.info.agent) { it.messageEdit }
+    val canDeleteMessages = agentSupports(session.info.agent) { it.messageDelete }
+    val canEditOrDelete = canEditMessages || canDeleteMessages
+    val canSideQuestion = agentSupports(session.info.agent) { it.sideQuestion }
+    val canFork = agentSupports(session.info.agent) { it.fork }
+    val canCompact = agentSupports(session.info.agent) { it.compact }
+    val canMcp = agentSupports(session.info.agent) { it.mcp }
+    val canSkills = agentSupports(session.info.agent) { it.skills }
+    val canGoal = agentSupports(session.info.agent) { it.goal }
+    val canReview = agentSupports(session.info.agent) { it.review }
+    val canStopTasks = agentSupports(session.info.agent) { it.backgroundTaskStop }
+    val canSessionManage = agentSupports(session.info.agent) { it.sessionManage }
+    val canClearInPlace = agentSupports(session.info.agent) { it.clearInPlace }
+    val canCompactInstruction = agentSupports(session.info.agent) { it.compactInstruction }
+    val detailedRows = remember(chat.turns) {
+        chat.turns.flatMap { turn -> turn.entries.map { DetailedTimelineRow(turn.id, it) } }
     }
-    val compactListCount = compactEntries.size + if (showPendingThinking) 1 else 0
-    val lastTextLength = chat.items.lastOrNull()?.text?.length ?: 0
-    LaunchedEffect(if (compactStyle) compactListCount else chat.items.size, lastTextLength, hasMoreHistory, compactStyle) {
-        val itemCount = if (compactStyle) compactListCount else chat.items.size
-        if (itemCount > 0 && !userScrolledUp) {
-            val headerOffset = if (hasMoreHistory) 1 else 0
-            listState.scrollToItem(itemCount - 1 + headerOffset)
+    val lastTextLength = chat.turns.lastOrNull()?.entries?.lastOrNull()?.text?.length ?: 0
+    val listItemCount = if (compactStyle) chat.turns.size else detailedRows.size
+    LaunchedEffect(listItemCount, lastTextLength, chat.hasMore, compactStyle) {
+        if (listItemCount > 0 && !userScrolledUp) {
+            val headerOffset = if (chat.hasMore) 1 else 0
+            listState.scrollToItem(listItemCount - 1 + headerOffset)
         }
     }
 
@@ -383,14 +361,15 @@ fun AgentChatScreen(
     }
 
     fun retryLastUserMessage() {
-        val lastUser = chat.items.lastOrNull { it.kind == "user" } ?: return
+        val lastUser = lastUserEntry(chat) ?: return
+        val text = lastUser.text.orEmpty()
         val parts = buildList {
-            if (!lastUser.text.isNullOrBlank()) add(AgentInputPart(type = "text", text = lastUser.text))
+            if (text.isNotBlank()) add(AgentInputPart(type = "text", text = text))
             lastUser.attachments.forEach { add(AgentInputPart(type = "attachment", attachmentId = it.id)) }
         }
         if (parts.isNotEmpty()) {
             scope.launch {
-                viewModel.sendAgentMessage(session, parts, lastUser.text.orEmpty().ifBlank { "（附件）" }, lastUser.attachments)
+                viewModel.sendAgentMessage(session, parts, text.ifBlank { "（附件）" }, lastUser.attachments)
             }
         }
     }
@@ -418,7 +397,7 @@ fun AgentChatScreen(
         val hasQuote = compactStyle && !quotedSelection.isNullOrBlank()
         if (text.isEmpty() && !hasQuote && pendingAttachments.isEmpty()) return
         val commandMatch = if (!hasQuote) slashCommandMatch(text) else null
-        if (!hasQuote && commandMatch != null && isAppLevelCommand(session.info.agent, commandMatch.groupValues[1])) {
+        if (!hasQuote && commandMatch != null && agentHandlesAppCommand(session.info.agent, commandMatch.groupValues[1])) {
             val name = commandMatch.groupValues[1]
             val rest = commandMatch.groups[2]?.value?.trim().orEmpty()
             if (session.state != "idle" && name != "btw" && name != "fork") return
@@ -429,7 +408,7 @@ fun AgentChatScreen(
                     return
                 }
                 "clear" -> {
-                    if (session.info.agent == "claude") {
+                    if (canClearInPlace) {
                         scope.launch {
                             viewModel.sendAgentMessage(
                                 session,
@@ -451,14 +430,24 @@ fun AgentChatScreen(
                     return
                 }
                 "compact" -> {
-                    if (session.info.agent == "codex" && rest.isNotEmpty()) {
-                        viewModel.showMessage("Codex 不支持压缩说明，将忽略说明并执行普通压缩")
+                    if (!canCompact) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持压缩上下文")
+                        clearComposer()
+                        return
+                    }
+                    if (!canCompactInstruction && rest.isNotEmpty()) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持压缩说明，将忽略说明并执行普通压缩")
                     }
                     viewModel.compactAgentChat(session, rest)
                     clearComposer()
                     return
                 }
                 "review" -> {
+                    if (!canReview) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持代码审查")
+                        clearComposer()
+                        return
+                    }
                     reviewError = null
                     reviewDialogOpen = true
                     clearComposer()
@@ -466,7 +455,9 @@ fun AgentChatScreen(
                 }
                 "rename" -> {
                     clearComposer()
-                    if (rest.isEmpty()) {
+                    if (!canSessionManage) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持重命名会话")
+                    } else if (rest.isEmpty()) {
                         viewModel.showMessage("用法：/rename 新名称")
                     } else {
                         scope.launch { viewModel.renameAgentChat(session, rest) }
@@ -474,19 +465,31 @@ fun AgentChatScreen(
                     return
                 }
                 "archive" -> {
+                    clearComposer()
+                    if (!canSessionManage) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持归档会话")
+                        return
+                    }
                     chatActionError = null
                     chatActionDialog = "archive"
-                    clearComposer()
                     return
                 }
                 "delete" -> {
+                    clearComposer()
+                    if (!canSessionManage) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持删除会话")
+                        return
+                    }
                     chatActionError = null
                     chatActionDialog = "delete"
-                    clearComposer()
                     return
                 }
                 "goal" -> {
                     clearComposer()
+                    if (!canGoal) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持会话目标")
+                        return
+                    }
                     when {
                         rest.isEmpty() -> {
                             val goal = session.goal
@@ -503,6 +506,11 @@ fun AgentChatScreen(
                     return
                 }
                 "btw" -> {
+                    if (!canSideQuestion) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持旁问")
+                        clearComposer()
+                        return
+                    }
                     if (sideQuestions.any { it.pending }) {
                         viewModel.showErrorText("当前会话已有旁问正在等待答案，请稍后再试")
                     } else if (rest.isNotEmpty()) {
@@ -517,6 +525,11 @@ fun AgentChatScreen(
                     return
                 }
                 "fork" -> {
+                    if (!canFork) {
+                        viewModel.showMessage("${agentDisplayName(session.info.agent)} 不支持 Fork 会话")
+                        clearComposer()
+                        return
+                    }
                     scope.launch { viewModel.forkAgentChat(session, rest) }
                     clearComposer()
                     return
@@ -580,7 +593,7 @@ fun AgentChatScreen(
         onBack = onBack,
         topBarColor = if (compactStyle) compactPalette.bgCanvas else MaterialTheme.colorScheme.surface,
         actions = {
-            if (session?.mcpServers?.isNotEmpty() == true) {
+            if (canMcp && session.mcpServers.isNotEmpty()) {
                 TextButton(onClick = { mcpPanelOpen = true }) { Text("MCP ${session.mcpServers.size}") }
             }
             if (!compactStyle) {
@@ -612,22 +625,38 @@ fun AgentChatScreen(
                         moreMenuOpen = false
                         historyOpen = true
                     })
-                    DropdownMenuItem(text = { Text("旁问") }, onClick = {
-                        moreMenuOpen = false
-                        sideQuestionOpen = true
-                    })
-                    DropdownMenuItem(text = { Text("Fork 新会话") }, onClick = {
-                        moreMenuOpen = false
-                        scope.launch {
-                            val record = viewModel.forkAgentChat(session)
-                            if (record != null) onOpenAgent(record.id)
-                        }
-                    })
-                    DropdownMenuItem(text = { Text("压缩上下文") }, onClick = {
-                        moreMenuOpen = false
-                        viewModel.compactAgentChat(session)
-                        viewModel.showMessage("已请求压缩上下文")
-                    })
+                    if (canSideQuestion) {
+                        DropdownMenuItem(text = { Text("旁问") }, onClick = {
+                            moreMenuOpen = false
+                            sideQuestionOpen = true
+                        })
+                    }
+                    if (canFork) {
+                        DropdownMenuItem(text = { Text("Fork 新会话") }, onClick = {
+                            moreMenuOpen = false
+                            scope.launch {
+                                val record = viewModel.forkAgentChat(session)
+                                if (record != null) onOpenAgent(record.id)
+                            }
+                        })
+                    }
+                    if (canCompact) {
+                        DropdownMenuItem(text = { Text("压缩上下文") }, onClick = {
+                            moreMenuOpen = false
+                            viewModel.compactAgentChat(session)
+                            viewModel.showMessage("已请求压缩上下文")
+                        })
+                    }
+                    if (canSkills) {
+                        DropdownMenuItem(text = { Text("刷新技能列表") }, onClick = {
+                            moreMenuOpen = false
+                            scope.launch {
+                                if (viewModel.refreshAgentChatSkills(session)) {
+                                    viewModel.showMessage("已刷新技能列表")
+                                }
+                            }
+                        })
+                    }
                     DropdownMenuItem(text = { Text("新建会话") }, onClick = {
                         moreMenuOpen = false
                         val agent = session.info.agent
@@ -673,15 +702,22 @@ fun AgentChatScreen(
                 } else {
                     ChatControlBar(viewModel, session)
                 }
-                session.goal?.let { goal ->
-                    GoalBanner(goal, compactPalette = if (compactStyle) compactPalette else null)
+                if (canGoal) {
+                    session.goal?.let { goal ->
+                        GoalBanner(goal, compactPalette = if (compactStyle) compactPalette else null)
+                    }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    val loadOlderTimeline: () -> Unit = {
+                        if (!chat.loadingOlder) {
+                            scope.launch { viewModel.loadOlderAgentTimeline(session) }
+                        }
+                    }
                     if (compactStyle) {
-                        if (chat.items.isEmpty() && !showPendingThinking) {
+                        if (chat.turns.isEmpty() && !chat.loading) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(
-                                    "输入消息开始与 ${if (session.info.agent == "codex") "Codex" else "Claude"} 对话",
+                                    "输入消息开始与 ${agentDisplayName(session.info.agent)} 对话",
                                     color = compactPalette.textMuted,
                                     fontSize = 13.sp,
                                 )
@@ -693,108 +729,51 @@ fun AgentChatScreen(
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                if (hasMoreHistory) {
+                                if (chat.hasMore) {
                                     item(key = "load-older-history") {
-                                        TextButton(
-                                            onClick = {
-                                                if (!loadingHistory) {
-                                                    loadingHistory = true
-                                                    scope.launch {
-                                                        viewModel.loadOlderAgentHistory(session)
-                                                        loadingHistory = false
-                                                        hasMoreHistory = viewModel.agentHistoryHasMore(sessionId)
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Text(if (loadingHistory) "正在加载更早消息…" else "加载更早历史", color = compactPalette.textMuted, fontSize = 12.sp)
-                                        }
-                                    }
-                                }
-                                items(compactEntries.size) { index ->
-                                    when (val entry = compactEntries[index]) {
-                                        is CompactChatEntry.Activity -> {
-                                            val live = index == compactEntries.lastIndex && activeAgentSession && session.status != "question"
-                                            CompactActivityItem(
-                                                steps = entry.steps,
-                                                live = live,
-                                                durationMs = activityDurations[entry.key],
-                                                avatarSeed = compactAvatarSeed(session),
-                                                palette = compactPalette,
+                                        TextButton(onClick = loadOlderTimeline, modifier = Modifier.fillMaxWidth()) {
+                                            Text(
+                                                if (chat.loadingOlder) "正在加载更早消息…" else "加载更早历史",
+                                                color = compactPalette.textMuted,
+                                                fontSize = 12.sp,
                                             )
                                         }
-                                        is CompactChatEntry.Item -> {
-                                            val item = entry.item
-                                            when (item.kind) {
-                                                "user" -> {
-                                                    val notification = parseAgentSystemNotification(item.text)
-                                                    if (notification != null) {
-                                                        // 后台任务通知只在任务面板显示，不插入聊天时间线。
-                                                    } else {
-                                                        CompactUserBubble(
-                                                            item = item,
-                                                            selected = selectedUserMessageId == item.id,
-                                                            editable = !session.readOnly && (session.state == "idle" || session.state == "working"),
-                                                            palette = compactPalette,
-                                                            onToggleSelect = {
-                                                                selectedUserMessageId = if (selectedUserMessageId == item.id) null else item.id
-                                                            },
-                                                            onEdit = {
-                                                                editItem = item
-                                                                editText = item.text.orEmpty()
-                                                            },
-                                                            onDelete = {
-                                                                scope.launch {
-                                                                    val plan = viewModel.planAgentTruncate(session, item.id) ?: return@launch
-                                                                    pendingTruncate = PendingTruncate(item, "", plan, editing = false)
-                                                                }
-                                                            },
-                                                            onOpenImage = { zoomedAttachmentState.value = it },
-                                                            onLongPress = { bubbleActionItem = item },
-                                                        )
-                                                    }
-                                                }
-                                                "assistant" -> CompactAssistantBubble(item, compactPalette, onLongPress = { bubbleActionItem = item })
-                                                "error" -> CompactErrorCard(item, compactPalette) { retryLastUserMessage() }
-                                                "approval" -> item.request?.let { approval ->
-                                                    CompactApprovalCard(item, approval, compactPalette) { decision ->
-                                                        viewModel.respondAgentApproval(session, approval.requestId, decision)
-                                                    }
-                                                } ?: EmptyHint("审批请求")
-                                                "question" -> CompactQuestionCard(item, compactPalette) { answers ->
-                                                    viewModel.answerAgentQuestion(session, item.id, answers)
-                                                }
-                                                "notice" -> item.notice?.let { CompactNoticeCard(it, compactPalette) } ?: EmptyHint("提示")
-                                                "elicitation" -> item.elicitation?.let { elicitation ->
-                                                    CompactElicitationCard(item, elicitation, compactPalette) { _requestId, action, content ->
-                                                        viewModel.respondAgentElicitation(session, elicitation.requestId, action, content)
-                                                    }
-                                                } ?: EmptyHint("授权请求")
-                                                "privilege" -> item.privilege?.let { request ->
-                                                    CompactPrivilegeCard(item, privilegeContext, compactPalette) { password, cancelled ->
-                                                        viewModel.respondPrivilegeRequest(request.requestId, password, cancelled)
-                                                    }
-                                                } ?: EmptyHint("授权请求")
-                                                else -> CompactAssistantBubble(item, compactPalette)
-                                            }
-                                        }
                                     }
                                 }
-                                if (showPendingThinking) {
-                                    item(key = "pending-thinking") {
-                                        CompactActivityItem(
-                                            steps = emptyList(),
-                                            live = true,
-                                            durationMs = null,
-                                            avatarSeed = compactAvatarSeed(session),
-                                            palette = compactPalette,
-                                        )
-                                    }
+                                items(chat.turns.size, key = { chat.turns[it].id }) { index ->
+                                    val turn = chat.turns[index]
+                                    CompactTimelineTurnView(
+                                        viewModel = viewModel,
+                                        session = session,
+                                        turn = turn,
+                                        chat = chat,
+                                        palette = compactPalette,
+                                        reducedMotion = reducedMotion,
+                                        selectedUserMessageId = selectedUserMessageId,
+                                        canEditMessages = canEditMessages,
+                                        canDeleteMessages = canDeleteMessages,
+                                        privilegeContext = privilegeContext,
+                                        onSelectUserMessage = { id ->
+                                            selectedUserMessageId = if (selectedUserMessageId == id) null else id
+                                        },
+                                        onEditEntry = { entry ->
+                                            editItem = entry
+                                            editText = entry.text.orEmpty()
+                                        },
+                                        onDeleteEntry = { entry ->
+                                            scope.launch {
+                                                val plan = viewModel.planAgentTruncate(session, entry.id) ?: return@launch
+                                                pendingTruncate = PendingTruncate(entry, "", plan, editing = false)
+                                            }
+                                        },
+                                        onBubbleAction = { entry -> bubbleActionItem = entry },
+                                        onOpenImage = { zoomedAttachmentState.value = it },
+                                        onRetryLastMessage = { retryLastUserMessage() },
+                                    )
                                 }
                             }
                         }
-                    } else if (chat.items.isEmpty()) {
+                    } else if (chat.turns.isEmpty() && !chat.loading) {
                         EmptyHint(if (session.state == "starting") "正在启动代理会话…" else "还没有聊天记录")
                     } else {
                         LazyColumn(
@@ -803,56 +782,40 @@ fun AgentChatScreen(
                             contentPadding = androidx.compose.foundation.layout.PaddingValues(10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (hasMoreHistory) {
+                            if (chat.hasMore) {
                                 item(key = "load-older-history") {
-                                    TextButton(
-                                        onClick = {
-                                            if (!loadingHistory) {
-                                                loadingHistory = true
-                                                scope.launch {
-                                                    viewModel.loadOlderAgentHistory(session)
-                                                    loadingHistory = false
-                                                    hasMoreHistory = viewModel.agentHistoryHasMore(sessionId)
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) { Text(if (loadingHistory) "正在加载…" else "加载更早历史") }
+                                    TextButton(onClick = loadOlderTimeline, modifier = Modifier.fillMaxWidth()) {
+                                        Text(if (chat.loadingOlder) "正在加载…" else "加载更早历史")
+                                    }
                                 }
                             }
-                            items(chat.items.size) { index ->
-                                val item = chat.items[index]
-                                ChatItemView(
-                                    item = item,
-                                    compact = false,
-                                    isLastUserMessage = item.kind == "user" && chat.items.drop(index + 1).none { it.kind == "user" },
-                                    onCopy = {
+                            items(detailedRows.size, key = { "${detailedRows[it].turnId}:${detailedRows[it].entry.kind}:${detailedRows[it].entry.id}" }) { index ->
+                                val row = detailedRows[index]
+                                val lastUser = lastUserEntry(chat)
+                                DetailedTimelineEntryView(
+                                    viewModel = viewModel,
+                                    session = session,
+                                    turnId = row.turnId,
+                                    entry = row.entry,
+                                    chat = chat,
+                                    isLastUserMessage = row.entry.kind == "user" && row.entry.id == lastUser?.id,
+                                    canEditMessages = canEditMessages,
+                                    canDeleteMessages = canDeleteMessages,
+                                    privilegeContext = privilegeContext,
+                                    onCopy = { text ->
                                         val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("message", item.text.orEmpty()))
+                                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("message", text))
                                     },
-                                    onEdit = {
-                                        editItem = item
-                                        editText = item.text.orEmpty()
+                                    onEdit = { entry ->
+                                        editItem = entry
+                                        editText = entry.text.orEmpty()
                                     },
-                                    onDelete = {
+                                    onDelete = { entry ->
                                         scope.launch {
-                                            val plan = viewModel.planAgentTruncate(session, item.id) ?: return@launch
-                                            pendingTruncate = PendingTruncate(item, "", plan, editing = false)
+                                            val plan = viewModel.planAgentTruncate(session, entry.id) ?: return@launch
+                                            pendingTruncate = PendingTruncate(entry, "", plan, editing = false)
                                         }
                                     },
-                                    onRespondApproval = { decision ->
-                                        viewModel.respondAgentApproval(session, item.request?.requestId ?: item.id, decision)
-                                    },
-                                    onAnswerQuestion = { answers ->
-                                        viewModel.answerAgentQuestion(session, item.id, answers)
-                                    },
-                                    onRespondElicitation = { requestId, action, content ->
-                                        viewModel.respondAgentElicitation(session, requestId, action, content)
-                                    },
-                                    onRespondPrivilege = { requestId, password, cancelled ->
-                                        viewModel.respondPrivilegeRequest(requestId, password, cancelled)
-                                    },
-                                    privilegeContext = privilegeContext,
                                     onRetryLastMessage = { retryLastUserMessage() },
                                     onOpenImage = { zoomedAttachmentState.value = it },
                                 )
@@ -876,10 +839,9 @@ fun AgentChatScreen(
                                 .clickable {
                                     userScrolledUp = false
                                     scope.launch {
-                                        val total = if (compactStyle) compactListCount else chat.items.size
-                                        if (total > 0) {
-                                            val headerOffset = if (hasMoreHistory) 1 else 0
-                                            listState.scrollToItem(total - 1 + headerOffset)
+                                        if (listItemCount > 0) {
+                                            val headerOffset = if (chat.hasMore) 1 else 0
+                                            listState.scrollToItem(listItemCount - 1 + headerOffset)
                                         }
                                     }
                                 }
@@ -896,6 +858,7 @@ fun AgentChatScreen(
                 AgentTaskPanel(
                     tasks = session.tasks,
                     palette = if (compactStyle) compactPalette else null,
+                    canStop = canStopTasks,
                     onStop = { taskId -> viewModel.stopAgentBackgroundTask(session, taskId) },
                 )
                 if (chat.requestError != null || chat.lastError != null) {
@@ -1150,7 +1113,7 @@ fun AgentChatScreen(
                             }.padding(vertical = 6.dp)) {
                                 Text(summary.title.ifBlank { summary.sessionRef }, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "${if (summary.agent == "codex") "Codex" else "Claude"} · ${summary.updatedAt}",
+                                    "${agentDisplayName(summary.agent)} · ${summary.updatedAt}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1285,7 +1248,7 @@ fun AgentChatScreen(
         )
     }
 
-    if (mcpPanelOpen && session != null) {
+    if (mcpPanelOpen && session != null && canMcp) {
         AlertDialog(
             onDismissRequest = { if (!mcpRefreshing) mcpPanelOpen = false },
             title = { Text("MCP 服务", fontWeight = FontWeight.Bold) },
@@ -1307,8 +1270,18 @@ fun AgentChatScreen(
                                 .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
                                 .padding(8.dp),
                         ) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(server.name, fontWeight = FontWeight.Bold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    server.name,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                                 Text(mcpStatusLabel(server.status), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             server.authStatus?.takeIf { it.isNotBlank() }?.let {
@@ -1840,24 +1813,29 @@ private fun ChatControlBar(viewModel: TaskAIViewModel, session: AgentSessionReco
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Box {
-            OutlinedButton(onClick = { modeMenu = true }, enabled = modeAllowed) {
-                Text(agentPermissionModeLabel(session.info.agent, session.info.mode))
-            }
-            DropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
-                agentPermissionModeOptions(session.info.agent).forEach { option ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text((if (session.info.mode == option.value) "✓ " else "") + option.label)
-                                Text(option.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        },
-                        onClick = {
-                            modeMenu = false
-                            viewModel.setAgentPermissionMode(session, option.value)
-                        },
-                    )
+        val permissionModes = agentPermissionModeOptions(session.info.agent)
+        if (permissionModes.isNotEmpty()) {
+            Box {
+                OutlinedButton(onClick = { modeMenu = true }, enabled = modeAllowed) {
+                    Text(agentPermissionModeLabel(session.info.agent, session.info.mode))
+                }
+                DropdownMenu(expanded = modeMenu, onDismissRequest = { modeMenu = false }) {
+                    permissionModes.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text((if (session.info.mode == option.value) "✓ " else "") + option.label)
+                                    if (option.description.isNotBlank()) {
+                                        Text(option.description, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            },
+                            onClick = {
+                                modeMenu = false
+                                viewModel.setAgentPermissionMode(session, option.value)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -1914,25 +1892,158 @@ private fun agentStatusLabel(status: String): String = when (status) {
     else -> "空闲"
 }
 
+/** 精简样式按后端轮次渲染：用户气泡、回复、交互条目、总步骤汇总行和文件更改汇总行。 */
 @Composable
-private fun ChatItemView(
-    item: AgentChatItem,
-    compact: Boolean,
-    isLastUserMessage: Boolean,
-    onCopy: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    onRespondApproval: (String) -> Unit,
-    onAnswerQuestion: (List<AgentQuestionAnswer>) -> Unit,
-    onRespondElicitation: suspend (String, String, Map<String, Any?>?) -> Boolean,
-    onRespondPrivilege: suspend (String, String, Boolean) -> Boolean,
+private fun CompactTimelineTurnView(
+    viewModel: TaskAIViewModel,
+    session: AgentSessionRecord,
+    turn: AgentTimelineTurn,
+    chat: AgentTimelineState,
+    palette: CompactPalette,
+    reducedMotion: Boolean,
+    selectedUserMessageId: String?,
+    canEditMessages: Boolean,
+    canDeleteMessages: Boolean,
     privilegeContext: String,
+    onSelectUserMessage: (String?) -> Unit,
+    onEditEntry: (AgentTimelineEntry) -> Unit,
+    onDeleteEntry: (AgentTimelineEntry) -> Unit,
+    onBubbleAction: (AgentTimelineEntry) -> Unit,
+    onOpenImage: (AgentAttachment) -> Unit,
+    onRetryLastMessage: () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        turn.entries.forEach { entry ->
+            when (entry.kind) {
+                "user" -> {
+                    if (parseAgentSystemNotification(entry.text) == null) {
+                        val editableNow = !session.readOnly && (session.state == "idle" || session.state == "working")
+                        CompactUserBubble(
+                            item = entry,
+                            selected = selectedUserMessageId == entry.id,
+                            canEdit = editableNow && canEditMessages,
+                            canDelete = editableNow && canDeleteMessages,
+                            palette = palette,
+                            onToggleSelect = { onSelectUserMessage(entry.id) },
+                            onEdit = { onEditEntry(entry) },
+                            onDelete = { onDeleteEntry(entry) },
+                            onOpenImage = onOpenImage,
+                            onLongPress = { onBubbleAction(entry) },
+                        )
+                    }
+                }
+                "assistant" -> CompactAssistantBubble(entry, palette, onLongPress = { onBubbleAction(entry) })
+                "error" -> CompactErrorCard(entry, palette, onRetryLastMessage)
+                "approval" -> entry.approval?.let { approval ->
+                    CompactApprovalCard(entry, approval, palette) { decision ->
+                        viewModel.respondAgentApproval(session, approval.requestId, decision)
+                    }
+                } ?: EmptyHint("审批请求")
+                "question" -> CompactQuestionCard(entry, palette) { answers ->
+                    viewModel.answerAgentQuestion(session, entry.id, answers)
+                }
+                "notice" -> entry.notice?.let { CompactNoticeCard(it, palette) } ?: EmptyHint("提示")
+                "elicitation" -> entry.elicitation?.let { elicitation ->
+                    CompactElicitationCard(entry, elicitation, palette) { _requestId, action, content ->
+                        viewModel.respondAgentElicitation(session, elicitation.requestId, action, content)
+                    }
+                } ?: EmptyHint("授权请求")
+                "privilege" -> entry.privilege?.let { request ->
+                    CompactPrivilegeCard(entry, privilegeContext, palette) { password, cancelled ->
+                        viewModel.respondPrivilegeRequest(request.requestId, password, cancelled)
+                    }
+                } ?: EmptyHint("授权请求")
+                "compaction" -> {
+                    val text = if (entry.compaction?.state == "failed") {
+                        "上下文压缩失败" + (entry.compaction?.error?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
+                    } else {
+                        "上下文已压缩"
+                    }
+                    CompactNoticeCard(AgentNoticeData(kind = "compaction", level = "warning", text = text), palette)
+                }
+                else -> CompactAssistantBubble(entry, palette, onLongPress = { onBubbleAction(entry) })
+            }
+        }
+        val running = turn.status == "running"
+        val onLoadMoreSteps = {
+            val cursor = chat.turnSteps[turn.id]?.nextCursor.orEmpty()
+            if (cursor.isNotBlank()) viewModel.loadTurnSteps(session, turn.id, cursor)
+        }
+        if (running) {
+            // 只有正在执行的活动行显示头像；等待首个输出的空卡片轮次不显示“思考中…”。
+            if (compactShowRunningActivity(turn, session.state == "working")) {
+                CompactStepsSummaryRow(
+                    turn = turn,
+                    stepsState = chat.turnSteps[turn.id],
+                    stepDetails = chat.stepDetails,
+                    expandedSteps = chat.expandedSteps,
+                    expanded = turn.id in chat.expandedTurnSteps,
+                    avatarSeed = compactAvatarSeed(session),
+                    palette = palette,
+                    reducedMotion = reducedMotion,
+                    onToggle = { viewModel.toggleTurnSteps(session, turn.id) },
+                    onToggleStep = { stepId -> viewModel.toggleStep(session, turn.id, stepId) },
+                    onRetrySteps = { viewModel.loadTurnSteps(session, turn.id) },
+                    onLoadMoreSteps = onLoadMoreSteps,
+                    onRetryStepDetail = { stepId -> viewModel.retryStepDetail(session, stepId, turn.id) },
+                    onLoadMoreStepDetail = { stepId -> viewModel.loadMoreStepDetail(session, stepId) },
+                )
+            }
+            turn.fileChanges?.takeIf { it.fileCount > 0 }?.let { summary ->
+                CompactFilesSummaryRow(
+                    turnId = turn.id,
+                    summary = summary,
+                    filesState = chat.fileChanges[turn.id],
+                    expanded = turn.id in chat.expandedFileTurns,
+                    palette = palette,
+                    onToggle = { viewModel.toggleFileChanges(session, turn.id) },
+                    onRetry = { viewModel.loadTurnFileChanges(session, turn.id) },
+                )
+            }
+        } else if (compactShowCompletedSummary(turn)) {
+            CompactCompletedSummaryRow(
+                turn = turn,
+                stepsState = chat.turnSteps[turn.id],
+                filesState = chat.fileChanges[turn.id],
+                stepDetails = chat.stepDetails,
+                expandedSteps = chat.expandedSteps,
+                stepsExpanded = turn.id in chat.expandedTurnSteps,
+                filesExpanded = turn.id in chat.expandedFileTurns,
+                palette = palette,
+                onToggleSteps = { viewModel.toggleTurnSteps(session, turn.id) },
+                onToggleFiles = { viewModel.toggleFileChanges(session, turn.id) },
+                onToggleStep = { stepId -> viewModel.toggleStep(session, turn.id, stepId) },
+                onRetrySteps = { viewModel.loadTurnSteps(session, turn.id) },
+                onLoadMoreSteps = onLoadMoreSteps,
+                onRetryStepDetail = { stepId -> viewModel.retryStepDetail(session, stepId, turn.id) },
+                onLoadMoreStepDetail = { stepId -> viewModel.loadMoreStepDetail(session, stepId) },
+                onRetryFiles = { viewModel.loadTurnFileChanges(session, turn.id) },
+            )
+        }
+    }
+}
+
+/** 详细样式按后端已分组的条目渲染，展开步骤时按需加载详情。 */
+@Composable
+private fun DetailedTimelineEntryView(
+    viewModel: TaskAIViewModel,
+    session: AgentSessionRecord,
+    turnId: String,
+    entry: AgentTimelineEntry,
+    chat: AgentTimelineState,
+    isLastUserMessage: Boolean,
+    canEditMessages: Boolean,
+    canDeleteMessages: Boolean,
+    privilegeContext: String,
+    onCopy: (String) -> Unit,
+    onEdit: (AgentTimelineEntry) -> Unit,
+    onDelete: (AgentTimelineEntry) -> Unit,
     onRetryLastMessage: () -> Unit,
     onOpenImage: (AgentAttachment) -> Unit,
 ) {
-    when (item.kind) {
+    when (entry.kind) {
         "user" -> {
-            if (parseAgentSystemNotification(item.text) != null) return
+            if (parseAgentSystemNotification(entry.text) != null) return
             Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1942,102 +2053,85 @@ private fun ChatItemView(
                     Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
                         SelectionContainer {
                             Text(
-                                item.text.orEmpty().ifBlank { "（附件）" },
+                                entry.text.orEmpty().ifBlank { "（附件）" },
                                 color = MaterialTheme.colorScheme.onSurface,
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }
-                        if (item.attachments.isNotEmpty()) {
-                            DetailedAttachmentList(item.attachments, onOpenImage)
+                        if (entry.attachments.isNotEmpty()) {
+                            DetailedAttachmentList(entry.attachments, onOpenImage)
                         }
                     }
                 }
                 if (isLastUserMessage) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = onCopy) { Text("复制") }
-                        TextButton(onClick = onEdit) { Text("编辑重发") }
-                        TextButton(onClick = onDelete) { Text("删除") }
+                        TextButton(onClick = { onCopy(entry.text.orEmpty()) }) { Text("复制") }
+                        if (!session.readOnly && canEditMessages) {
+                            TextButton(onClick = { onEdit(entry) }) { Text("编辑重发") }
+                        }
+                        if (!session.readOnly && canDeleteMessages) {
+                            TextButton(onClick = { onDelete(entry) }) { Text("删除") }
+                        }
                     }
                 }
             }
         }
         "assistant" -> Column(modifier = Modifier.fillMaxWidth()) {
-            MarkdownText(item.text.orEmpty(), streaming = item.streaming)
-            if (item.streaming) {
+            MarkdownText(entry.text.orEmpty(), streaming = entry.streaming)
+            if (entry.streaming) {
                 Text("▍", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
             }
         }
-        "reasoning" -> CollapsibleCard(
-            title = if (compact) "思考" else "思考过程",
-            defaultExpanded = false,
-        ) {
-            SelectionContainer {
-                Text(
-                    item.text.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        "reasoning", "tool" -> DetailedStepEntryCard(
+            entry = entry,
+            turnId = turnId,
+            chat = chat,
+            expanded = entry.id in chat.expandedSteps,
+            onToggle = { viewModel.toggleStep(session, turnId, entry.id) },
+            onRetry = { viewModel.retryStepDetail(session, entry.id, turnId) },
+            onLoadMore = { viewModel.loadMoreStepDetail(session, entry.id) },
+        )
+        "thinking-tools", "tool-group" -> DetailedGroupEntryCard(
+            viewModel = viewModel,
+            session = session,
+            turnId = turnId,
+            entry = entry,
+            chat = chat,
+        )
+        "approval" -> entry.approval?.let { approval ->
+            ApprovalCard(item = entry, approval = approval) { decision ->
+                viewModel.respondAgentApproval(session, approval.requestId, decision)
             }
-        }
-        "tool" -> CollapsibleCard(
-            title = listOfNotNull(
-                item.title?.takeIf { it.isNotBlank() },
-                item.name?.takeIf { it.isNotBlank() },
-            ).firstOrNull() ?: "工具调用",
-            subtitle = buildString {
-                append(toolStatusLabel(item.status))
-                if (!item.filePath.isNullOrBlank()) append(" · ${item.filePath}")
-                if ((item.additions ?: 0) > 0 || (item.deletions ?: 0) > 0) append(" · +${item.additions ?: 0} -${item.deletions ?: 0}")
-                if (item.durationMs != null) append(" · ${item.durationMs}ms")
-                if (item.exitCode != null) append(" · 退出码 ${item.exitCode}")
-            },
-            statusColor = when (item.status) {
-                "error", "failed", "declined" -> MaterialTheme.colorScheme.error
-                "running", "inProgress" -> MaterialTheme.colorScheme.primary
-                else -> MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            defaultExpanded = !compact && item.status != "success",
-        ) {
-            SelectionContainer {
-                Column {
-                    item.input?.let { input ->
-                        Text("输入：${input.toString()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (!item.output.isNullOrBlank()) {
-                        Text(item.output, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (!item.diff.isNullOrBlank()) {
-                        Text(item.diff, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (!item.error.isNullOrBlank()) {
-                        Text(item.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        }
-        "approval" -> item.request?.let { approval ->
-            ApprovalCard(item = item, approval = approval, onRespond = onRespondApproval)
         } ?: EmptyHint("审批请求")
-        "question" -> QuestionCard(item = item, onAnswer = onAnswerQuestion)
-        "notice" -> item.notice?.let { NoticeCard(it) } ?: EmptyHint("提示")
-        "elicitation" -> item.elicitation?.let { elicitation ->
-            ElicitationCard(item, elicitation, onRespond = onRespondElicitation)
-        } ?: EmptyHint("授权请求")
-        "privilege" -> item.privilege?.let { request ->
-            PrivilegeCard(item = item, contextLabel = privilegeContext) { password, cancelled ->
-                onRespondPrivilege(request.requestId, password, cancelled)
+        "question" -> QuestionCard(item = entry) { answers ->
+            viewModel.answerAgentQuestion(session, entry.id, answers)
+        }
+        "notice" -> entry.notice?.let { NoticeCard(it) } ?: EmptyHint("提示")
+        "elicitation" -> entry.elicitation?.let { elicitation ->
+            ElicitationCard(entry, elicitation) { requestId, action, content ->
+                viewModel.respondAgentElicitation(session, requestId, action, content)
             }
         } ?: EmptyHint("授权请求")
+        "privilege" -> entry.privilege?.let { request ->
+            PrivilegeCard(item = entry, contextLabel = privilegeContext) { password, cancelled ->
+                viewModel.respondPrivilegeRequest(request.requestId, password, cancelled)
+            }
+        } ?: EmptyHint("授权请求")
+        "compaction" -> {
+            val text = if (entry.compaction?.state == "failed") {
+                "上下文压缩失败" + (entry.compaction?.error?.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "")
+            } else {
+                "上下文已压缩"
+            }
+            NoticeCard(AgentNoticeData(kind = "compaction", level = "warning", text = text))
+        }
         "error" -> Surface(
             color = MaterialTheme.colorScheme.error.copy(alpha = 0.1f),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(10.dp)) {
-                Text(
-                    item.text.orEmpty(),
-                    color = MaterialTheme.colorScheme.error,
-                )
+                Text(entry.text.orEmpty(), color = MaterialTheme.colorScheme.error)
                 Text(
                     "重试上一条消息",
                     color = MaterialTheme.colorScheme.error,
@@ -2049,7 +2143,306 @@ private fun ChatItemView(
                 )
             }
         }
-        else -> Text(item.text.orEmpty(), modifier = Modifier.fillMaxWidth())
+        else -> Text(entry.text.orEmpty(), modifier = Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun DetailedGroupEntryCard(
+    viewModel: TaskAIViewModel,
+    session: AgentSessionRecord,
+    turnId: String,
+    entry: AgentTimelineEntry,
+    chat: AgentTimelineState,
+) {
+    val expanded = entry.id in chat.expandedGroups
+    val title = if (entry.kind == "thinking-tools") "思考与工具" else "工具调用"
+    val toolCount = entry.children.size
+    val subtitle = buildString {
+        if (entry.kind == "thinking-tools") {
+            val thinkingCount = entry.stepIds.size
+            if (thinkingCount > 0) append("思考 $thinkingCount 段")
+            if (toolCount > 0) {
+                if (isNotEmpty()) append(" · ")
+                append("工具 $toolCount 个")
+            }
+        } else {
+            append("工具 $toolCount 个")
+        }
+        entry.preview?.takeIf { it.isNotBlank() }?.let {
+            if (isNotEmpty()) append(" · ")
+            append(it)
+        }
+    }
+    TimelineCollapsibleCard(
+        title = title,
+        subtitle = subtitle,
+        expanded = expanded,
+        onToggle = { viewModel.toggleDetailedGroup(session, turnId, entry) },
+    ) {
+        entry.stepIds.forEach { stepId ->
+            val detailState = chat.stepDetails[stepId]
+            Column(modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("✦ 思考", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold)
+                    if (detailState?.loading == true && detailState.detail == null) {
+                        Text("正在加载…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                DetailedStepDetailContent(
+                    entry = null,
+                    detailState = detailState,
+                    fallbackPreview = null,
+                    onRetry = { viewModel.retryStepDetail(session, stepId, turnId) },
+                    onLoadMore = { viewModel.loadMoreStepDetail(session, stepId) },
+                )
+            }
+        }
+        entry.children.forEach { child ->
+            DetailedStepEntryCard(
+                entry = child,
+                turnId = turnId,
+                chat = chat,
+                expanded = child.id in chat.expandedSteps,
+                onToggle = { viewModel.toggleStep(session, turnId, child.id) },
+                onRetry = { viewModel.retryStepDetail(session, child.id, turnId) },
+                onLoadMore = { viewModel.loadMoreStepDetail(session, child.id) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DetailedStepEntryCard(
+    entry: AgentTimelineEntry,
+    turnId: String,
+    chat: AgentTimelineState,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    val detailState = chat.stepDetails[entry.id]
+    val title = when {
+        entry.kind == "reasoning" -> "思考过程"
+        !entry.title.isNullOrBlank() -> entry.title.orEmpty()
+        !entry.name.isNullOrBlank() -> entry.name.orEmpty()
+        entry.fileChange -> "文件变更"
+        else -> "工具调用"
+    }
+    val subtitle = buildString {
+        append(if (entry.kind == "reasoning") reasoningStatusLabel(entry.status) else toolStatusLabel(entry.status))
+        if (!entry.filePath.isNullOrBlank()) append(" · ${entry.filePath}")
+        if ((entry.additions ?: 0) > 0 || (entry.deletions ?: 0) > 0) append(" · +${entry.additions ?: 0} -${entry.deletions ?: 0}")
+        if (entry.durationMs != null) append(" · ${entry.durationMs}ms")
+        if (entry.exitCode != null) append(" · 退出码 ${entry.exitCode}")
+        entry.summary?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+    }
+    TimelineCollapsibleCard(
+        title = title,
+        subtitle = subtitle,
+        statusColor = when (entry.status) {
+            "error", "failed", "declined" -> MaterialTheme.colorScheme.error
+            "running", "inProgress" -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        expanded = expanded,
+        onToggle = onToggle,
+    ) {
+        DetailedStepDetailContent(
+            entry = entry,
+            detailState = detailState,
+            fallbackPreview = entry.preview,
+            onRetry = onRetry,
+            onLoadMore = onLoadMore,
+        )
+    }
+}
+
+private fun reasoningStatusLabel(status: String?): String = when (status) {
+    "running", "inProgress" -> "思考中"
+    "success", "completed" -> "思考完成"
+    "error", "failed" -> "思考失败"
+    null, "" -> "思考"
+    else -> status
+}
+
+@Composable
+private fun DetailedStepDetailContent(
+    entry: AgentTimelineEntry?,
+    detailState: AgentStepDetailState?,
+    fallbackPreview: String?,
+    onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    val loading = detailState?.loading == true || detailState?.loadingMore == true
+    val detail = detailState?.detail
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        detailState?.error?.takeIf { it.isNotBlank() }?.let { message ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+                Text(
+                    "重试",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable(onClick = onRetry),
+                )
+            }
+        }
+        if (loading && detail == null) {
+            Text("正在加载详情…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (detail != null) {
+            if (detail.kind == "reasoning") {
+                SelectionContainer {
+                    Text(
+                        detail.text?.takeIf { it.isNotBlank() } ?: "（无内容）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        detail.input?.let { input ->
+                            Text("输入：${input.toString()}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (!detail.filePath.isNullOrBlank() || detail.additions != null || detail.deletions != null) {
+                            Text(
+                                listOfNotNull(
+                                    detail.filePath?.takeIf { it.isNotBlank() },
+                                    detail.additions?.let { "+$it" },
+                                    detail.deletions?.let { "-$it" },
+                                ).joinToString(" "),
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        if (!detail.diff.isNullOrBlank()) {
+                            Text(detail.diff, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (!detail.output.isNullOrBlank()) {
+                            Text(detail.output, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (!detail.error.isNullOrBlank()) {
+                            Text(detail.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (!detail.summary.isNullOrBlank() && detail.output.isNullOrBlank() && detail.diff.isNullOrBlank() && detail.text.isNullOrBlank()) {
+                            Text(detail.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                if (detail.images.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        detail.images.forEach { image ->
+                            val bitmap = rememberPreviewBitmap(image.dataUrl)
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = image.name ?: "工具图片",
+                                    modifier = Modifier.size(72.dp).clip(RoundedCornerShape(6.dp)),
+                                )
+                            } else {
+                                Text(image.name ?: "图片", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+                if (detail.imagesOmitted > 0) {
+                    Text("另有 ${detail.imagesOmitted} 张图片未显示", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                detail.children.forEach { child -> DetailedChildStepDetail(child, depth = 1) }
+                detail.subEntries.forEach { subEntry ->
+                    val text = subEntry.text?.takeIf { it.isNotBlank() }
+                        ?: subEntry.notice?.text?.takeIf { it.isNotBlank() }
+                        ?: subEntry.title?.takeIf { it.isNotBlank() }
+                    if (!text.isNullOrBlank()) {
+                        Text(text, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            if (detailState?.hasMore == true) {
+                Text(
+                    if (loading) "正在加载更多…" else "加载更多",
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable(enabled = !loading, onClick = onLoadMore),
+                )
+            }
+        } else if (!loading && detailState?.error.isNullOrBlank() && !fallbackPreview.isNullOrBlank()) {
+            Text(fallbackPreview, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun DetailedChildStepDetail(detail: AgentTimelineStepDetail, depth: Int) {
+    if (depth > 3) return
+    val title = detail.title?.takeIf { it.isNotBlank() }
+        ?: detail.name?.takeIf { it.isNotBlank() }
+        ?: detail.kind.ifBlank { "子步骤" }
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(6.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 8.dp * depth, top = 3.dp),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+            Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+            if (!detail.text.isNullOrBlank()) {
+                Text(detail.text, style = MaterialTheme.typography.bodySmall)
+            }
+            if (!detail.output.isNullOrBlank()) {
+                Text(detail.output, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
+            if (!detail.diff.isNullOrBlank()) {
+                Text(detail.diff, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            }
+            if (!detail.error.isNullOrBlank()) {
+                Text(detail.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            detail.children.forEach { child -> DetailedChildStepDetail(child, depth + 1) }
+        }
+    }
+}
+
+@Composable
+private fun TimelineCollapsibleCard(
+    title: String,
+    subtitle: String? = null,
+    statusColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodySmall)
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(subtitle, style = MaterialTheme.typography.labelSmall, color = statusColor)
+                    }
+                }
+                Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            }
+            if (expanded) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                ) { content() }
+            }
+        }
     }
 }
 
@@ -2288,7 +2681,7 @@ private fun CollapsibleCard(
 }
 
 @Composable
-private fun ApprovalCard(item: AgentChatItem, approval: AgentApproval, onRespond: (String) -> Unit) {
+private fun ApprovalCard(item: AgentTimelineEntry, approval: AgentApproval, onRespond: (String) -> Unit) {
     val actions = agentApprovalActions(approval)
     val details = agentApprovalDetails(approval)
     val isPlan = approval.kind == "plan"
@@ -2415,7 +2808,7 @@ fun GoalBanner(goal: AgentGoal, compactPalette: CompactPalette? = null) {
 
 @Composable
 private fun ElicitationCard(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     elicitation: AgentElicitationData,
     onRespond: suspend (String, String, Map<String, Any?>?) -> Boolean,
 ) {
@@ -2572,7 +2965,7 @@ private fun NoticeCard(notice: AgentNoticeData) {
 }
 
 @Composable
-private fun QuestionCard(item: AgentChatItem, onAnswer: (List<AgentQuestionAnswer>) -> Unit) {
+private fun QuestionCard(item: AgentTimelineEntry, onAnswer: (List<AgentQuestionAnswer>) -> Unit) {
     val values = remember(item.id) { mutableStateMapOf<String, String>() }
     val submitted = item.submitted
     Surface(
@@ -2670,26 +3063,22 @@ private val selectionActionInstructions = listOf(
     "语法" to "Fix the grammar in this selected text.",
 )
 
-private val appLevelCommands = listOf(
-    AgentCommand(name = "resume", description = "恢复历史会话", kind = "command"),
-    AgentCommand(name = "clear", description = "清空当前对话", kind = "command"),
-    AgentCommand(name = "btw", description = "向当前会话旁问，不打断主任务", kind = "command"),
-    AgentCommand(name = "fork", description = "复制当前会话到后台新会话", kind = "command"),
-    AgentCommand(name = "compact", description = "压缩上下文（可附说明）", argumentHint = "[说明]", kind = "command"),
-)
+/** 应用级命令是否被当前代理能力描述声明支持；未声明的操作不展示入口。 */
+private fun commandSupportedByCapabilities(agent: String, name: String): Boolean = when (name) {
+    "review" -> agentSupports(agent) { it.review }
+    "goal" -> agentSupports(agent) { it.goal }
+    "compact" -> agentSupports(agent) { it.compact }
+    "fork" -> agentSupports(agent) { it.fork }
+    "btw" -> agentSupports(agent) { it.sideQuestion }
+    "rename", "archive", "delete" -> agentSupports(agent) { it.sessionManage }
+    else -> true
+}
 
-private val codexAppLevelCommands = listOf(
-    AgentCommand(name = "review", description = "选择目标并启动代码审查", kind = "command"),
-    AgentCommand(name = "rename", description = "重命名当前会话", argumentHint = "新名称", kind = "command"),
-    AgentCommand(name = "archive", description = "归档并关闭当前会话", kind = "command"),
-    AgentCommand(name = "delete", description = "删除并关闭当前会话", kind = "command"),
-    AgentCommand(name = "goal", description = "设置、查看或清除会话目标", argumentHint = "目标文本 | clear", kind = "command"),
-)
-
+/** 命令面板项来自能力目录与当前会话命令，不写死代理专属命令列表。 */
 private fun buildSlashPalette(info: AgentSessionInfo): List<AgentCommand> {
     val result = mutableListOf<AgentCommand>()
     val seen = mutableSetOf<String>()
-    val commands = appLevelCommands + if (info.agent == "codex") codexAppLevelCommands else emptyList()
+    val commands = agentAppCommands(info.agent).filter { commandSupportedByCapabilities(info.agent, it.name) }
     for (command in commands + info.commands.orEmpty()) {
         if (command.name.isBlank() || !seen.add(command.name)) continue
         result.add(command.copy(kind = if (command.kind == "skill") "skill" else "command"))
@@ -2711,11 +3100,6 @@ private fun slashQuery(value: String): String? {
 private fun slashCommandMatch(text: String): MatchResult? =
     Regex("^/([^\\s/]+)(?:\\s+([\\s\\S]*))?$").matchEntire(text)
 
-private fun isAppLevelCommand(agent: String, name: String): Boolean {
-    if (name == "resume" || name == "clear" || name == "fork" || name == "btw" || name == "compact") return true
-    return agent == "codex" && (name == "new" || name == "stop" || name == "review" || name == "rename" || name == "archive" || name == "delete" || name == "goal")
-}
-
 private fun buildAgentInputParts(
     info: AgentSessionInfo,
     text: String,
@@ -2723,7 +3107,7 @@ private fun buildAgentInputParts(
     attachments: List<AgentAttachment>,
 ): List<AgentInputPart> {
     val parts = mutableListOf<AgentInputPart>()
-    if (commandMatch != null && info.agent == "codex") {
+    if (commandMatch != null) {
         val skill = info.skills.orEmpty().firstOrNull { it.name == commandMatch.groupValues[1] }
         if (skill != null) {
             parts.add(AgentInputPart(type = "skill", name = skill.name, path = skill.path))

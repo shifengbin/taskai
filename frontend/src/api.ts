@@ -95,10 +95,16 @@ import {
 	RespondAgentChatElicitation,
 	RewindAgentChatFiles,
 	SetAgentChatGoal,
+	SetAgentDetailWatch,
 	StartAgentChatReview,
 	ForkAgentChat,
+	GetAgentCatalog,
 	GetAgentChatBackgroundBaseURL,
 	GetAgentSession,
+	GetAgentStepDetail,
+	GetAgentTimeline,
+	GetAgentTurnFileChanges,
+	GetAgentTurnSteps,
 	InterruptAgentTurn,
 	RemoveAgentAttachment,
 	RespondAgentApproval,
@@ -110,7 +116,6 @@ import {
 	SetAgentEffort,
 	StartAgentChat,
 	SteerAgentMessage,
-	ReadAgentSessionHistory,
 	ResumeAgentChat,
 	PlanAgentTruncate,
 	TruncateAgentChat,
@@ -126,7 +131,6 @@ import {
 	ListSessionCatalog,
 	TransferSessionOwnership,
 	GetTerminalSnapshot,
-	GetAgentSessionSnapshot,
 	ListServerDirectories,
 } from '../wailsjs/go/main/App'
 import {agent as agentModel} from '../wailsjs/go/models'
@@ -136,7 +140,8 @@ import {quickinput as quickInputModel} from '../wailsjs/go/models'
 import {gitlab as gitLabModel} from '../wailsjs/go/models'
 import {EventsOff, EventsOn, Quit} from '../wailsjs/runtime/runtime'
 import type {AgentChatPermissionMode, AgentKind, ExtraInfo, ExtraInfoTemplate, GitLabCloneURLMode, GitLabConnectionDefaults, GitLabImportResult, GitLabProject, GitLabProjectListResult, LifecycleCommand, LifecycleCommandChain, LifecycleHook, LifecyclePreset, QuickInput, RealtimeStatusEvent, SettingsRecord, TaskExtraInfo, TaskGitRepository, TaskMenuCommandResult, TaskRecord, TaskTemplateValues, TerminalEvent, TerminalFontCandidate, TerminalRecord, UpdateState} from './types'
-import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentFileLink, AgentFileRewindResult, AgentHistoryPage, AgentHistorySummary, AgentInputPart, AgentMCPServer, AgentQuestionAnswer, AgentReviewTarget, AgentSessionInfo, AgentSideQuestionHistory, AgentTruncatePlan} from './agent-chat'
+import type {AgentAttachment, AgentAttachmentPathCheck, AgentEvent, AgentFileLink, AgentFileRewindResult, AgentHistorySummary, AgentInputPart, AgentMCPServer, AgentQuestionAnswer, AgentReviewTarget, AgentSessionInfo, AgentSideQuestionHistory, AgentTruncatePlan} from './agent-chat'
+import type {AgentCatalog, AgentTimelineDetailPage, AgentTimelineFileChangesPage, AgentTimelinePage, AgentTimelineStepListPage, AgentTimelineTarget, AgentTimelineView, AgentTimelineWatch} from './agent-timeline'
 import {normalizeTerminalTheme} from './terminal-theme'
 import type {PrivilegeRequestEvent, PrivilegeResolvedEvent} from './privilege-types'
 import type {AgentSessionSnapshot, RemoteAccessState, RemoteTOTPBinding, ServerDirectoryListing, SessionCatalogEntry, TerminalSnapshot} from './remote-types'
@@ -266,7 +271,12 @@ export const api = {
 	startAgentChat: (taskID: string, agent: AgentKind, command = '') => call('StartAgentChat', [taskID, agent, command], () => StartAgentChat(taskID, agent, command) as Promise<AgentSessionInfo>),
 	resumeAgentChat: (taskID: string, agent: AgentKind, sessionRef: string, command = '') => call('ResumeAgentChat', [taskID, agent, sessionRef, command], () => ResumeAgentChat(taskID, agent, sessionRef, command) as Promise<AgentSessionInfo>),
 	listAgentSessionHistory: (taskID: string) => call('ListAgentSessionHistory', [taskID], () => ListAgentSessionHistory(taskID) as Promise<AgentHistorySummary[]>),
-	readAgentSessionHistory: (taskID: string, agent: AgentKind, sessionRef: string, cursor = '') => call('ReadAgentSessionHistory', [taskID, agent, sessionRef, cursor], () => ReadAgentSessionHistory(taskID, agent, sessionRef, cursor) as Promise<AgentHistoryPage>),
+	getAgentCatalog: () => call('GetAgentCatalog', [], () => GetAgentCatalog() as Promise<AgentCatalog>),
+	getAgentTimeline: (target: AgentTimelineTarget, view: AgentTimelineView, cursor = '', limit = 0) => call('GetAgentTimeline', [target, view, cursor, limit], () => GetAgentTimeline(target, view, cursor, limit) as Promise<AgentTimelinePage>),
+	getAgentTurnSteps: (target: AgentTimelineTarget, turnID: string, cursor = '', limit = 0) => call('GetAgentTurnSteps', [target, turnID, cursor, limit], () => GetAgentTurnSteps(target, turnID, cursor, limit) as Promise<AgentTimelineStepListPage>),
+	getAgentStepDetail: (target: AgentTimelineTarget, stepID: string, cursor = '', limit = 0) => call('GetAgentStepDetail', [target, stepID, cursor, limit], () => GetAgentStepDetail(target, stepID, cursor, limit) as Promise<AgentTimelineDetailPage>),
+	getAgentTurnFileChanges: (target: AgentTimelineTarget, turnID: string) => call('GetAgentTurnFileChanges', [target, turnID], () => GetAgentTurnFileChanges(target, turnID) as Promise<AgentTimelineFileChangesPage>),
+	setAgentDetailWatch: (taskID: string, sessionID: string, watch: AgentTimelineWatch) => call('SetAgentDetailWatch', [taskID, sessionID, watch], () => SetAgentDetailWatch(taskID, sessionID, watch)),
 	checkAgentAttachmentPaths: (paths: string[]) => CheckAgentAttachmentPaths(paths) as Promise<AgentAttachmentPathCheck[]>,
 	getAgentSession: (taskID: string, sessionID: string) => call('GetAgentSession', [taskID, sessionID], () => GetAgentSession(taskID, sessionID) as Promise<AgentSessionInfo>),
 	sendAgentMessage: (taskID: string, sessionID: string, parts: AgentInputPart[]) => call('SendAgentMessage', [taskID, sessionID, parts], () => SendAgentMessage(taskID, sessionID, parts.map((part) => agentModel.InputPart.createFrom(part)))),
@@ -281,7 +291,7 @@ export const api = {
 	answerAgentQuestion: (taskID: string, sessionID: string, requestID: string, answers: AgentQuestionAnswer[]) => call('AnswerAgentQuestion', [taskID, sessionID, requestID, answers], () => AnswerAgentQuestion(taskID, sessionID, requestID, answers.map((answer) => agentModel.QuestionAnswer.createFrom(answer)))),
 	closeAgentChat: (taskID: string, sessionID: string) => call('CloseAgentChat', [taskID, sessionID], () => CloseAgentChat(taskID, sessionID)),
 	planAgentTruncate: (taskID: string, sessionID: string, messageID: string) => call('PlanAgentTruncate', [taskID, sessionID, messageID], () => PlanAgentTruncate(taskID, sessionID, messageID) as Promise<AgentTruncatePlan>),
-	truncateAgentChat: (taskID: string, sessionID: string, messageID: string) => call('TruncateAgentChat', [taskID, sessionID, messageID], () => TruncateAgentChat(taskID, sessionID, messageID) as Promise<AgentHistoryPage>),
+	truncateAgentChat: (taskID: string, sessionID: string, messageID: string) => call('TruncateAgentChat', [taskID, sessionID, messageID], () => TruncateAgentChat(taskID, sessionID, messageID) as Promise<AgentTimelinePage>),
 	validateAgentMessageAttachments: (taskID: string, sessionID: string, attachmentIDs: string[]) => call('ValidateAgentMessageAttachments', [taskID, sessionID, attachmentIDs], () => ValidateAgentMessageAttachments(taskID, sessionID, attachmentIDs)),
 	compactAgentChat: (taskID: string, sessionID: string, instruction = '') => call('CompactAgentChat', [taskID, sessionID, instruction], () => CompactAgentChat(taskID, sessionID, instruction)),
 	stopAgentChatBackgroundTask: (taskID: string, sessionID: string, backgroundTaskID: string) => call('StopAgentChatBackgroundTask', [taskID, sessionID, backgroundTaskID], () => StopAgentChatBackgroundTask(taskID, sessionID, backgroundTaskID)),
@@ -372,7 +382,6 @@ export const api = {
 	transferSessionOwnership: (kind: 'terminal' | 'agent', taskID: string, sessionID: string, expectedOwner: string) =>
 		call('TransferSessionOwnership', [kind, taskID, sessionID, expectedOwner], () => TransferSessionOwnership(kind, taskID, sessionID, expectedOwner)),
 	getTerminalSnapshot: (taskID: string, terminalID: string) => call('GetTerminalSnapshot', [taskID, terminalID], () => GetTerminalSnapshot(taskID, terminalID) as Promise<TerminalSnapshot>),
-	getAgentSessionSnapshot: (taskID: string, sessionID: string) => call('GetAgentSessionSnapshot', [taskID, sessionID], () => GetAgentSessionSnapshot(taskID, sessionID) as Promise<AgentSessionSnapshot>),
 	listServerDirectories: (path: string) => call('ListServerDirectories', [path], () => ListServerDirectories(path) as Promise<ServerDirectoryListing>),
 }
 

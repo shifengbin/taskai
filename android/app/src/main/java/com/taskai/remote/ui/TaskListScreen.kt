@@ -87,6 +87,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.taskai.remote.model.SessionCatalogEntry
 import com.taskai.remote.model.TaskMenuItem
 import com.taskai.remote.model.TaskRecord
+import com.taskai.remote.model.agentColorToken
+import com.taskai.remote.model.agentDisplayName
+import com.taskai.remote.model.agentKindForCommand
 import com.taskai.remote.net.ConnectionState
 import com.taskai.remote.state.AgentSessionRecord
 import com.taskai.remote.state.TaskAIViewModel
@@ -296,6 +299,7 @@ fun TaskListScreen(
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val terminals by viewModel.terminals.collectAsStateWithLifecycle()
     val agentSessions by viewModel.agentSessions.collectAsStateWithLifecycle()
+    val agentCatalog by viewModel.agentCatalog.collectAsStateWithLifecycle()
     val catalog by viewModel.sessionCatalog.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val localUi by viewModel.localUi.collectAsStateWithLifecycle()
@@ -322,6 +326,10 @@ fun TaskListScreen(
         Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
     }
     var activeFeedback by remember { mutableStateOf<TaskStartFeedback?>(null) }
+
+    LaunchedEffect(agentCatalog) {
+        if (agentCatalog == null) viewModel.loadAgentCatalog(silent = true)
+    }
 
     LaunchedEffect(startFeedback?.sequence) {
         val feedback = startFeedback ?: return@LaunchedEffect
@@ -542,10 +550,14 @@ fun TaskListScreen(
                                         if (record != null) onOpenTerminal(record.taskId, record.id)
                                     }
                                     "agent-chat" -> {
-                                        val agent = item.agent?.takeIf { it.isNotBlank() } ?: "claude"
-                                        scope.launch {
-                                            val record = viewModel.startAgentChat(task.id, agent, item.command.orEmpty())
-                                            if (record != null) onOpenAgent(record.id)
+                                        val agent = item.agent?.takeIf { it.isNotBlank() } ?: agentKindForCommand(item.command)
+                                        if (agent.isNullOrBlank()) {
+                                            viewModel.showErrorText("无法识别代理类型，请检查代理能力目录")
+                                        } else {
+                                            scope.launch {
+                                                val record = viewModel.startAgentChat(task.id, agent, item.command.orEmpty())
+                                                if (record != null) onOpenAgent(record.id)
+                                            }
                                         }
                                     }
                                 }
@@ -607,10 +619,14 @@ fun TaskListScreen(
                                                 if (record != null) onOpenTerminal(record.taskId, record.id)
                                             }
                                             "agent-chat" -> {
-                                                val agent = item.agent?.takeIf { it.isNotBlank() } ?: "claude"
-                                                scope.launch {
-                                                    val record = viewModel.startAgentChat(task.id, agent, item.command.orEmpty())
-                                                    if (record != null) onOpenAgent(record.id)
+                                                val agent = item.agent?.takeIf { it.isNotBlank() } ?: agentKindForCommand(item.command)
+                                                if (agent.isNullOrBlank()) {
+                                                    viewModel.showErrorText("无法识别代理类型，请检查代理能力目录")
+                                                } else {
+                                                    scope.launch {
+                                                        val record = viewModel.startAgentChat(task.id, agent, item.command.orEmpty())
+                                                        if (record != null) onOpenAgent(record.id)
+                                                    }
                                                 }
                                             }
                                         }
@@ -1457,8 +1473,12 @@ private fun AgentCard(
     val title = session.alias?.trim()?.takeIf { it.isNotEmpty() }
         ?: session.info.title?.trim()?.takeIf { it.isNotEmpty() }
         ?: "新会话"
-    val agentColor = if (session.info.agent == "codex") palette.violet else palette.cobalt
-    val agentLabel = if (session.info.agent == "codex") "Codex" else "Claude"
+    val agentColor = when (agentColorToken(session.info.agent)) {
+        "violet" -> palette.violet
+        "cobalt" -> palette.cobalt
+        else -> palette.muted
+    }
+    val agentLabel = agentDisplayName(session.info.agent)
     Box(
         modifier = Modifier
             .fillMaxWidth()

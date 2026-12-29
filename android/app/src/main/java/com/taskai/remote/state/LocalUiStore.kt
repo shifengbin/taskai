@@ -16,7 +16,7 @@ data class OpenTerminalState(
 data class OpenAgentState(
     val taskId: String = "",
     val sessionId: String = "",
-    val agent: String = "claude",
+    val agent: String = "",
     val sessionRef: String? = null,
     val alias: String? = null,
     val command: String? = null,

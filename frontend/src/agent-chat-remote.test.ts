@@ -1,65 +1,64 @@
 import {describe, expect, it} from 'vitest'
 
-import {applyAgentEvent, applyAgentReplay, createAgentChatState, type AgentEvent, type AgentChatItem} from './agent-chat'
+import {createEmptyTimelineChatState, applyAgentTimelineEvent, resolveTimelineApproval, resolveTimelineQuestion, type AgentTimelinePage} from './agent-timeline'
+import {createAgentChatStateFromTimeline} from './agent-timeline'
 
-function event(type: string, data: Record<string, unknown> = {}, seq?: number): AgentEvent {
-  return {taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type, data, seq}
-}
-
-describe('agent remote replay and ownership events', () => {
-  it('applies user.message idempotently and resolves approvals/questions', () => {
-    let state = createAgentChatState()
-    state = applyAgentEvent(state, event('user.message', {messageId: 'user-1', text: '来自手机', attachments: [{id: 'att-1', name: 'a.png', kind: 'image', size: 10}]}))
-    expect(state.items[0]).toMatchObject({id: 'user-1', kind: 'user', text: '来自手机'})
-    expect(state.items[0].attachments?.[0]).toMatchObject({id: 'att-1', name: 'a.png', copied: true})
-    state = applyAgentEvent(state, event('user.message', {messageId: 'user-1', text: '更新后的文字'}))
+describe('agent timeline remote events', () => {
+  it('applies user message and message deltas idempotently by sequence', () => {
+    let state = createEmptyTimelineChatState('compact')
+    state = applyAgentTimelineEvent(state, {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type: 'timeline.turn', seq: 1,
+      data: {turnId: 'user-1', status: 'running', startedAt: 1000, entry: {id: 'user-1', kind: 'user', text: '来自手机'}},
+    }, 'compact')
+    state = applyAgentTimelineEvent(state, {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type: 'timeline.turn', seq: 1,
+      data: {turnId: 'user-1', status: 'running', entry: {id: 'user-1', kind: 'user', text: '重复'}},
+    }, 'compact')
     expect(state.items).toHaveLength(1)
-    expect(state.items[0].text).toBe('更新后的文字')
+    expect(state.items[0]).toMatchObject({id: 'user-1', kind: 'user', text: '来自手机'})
 
-    state = applyAgentEvent(state, event('approval.requested', {requestId: 'a1', kind: 'tool', title: 'Bash', options: ['allow-once']}))
-    expect(state.pendingApprovals).toEqual(['a1'])
-    state = applyAgentEvent(state, event('approval.resolved', {requestId: 'a1', decision: 'allow-once'}))
-    expect(state.pendingApprovals).toEqual([])
+    state = applyAgentTimelineEvent(state, {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type: 'timeline.message.delta', seq: 2,
+      data: {turnId: 'user-1', messageId: 'm1', text: '回复'},
+    }, 'compact')
+    state = applyAgentTimelineEvent(state, {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type: 'timeline.message.delta', seq: 2,
+      data: {turnId: 'user-1', messageId: 'm1', text: '重复'},
+    }, 'compact')
+    expect(state.items.find((item) => item.id === 'm1')?.text).toBe('回复')
+  })
+
+  it('resolves approval and question entries and updates pending approvals', () => {
+    const page: AgentTimelinePage = {
+      view: 'compact', seq: 3, turns: [{
+        id: 'turn-1', status: 'running', entries: [
+          {id: 'a1', kind: 'approval', approval: {requestId: 'a1', kind: 'tool', title: 'Bash', options: ['allow-once']}},
+          {id: 'q1', kind: 'question', questions: [{id: 'q', question: '选择？'}]},
+        ],
+      }],
+    }
+    let state = createAgentChatStateFromTimeline(page, 'compact')
+    expect(state.pendingApprovals).toEqual(['a1', 'q1'])
+    state = resolveTimelineApproval(state, 'a1', 'allow-once')
+    expect(state.pendingApprovals).toEqual(['q1'])
     expect(state.items.find((item) => item.id === 'a1')).toMatchObject({decision: 'allow-once'})
-
-    state = applyAgentEvent(state, event('question.requested', {requestId: 'q1', questions: [{id: 'q', question: '选择？'}]}))
-    state = applyAgentEvent(state, event('question.answered', {requestId: 'q1'}))
+    state = resolveTimelineQuestion(state, 'q1')
     expect(state.pendingApprovals).toEqual([])
     expect(state.items.find((item) => item.id === 'q1')).toMatchObject({submitted: true})
   })
 
-  it('merges history with replay without duplicating existing messages or reasoning', () => {
-    const history: AgentChatItem[] = [
-      {id: 'h-user-1', kind: 'user', text: '历史问题'},
-      {id: 'h-reasoning-1', kind: 'reasoning', text: '历史思考'},
-      {id: 'm1:0', kind: 'assistant', text: '历史回答'},
-      {id: 'tool-1', kind: 'tool', name: 'shell', title: 'ls', status: 'success', output: 'done'},
-    ]
-    const events: AgentEvent[] = [
-      event('user.message', {messageId: 'user-1', text: '历史问题'}, 1),
-      event('reasoning.delta', {itemId: 'm1:0', text: '历史'}, 2),
-      event('reasoning.completed', {itemId: 'uuid-1:0', text: '历史思考'}, 3),
-      event('message.delta', {itemId: 'm1:0', text: '历史'}, 4),
-      event('message.completed', {itemId: 'uuid-1:0', text: '历史回答'}, 5),
-      event('tool.started', {itemId: 'tool-1', name: 'shell', title: 'ls', status: 'running'}, 6),
-      event('tool.completed', {itemId: 'tool-1', name: 'shell', title: 'ls', status: 'success', output: 'done'}, 7),
-      event('message.delta', {itemId: 'm2', text: '当前'}, 8),
-      event('message.completed', {itemId: 'm2', text: '当前回复'}, 9),
-      event('user.message', {messageId: 'user-2', text: '新问题'}, 10),
-    ]
-    const state = applyAgentReplay(history, events)
-    expect(state.items.map((item) => [item.kind, item.text ?? item.output])).toEqual([
-      ['user', '历史问题'],
-      ['reasoning', '历史思考'],
-      ['assistant', '历史回答'],
-      ['tool', 'done'],
-      ['assistant', '当前回复'],
-      ['user', '新问题'],
-    ])
-  })
-
-  it('tracks session status changes for remote resolution events', () => {
-    const requested = applyAgentEvent(createAgentChatState(), event('question.requested', {requestId: 'q1', questions: []}))
-    expect(requested.pendingApprovals).toEqual(['q1'])
+  it('replaces detailed entries on timeline.entries and keeps step details', () => {
+    let state = createEmptyTimelineChatState('detailed')
+    state = applyAgentTimelineEvent(state, {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type: 'timeline.entries', seq: 1,
+      data: {turnId: 'turn-1', entries: [{id: 'tool-1', kind: 'tool', title: 'ls', status: 'success'}]},
+    }, 'detailed')
+    state = applyAgentTimelineEvent(state, {
+      taskId: 'task-1', sessionId: 'session-1', agent: 'claude', type: 'timeline.detail', seq: 2,
+      data: {turnId: 'turn-1', stepId: 'tool-1', kind: 'tool', tool: {itemId: 'tool-1', output: 'file.txt'}},
+    }, 'detailed')
+    expect(state.turns?.[0].entries?.[0].id).toBe('tool-1')
+    expect(state.stepDetails?.['tool-1'].output).toBe('file.txt')
+    expect(state.items[0].output).toBe('file.txt')
   })
 })

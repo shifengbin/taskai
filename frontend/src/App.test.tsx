@@ -5,6 +5,7 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 
 import {loadAgentHistory, saveAgentHistory} from './agent-history'
 import {saveAgentOpenState} from './agent-session-state'
+import {builtinAgentCatalog} from './test/agentCatalog'
 
 class MemoryStorage implements Storage {
   private values = new Map<string, string>()
@@ -90,6 +91,12 @@ const bindings = vi.hoisted(() => ({
   SendAgentMessage: vi.fn(),
   ListAgentSessionHistory: vi.fn(),
   ReadAgentSessionHistory: vi.fn(),
+  GetAgentCatalog: vi.fn(),
+  GetAgentTimeline: vi.fn(),
+  GetAgentTurnSteps: vi.fn(),
+  GetAgentStepDetail: vi.fn(),
+  GetAgentTurnFileChanges: vi.fn(),
+  SetAgentDetailWatch: vi.fn(),
   PlanAgentTruncate: vi.fn(),
   TruncateAgentChat: vi.fn(),
   ValidateAgentMessageAttachments: vi.fn(),
@@ -293,6 +300,52 @@ function dispatchPointerEvent(target: Element, type: string, pointerId: number, 
   fireEvent(target, event)
 }
 
+function historyPageToTimelinePage(page: any, target: any, view: 'compact' | 'detailed') {
+  const turns: any[] = []
+  let current: any
+  for (const item of page?.items ?? []) {
+    if (!current || item.kind === 'user') {
+      current = {id: item.id ?? `turn-${turns.length}`, status: 'completed', entries: []}
+      turns.push(current)
+    }
+    current.entries.push({
+      id: item.id,
+      kind: item.kind,
+      text: item.text,
+      title: item.title,
+      name: item.name,
+      status: item.status,
+      filePath: item.filePath,
+      additions: item.additions,
+      deletions: item.deletions,
+      approval: item.request,
+      questions: item.questions,
+      elicitation: item.elicitation,
+      notice: item.notice,
+      compaction: item.compaction,
+      decision: item.decision,
+      submitted: item.submitted,
+    })
+  }
+  return {
+    view,
+    info: target?.sessionRef
+      ? {
+        id: target?.sessionId ?? `history-${target?.agent}-${target?.sessionRef}`,
+        taskId: target?.taskId ?? '',
+        agent: target?.agent ?? 'claude',
+        sessionRef: target?.sessionRef,
+      }
+      : undefined,
+    state: {plan: page?.plan, readOnly: false},
+    turns,
+    nextCursor: page?.nextCursor ?? '',
+    hasMore: Boolean(page?.hasMore),
+    seq: 0,
+    plan: page?.plan,
+  }
+}
+
 describe('App confirmation flows', () => {
   afterEach(cleanup)
 
@@ -321,6 +374,17 @@ describe('App confirmation flows', () => {
 	bindings.ListTerminalFonts.mockResolvedValue([{family: '', spacing: 'mono'}])
 		bindings.HasTaskGitWorkspace.mockResolvedValue(false)
 		bindings.ListSessionCatalog.mockResolvedValue([])
+		bindings.GetAgentCatalog.mockResolvedValue(builtinAgentCatalog)
+		bindings.GetAgentTimeline.mockImplementation(async (target: any, view: 'compact' | 'detailed', cursor = '') => {
+			const page = await bindings.ReadAgentSessionHistory(target?.taskId ?? '', target?.agent ?? 'claude', target?.sessionRef ?? '', cursor ?? '')
+			return historyPageToTimelinePage(page, target, view)
+		})
+		bindings.GetAgentTurnSteps.mockResolvedValue({turnId: '', steps: [], nextCursor: '', hasMore: false})
+		bindings.GetAgentStepDetail.mockImplementation(async (_target: any, stepId: string) => ({
+			detail: {stepId, kind: 'tool', status: 'success'}, nextCursor: '', hasMore: false, truncated: false, seq: 0,
+		}))
+		bindings.GetAgentTurnFileChanges.mockResolvedValue({turnId: '', files: [], summary: {fileCount: 0, additions: 0, deletions: 0}})
+		bindings.SetAgentDetailWatch.mockResolvedValue(undefined)
 		bindings.ListTaskGitRepositories.mockResolvedValue([])
 		bindings.CommitTaskGitRepository.mockResolvedValue(undefined)
 		bindings.PublishTaskGitRepository.mockResolvedValue(undefined)
@@ -5499,7 +5563,8 @@ describe('App confirmation flows', () => {
       throw new Error('未注册代理事件监听器')
     }
     act(() => agentEventListener?.({
-      taskId: 'task-1', sessionId: 'other-session', agent: 'claude', type: 'message.delta', data: {itemId: 'item-1', text: '后台内容'},
+      taskId: 'task-1', sessionId: 'other-session', agent: 'claude', type: 'timeline.message.delta', seq: 1,
+      data: {turnId: 'turn-other', messageId: 'item-1', text: '后台内容'},
     }))
     await waitFor(() => expect(keepAlivePropsLog.entries.length).toBeGreaterThan(beforeCount))
     const after = stableEntries().at(-1)
@@ -5810,10 +5875,16 @@ describe('App confirmation flows', () => {
 			id: 'truncate-session', taskId: 'task-1', agent: 'claude', state: 'working', mode: 'bypass', sessionRef: 'ref-truncate',
 		})
 		bindings.TruncateAgentChat.mockResolvedValue({
-			items: [
-				{id: 'u1', kind: 'user', text: '保留的第一句'},
-				{id: 'a1', kind: 'assistant', text: '回复一'},
-			],
+			view: 'detailed',
+			seq: 1,
+			turns: [{
+				id: 'u1',
+				status: 'completed',
+				entries: [
+					{id: 'u1', kind: 'user', text: '保留的第一句'},
+					{id: 'a1', kind: 'assistant', text: '回复一'},
+				],
+			}],
 			nextCursor: '',
 			hasMore: false,
 		})

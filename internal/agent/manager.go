@@ -38,7 +38,9 @@ type EnvironmentProvider func(taskID, sessionID, agentKind string) []string
 
 type Manager struct {
 	publish             func(Event)
+	timelinePublish     func(Event)
 	environmentProvider EnvironmentProvider
+	taskDirectory       func(taskID string) (string, error)
 
 	mu       sync.Mutex
 	sessions map[string]*Session
@@ -60,6 +62,20 @@ func NewManager(publish func(Event)) *Manager {
 func (manager *Manager) SetEnvironmentProvider(provider EnvironmentProvider) {
 	manager.mu.Lock()
 	manager.environmentProvider = provider
+	manager.mu.Unlock()
+}
+
+// SetTimelinePublisher 设置时间线视图事件推送函数。
+func (manager *Manager) SetTimelinePublisher(publish func(Event)) {
+	manager.mu.Lock()
+	manager.timelinePublish = publish
+	manager.mu.Unlock()
+}
+
+// SetTaskDirectoryResolver 设置按任务 ID 解析操作目录的函数，用于读取历史会话时间线。
+func (manager *Manager) SetTaskDirectoryResolver(resolver func(taskID string) (string, error)) {
+	manager.mu.Lock()
+	manager.taskDirectory = resolver
 	manager.mu.Unlock()
 }
 
@@ -106,6 +122,9 @@ func (manager *Manager) ForkWithOwner(owner, taskID, sessionID string) (SessionI
 	sourceRef := source.sessionRef
 	unavailable := source.closed || source.state == StateExited || strings.TrimSpace(sourceRef) == ""
 	source.mu.Unlock()
+	if !agentSupports(agentKind, func(capabilities AgentCapabilityFlags) bool { return capabilities.Fork }) {
+		return SessionInfo{}, agentUnsupportedError(agentKind, "复制会话", "")
+	}
 	if unavailable || !sessionHasConversation(agentKind, directory, sourceRef) {
 		return SessionInfo{}, errors.New("当前会话还没有可复制的内容，请先发送一条消息")
 	}
@@ -122,6 +141,9 @@ func (manager *Manager) AskSideQuestion(taskID, sessionID, question string, hist
 	session.mu.Lock()
 	agentKind := session.Agent
 	session.mu.Unlock()
+	if !agentSupports(agentKind, func(capabilities AgentCapabilityFlags) bool { return capabilities.SideQuestion }) {
+		return "", agentUnsupportedError(agentKind, "旁问", "")
+	}
 	if agentKind == AgentCodex {
 		return session.askCodexSideQuestion(question)
 	}
@@ -143,10 +165,10 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 	if strings.TrimSpace(directory) == "" {
 		return SessionInfo{}, errors.New("代理工作目录不能为空")
 	}
-	if agentKind != AgentClaude && agentKind != AgentCodex {
+	if !IsRegisteredAgent(agentKind) {
 		return SessionInfo{}, fmt.Errorf("不支持的代理类型: %q", agentKind)
 	}
-	if !settings.AgentChatPermissionModeSupported(agentKind, mode) {
+	if !agentPermissionModeSupported(agentKind, string(mode)) {
 		return SessionInfo{}, fmt.Errorf("不支持的代理权限模式: %q", mode)
 	}
 
@@ -155,8 +177,9 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 		manager.mu.Unlock()
 		return SessionInfo{}, ErrTaskClosing
 	}
+	sessionID := newSessionID()
 	session := &Session{
-		ID:                  newSessionID(),
+		ID:                  sessionID,
 		TaskID:              taskID,
 		owner:               owner,
 		Agent:               agentKind,
@@ -168,7 +191,9 @@ func (manager *Manager) startSession(owner, taskID, directory, agentKind string,
 		resumeRef:           resumeRef,
 		forkRef:             strings.TrimSpace(forkRef),
 		publish:             manager.publish,
+		timelinePublish:     manager.timelinePublish,
 		environmentProvider: manager.environmentProvider,
+		timeline:            newTimeline(taskID, sessionID, agentKind),
 		state:               StateStarting,
 		suppressAgentEvents: resumeRef != "" || strings.TrimSpace(forkRef) != "",
 		done:                make(chan struct{}),
@@ -428,6 +453,9 @@ func (manager *Manager) StopTask(taskID, sessionID, backgroundTaskID string) err
 	if session == nil {
 		return errors.New("代理会话不存在")
 	}
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.BackgroundTaskStop }) {
+		return agentUnsupportedError(session.Agent, "停止后台任务", "")
+	}
 	return session.StopTask(backgroundTaskID)
 }
 
@@ -436,6 +464,9 @@ func (manager *Manager) Compact(taskID, sessionID, instruction string) error {
 	session := manager.session(taskID, sessionID)
 	if session == nil {
 		return errors.New("代理会话不存在")
+	}
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.Compact }) {
+		return agentUnsupportedError(session.Agent, "压缩上下文", "")
 	}
 	return session.Compact(instruction)
 }
@@ -523,7 +554,10 @@ type Session struct {
 	Command             string
 	Mode                settings.AgentChatPermissionMode
 	publish             func(Event)
+	timelinePublish     func(Event)
 	environmentProvider EnvironmentProvider
+	timeline            *Timeline
+	emitMu              sync.Mutex
 	resumeRef           string
 	forkRef             string
 	replayMu            sync.Mutex
@@ -1470,6 +1504,8 @@ func (session *Session) writeJSON(value any) error {
 }
 
 func (session *Session) emit(eventType string, payload any) {
+	session.emitMu.Lock()
+	defer session.emitMu.Unlock()
 	session.mu.Lock()
 	suppress := session.suppressAgentEvents && suppressesResumedEvent(eventType)
 	session.mu.Unlock()
@@ -1488,6 +1524,13 @@ func (session *Session) emit(eventType string, payload any) {
 		Data:      data,
 	}
 	session.recordReplay(&event)
+	if session.timeline != nil {
+		for _, timelineEvent := range session.timeline.Apply(event) {
+			if session.timelinePublish != nil {
+				session.timelinePublish(timelineEvent)
+			}
+		}
+	}
 	session.publish(event)
 }
 

@@ -293,6 +293,17 @@ func parseClaudeHistory(path string) ([]HistoryItem, *PlanState, error) {
 		if json.Unmarshal(line, &entry) != nil || entry.IsMeta || entry.IsSidechain {
 			return nil
 		}
+		itemStart := len(items)
+		defer func() {
+			if timestamp := parseHistoryTime(entry.Timestamp); !timestamp.IsZero() {
+				millis := timestamp.UnixMilli()
+				for index := itemStart; index < len(items); index++ {
+					if items[index].Timestamp == 0 {
+						items[index].Timestamp = millis
+					}
+				}
+			}
+		}()
 		switch entry.Type {
 		case "user":
 			blocks, text := claudeHistoryBlocks(entry.Message.Content)

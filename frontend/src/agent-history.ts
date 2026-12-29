@@ -111,7 +111,7 @@ function historyStorage(): Storage | undefined {
 function parseHistoryRecord(raw: string): AgentHistoryRecord | undefined {
   try {
     const value = JSON.parse(raw) as Partial<AgentHistoryRecord>
-    if (!value || typeof value.taskId !== 'string' || (value.agent !== 'claude' && value.agent !== 'codex') || typeof value.sessionRef !== 'string' || !value.sessionRef) {
+    if (!value || typeof value.taskId !== 'string' || typeof value.agent !== 'string' || !value.agent || typeof value.sessionRef !== 'string' || !value.sessionRef) {
       return undefined
     }
     return {

@@ -158,25 +158,12 @@ func NormalizeAgentChatPermissionMode(mode AgentChatPermissionMode) AgentChatPer
 
 // AgentChatPermissionModes 返回指定代理支持的会话权限模式，顺序即界面展示顺序。
 func AgentChatPermissionModes(agentKind string) []AgentChatPermissionMode {
-	switch agentKind {
-	case AgentKindClaude:
-		return []AgentChatPermissionMode{
-			AgentChatPermissionModeBypass,
-			AgentChatPermissionModeApproval,
-			AgentChatPermissionModeAcceptEdits,
-			AgentChatPermissionModePlan,
-			AgentChatPermissionModeDontAsk,
-			AgentChatPermissionModeAuto,
+	for _, definition := range AgentMenuDefinitions() {
+		if definition.Agent == agentKind {
+			return append([]AgentChatPermissionMode(nil), definition.PermissionModes...)
 		}
-	case AgentKindCodex:
-		return []AgentChatPermissionMode{
-			AgentChatPermissionModeBypass,
-			AgentChatPermissionModeApproval,
-			AgentChatPermissionModeReadOnly,
-		}
-	default:
-		return nil
 	}
+	return nil
 }
 
 // AgentChatPermissionModeSupported 判断模式是否属于指定代理的会话模式表。
@@ -222,8 +209,8 @@ func normalizeAgentPreferences(values map[string]string) map[string]string {
 	if len(values) == 0 {
 		return nil
 	}
-	normalized := make(map[string]string, 2)
-	for _, agent := range []string{AgentKindClaude, AgentKindCodex} {
+	normalized := make(map[string]string, len(values))
+	for _, agent := range RegisteredAgentKinds() {
 		value := strings.TrimSpace(values[agent])
 		if value == "" || len(value) > maxAgentModelLength {
 			continue
@@ -1440,8 +1427,8 @@ func normalizeTaskMenuItems(items []TaskMenuItem) ([]TaskMenuItem, error) {
 				item.Command = ""
 			} else {
 				agentKind := strings.TrimSpace(item.Agent)
-				if agentKind != AgentKindCodex && agentKind != AgentKindClaude {
-					return nil, fmt.Errorf("代理聊天菜单项必须指定 claude 或 codex: %q", item.Agent)
+				if !registeredAgentKind(agentKind) {
+					return nil, fmt.Errorf("代理聊天菜单项必须指定已注册代理（当前为 claude 或 codex）: %q", item.Agent)
 				}
 				item.Agent = agentKind
 				item.Command = strings.TrimSpace(item.Command)

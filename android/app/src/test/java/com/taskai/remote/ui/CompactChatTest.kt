@@ -1,74 +1,25 @@
 package com.taskai.remote.ui
 
-import com.taskai.remote.model.AgentChatItem
+import com.taskai.remote.model.AgentFileChangesSummary
+import com.taskai.remote.model.AgentLatestStep
 import com.taskai.remote.model.AgentSessionInfo
+import com.taskai.remote.model.AgentStepsSummary
+import com.taskai.remote.model.AgentTimelineEntry
+import com.taskai.remote.model.AgentTimelineTurn
 import com.taskai.remote.state.AgentSessionRecord
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
+import com.taskai.remote.state.AgentStepDetailState
+import com.taskai.remote.state.AgentTimelineState
+import com.taskai.remote.state.applyStepDetailPage
+import com.taskai.remote.model.AgentDetailPage
+import com.taskai.remote.model.AgentTimelineStepDetail
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompactChatTest {
-    private fun item(id: String, kind: String, text: String? = null, status: String? = null, diff: String? = null, input: JsonObject? = null) =
-        AgentChatItem(id = id, kind = kind, text = text, status = status, diff = diff, input = input)
-
     @Test
-    fun groupCompactActivityAggregatesConsecutiveReasoningAndTools() {
-        val items = listOf(
-            item("a1", "assistant", "回答"),
-            item("r0", "reasoning", "   "),
-            item("r1", "reasoning", "思考一"),
-            item("t1", "tool", status = "completed"),
-            item("t2", "tool", status = "running", diff = "@@\n+new"),
-            item("a2", "assistant", "第二个回答"),
-            item("u1", "user", "消息"),
-            item("t3", "tool", status = "error"),
-        )
-        val entries = groupCompactAgentActivity(items)
-        assertEquals(5, entries.size)
-        assertTrue(entries[0] is CompactChatEntry.Item)
-        val firstActivity = entries[1] as CompactChatEntry.Activity
-        assertEquals(listOf("r1", "t1", "t2"), firstActivity.steps.map { it.id })
-        assertEquals("compact-activity-r1", firstActivity.key)
-        assertEquals("a2", (entries[2] as CompactChatEntry.Item).item.id)
-        assertEquals("u1", (entries[3] as CompactChatEntry.Item).item.id)
-        val trailing = entries[4] as CompactChatEntry.Activity
-        assertEquals(listOf("t3"), trailing.steps.map { it.id })
-    }
-
-    @Test
-    fun groupCompactActivityTrailingToolBecomesOwnActivity() {
-        val entries = groupCompactAgentActivity(
-            listOf(item("a1", "assistant", "回答"), item("t1", "tool", status = "running")),
-        )
-        assertEquals(2, entries.size)
-        val activity = entries[1] as CompactChatEntry.Activity
-        assertEquals(listOf("t1"), activity.steps.map { it.id })
-    }
-
-    @Test
-    fun toolExecutionSummaryPrefersDescriptionThenCommandThenTitle() {
-        val described = item(
-            "t1", "tool",
-            input = buildJsonObject { put("description", JsonPrimitive("运行测试")) },
-        )
-        assertEquals("运行测试", compactToolExecutionSummary(described))
-
-        val command = item(
-            "t2", "tool",
-            input = buildJsonObject { put("command", JsonPrimitive("go test ./...")) },
-        )
-        assertEquals("go test ./...", compactToolExecutionSummary(command))
-
-        val title = item("t3", "tool", text = null).copy(title = "bash")
-        assertEquals("bash", compactToolExecutionSummary(title))
-        assertEquals("工具", compactToolExecutionSummary(item("t4", "tool")))
-    }
-
-    @Test
-    fun diffParsingAndCountsMatchWebRules() {
+    fun diffParsingSplitsHeadersHunksAndChanges() {
         val diff = """
             diff --git a/a.txt b/a.txt
             --- a/a.txt
@@ -85,7 +36,8 @@ class CompactChatTest {
         assertEquals("context", lines[4].kind)
         assertEquals("del", lines[5].kind)
         assertEquals("add", lines[6].kind)
-        assertEquals(2 to 1, compactDiffCounts(lines))
+        assertEquals(2, lines.count { it.kind == "add" })
+        assertEquals(1, lines.count { it.kind == "del" })
     }
 
     @Test
@@ -94,6 +46,52 @@ class CompactChatTest {
         assertEquals("59 秒", formatCompactDuration(59_400))
         assertEquals("1 分 00 秒", formatCompactDuration(60_000))
         assertEquals("2 分 05 秒", formatCompactDuration(125_000))
+    }
+
+    @Test
+    fun compactSummaryVisibilityMatchesRunningAndCompletedRules() {
+        val user = AgentTimelineEntry(id = "u1", kind = "user", text = "你好")
+        val runningEmpty = AgentTimelineTurn(id = "t1", status = "running", entries = listOf(user))
+        assertTrue(compactShowRunningActivity(runningEmpty, true))
+        assertFalse(compactShowRunningActivity(runningEmpty, false))
+        assertFalse(compactShowRunningActivity(runningEmpty.copy(entries = emptyList()), true))
+        val runningWithSteps = runningEmpty.copy(stepsSummary = AgentStepsSummary(stepCount = 2, status = "running"))
+        assertTrue(compactShowRunningActivity(runningWithSteps, false))
+        assertFalse(compactShowCompletedSummary(runningWithSteps))
+
+        val completedEmpty = AgentTimelineTurn(id = "t2", status = "completed", entries = listOf(user))
+        assertFalse(compactShowCompletedSummary(completedEmpty))
+        assertTrue(compactShowCompletedSummary(completedEmpty.copy(stepsSummary = AgentStepsSummary(stepCount = 1))))
+        assertTrue(
+            compactShowCompletedSummary(
+                completedEmpty.copy(fileChanges = AgentFileChangesSummary(fileCount = 1, additions = 2, deletions = 1)),
+            ),
+        )
+    }
+
+    @Test
+    fun compactActivityTextFollowsLatestStepState() {
+        assertEquals("思考中…", compactActivityText(null))
+        assertEquals(
+            "先检查目录结构",
+            compactActivityText(AgentStepsSummary(latestStep = AgentLatestStep(kind = "reasoning", title = "先检查目录结构", status = "running"))),
+        )
+        assertEquals(
+            "思考中…",
+            compactActivityText(AgentStepsSummary(latestStep = AgentLatestStep(kind = "reasoning", title = "", status = "running"))),
+        )
+        assertEquals(
+            "正在执行：go test ./...",
+            compactActivityText(AgentStepsSummary(latestStep = AgentLatestStep(kind = "tool", title = "go test ./...", status = "running"))),
+        )
+        assertEquals(
+            "正在分析刚才的工具结果…",
+            compactActivityText(AgentStepsSummary(latestStep = AgentLatestStep(kind = "tool", title = "ls", status = "success"))),
+        )
+        assertEquals(
+            "一个工具步骤失败；正在查看结果并决定下一步尝试什么…",
+            compactActivityText(AgentStepsSummary(latestStep = AgentLatestStep(kind = "tool", title = "ls", status = "error"))),
+        )
     }
 
     @Test
@@ -115,6 +113,25 @@ class CompactChatTest {
 
         val withRef = idle.copy(info = idle.info.copy(sessionRef = "abcdef1234567890"))
         assertEquals("会话 abcdef12…", agentSessionStatusLabel(withRef))
+    }
+
+    @Test
+    fun stepDetailRetryAndContinuationStatesAreIndependentPerStep() {
+        val state = AgentTimelineState()
+            .copy(stepDetails = mapOf("s1" to AgentStepDetailState(loading = true), "s2" to AgentStepDetailState(error = "加载失败")))
+        assertTrue(state.stepDetails["s1"]?.loading == true)
+        assertEquals("加载失败", state.stepDetails["s2"]?.error)
+
+        val withDetail = applyStepDetailPage(
+            state.copy(stepDetails = state.stepDetails + ("s1" to AgentStepDetailState(detail = AgentTimelineStepDetail(stepId = "s1", kind = "tool", output = "第一段"), nextCursor = "output:5", hasMore = true))),
+            "s1",
+            AgentDetailPage(detail = AgentTimelineStepDetail(stepId = "s1", kind = "tool", output = "第二段"), nextCursor = "", hasMore = false),
+            "output:5",
+        )
+        assertEquals("第一段第二段", withDetail.stepDetails["s1"]?.detail?.output)
+        assertEquals(false, withDetail.stepDetails["s1"]?.hasMore)
+        assertEquals(false, withDetail.stepDetails["s1"]?.loading)
+        assertEquals("加载失败", withDetail.stepDetails["s2"]?.error)
     }
 
     @Test

@@ -20,6 +20,8 @@ import {
 
 import {defaultTaskColor, defaultTaskMenuItems, realtimeStatusLabel, terminalRealtimeStatus, type AgentKind, type RealtimeStatus, type TaskMenuItem, type TaskRecord, type TaskStatus, type TerminalRecord} from '../types'
 import type {AgentSessionRecord, AgentSessionStatus} from '../agent-chat'
+import {agentKindLabel} from '../agent-chat'
+import {agentColorToken} from '../agent-capabilities'
 import type {SessionCatalogEntry} from '../remote-types'
 import {canDeleteTaskRecord} from '../state'
 import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAvatar'
@@ -787,7 +789,7 @@ export function TaskTree({
                               {sessionTitle}
                             </span>
                           )}
-                          <span className={cn('shrink-0 rounded px-1 text-xs font-bold leading-4', session.agent === 'codex' ? 'bg-snap-violet/10 text-snap-violet' : 'bg-snap-cobalt/10 text-snap-cobalt')}>{agentSessionLabel(session.agent)}</span>
+                          <span className={cn('shrink-0 rounded px-1 text-xs font-bold leading-4', agentColorToken(session.agent, 'cobalt') === 'violet' ? 'bg-snap-violet/10 text-snap-violet' : 'bg-snap-cobalt/10 text-snap-cobalt')}>{agentSessionLabel(session.agent)}</span>
                           </div>
                           <span className="taskai-agent-session-status block truncate text-xs leading-4 text-snap-muted">{sessionStatusLabel}</span>
                         </div>
@@ -1016,7 +1018,7 @@ function foreignSessionStatusLabel(entry: SessionCatalogEntry): string {
 }
 
 function agentSessionLabel(agent: AgentKind): string {
-	return agent === 'codex' ? 'Codex' : 'Claude'
+	return agentKindLabel(agent)
 }
 
 /** 任务列表中代理会话头像根据会话状态切换表情，与聊天窗口保持同一个 seed。 */

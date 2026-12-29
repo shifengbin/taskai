@@ -846,6 +846,9 @@ func (session *Session) handleClaudeConversationReset(line []byte) {
 	state := session.state
 	session.mu.Unlock()
 
+	if session.timeline != nil {
+		session.timeline.Reset()
+	}
 	session.resetClaudePlan()
 	if tracker := session.claudeTaskTracker(); tracker.ClearFinished() {
 		session.emitTasks(tracker)

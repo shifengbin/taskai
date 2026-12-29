@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
@@ -93,23 +94,36 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import com.taskai.remote.model.AgentApproval
 import com.taskai.remote.model.AgentAttachment
-import com.taskai.remote.model.AgentChatItem
 import com.taskai.remote.model.AgentElicitationData
 import com.taskai.remote.model.AgentElicitationField
+import com.taskai.remote.model.AgentFileChange
+import com.taskai.remote.model.AgentFileChangesSummary
 import com.taskai.remote.model.AgentNoticeData
 import com.taskai.remote.model.AgentQuestion
 import com.taskai.remote.model.AgentQuestionAnswer
+import com.taskai.remote.model.AgentStepsSummary
 import com.taskai.remote.model.AgentTaskEntry
+import com.taskai.remote.model.AgentTimelineEntry
+import com.taskai.remote.model.AgentTimelineStep
+import com.taskai.remote.model.AgentTimelineStepDetail
+import com.taskai.remote.model.AgentTimelineTurn
 import com.taskai.remote.model.agentApprovalActions
 import com.taskai.remote.model.agentApprovalDetails
 import com.taskai.remote.model.agentDecisionLabel
+import com.taskai.remote.model.agentDisplayName
 import com.taskai.remote.model.agentPermissionModeLabel
 import com.taskai.remote.model.agentPermissionModeOptions
+import com.taskai.remote.model.agentSupports
 import com.taskai.remote.model.buildElicitationContent
+import com.taskai.remote.state.AgentFileChangesState
 import com.taskai.remote.state.AgentSessionRecord
+import com.taskai.remote.state.AgentStepDetailState
+import com.taskai.remote.state.AgentTimelineState
+import com.taskai.remote.state.AgentTurnStepsState
 import com.taskai.remote.state.QueuedAgentMessage
 import com.taskai.remote.state.TaskAIViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
@@ -243,65 +257,9 @@ fun compactAvatarMood(session: AgentSessionRecord): String = when {
 
 fun compactAvatarSeed(session: AgentSessionRecord): String = "${session.info.agent}:${session.id}"
 
-// ------------------------- 活动聚合与工具摘要 -------------------------
+// ------------------------- 时间线步骤展示辅助 -------------------------
 
-sealed interface CompactChatEntry {
-    data class Item(val item: AgentChatItem) : CompactChatEntry
-    data class Activity(val key: String, val steps: List<AgentChatItem>) : CompactChatEntry
-}
-
-private fun isCompactActivityItem(item: AgentChatItem): Boolean =
-    item.kind == "reasoning" || item.kind == "tool"
-
-/** 与网页端 groupCompactAgentActivity 一致：连续思考和工具聚合为一个活动块。 */
-fun groupCompactAgentActivity(items: List<AgentChatItem>): List<CompactChatEntry> {
-    val entries = mutableListOf<CompactChatEntry>()
-    var index = 0
-    while (index < items.size) {
-        val item = items[index]
-        if (!isCompactActivityItem(item)) {
-            entries.add(CompactChatEntry.Item(item))
-            index += 1
-            continue
-        }
-        val steps = mutableListOf<AgentChatItem>()
-        var next = index
-        while (next < items.size && isCompactActivityItem(items[next])) {
-            val candidate = items[next]
-            if (candidate.kind == "reasoning" && candidate.text?.trim().isNullOrEmpty()) {
-                next += 1
-                continue
-            }
-            steps.add(candidate)
-            next += 1
-        }
-        if (steps.isNotEmpty()) {
-            entries.add(CompactChatEntry.Activity("compact-activity-${steps.first().id}", steps))
-        }
-        index = next
-    }
-    return entries
-}
-
-fun compactToolExecutionSummary(tool: AgentChatItem): String {
-    val input = tool.input as? kotlinx.serialization.json.JsonObject
-    val description = (input?.get("description") as? JsonPrimitive)?.content?.trim().orEmpty()
-    if (description.isNotEmpty()) return compactOneLine(description, 120)
-    val candidates = listOfNotNull(
-        tool.title,
-        (input?.get("command") as? JsonPrimitive)?.content,
-        (input?.get("file_path") as? JsonPrimitive)?.content,
-        (input?.get("pattern") as? JsonPrimitive)?.content,
-        tool.name,
-    )
-    return compactOneLine(candidates.firstOrNull { it.isNotBlank() } ?: "工具", 30)
-}
-
-private fun compactOneLine(value: String, limit: Int): String {
-    val single = value.replace(Regex("\\s+"), " ").trim()
-    return if (single.length > limit) single.take(limit) + "…" else single
-}
-
+/** 渲染差异文本时按行区分新增、删除、上下文与 hunk。 */
 data class CompactDiffLine(val kind: String, val text: String)
 
 fun compactDiffLines(diff: String): List<CompactDiffLine> {
@@ -316,44 +274,46 @@ fun compactDiffLines(diff: String): List<CompactDiffLine> {
     }
 }
 
-fun compactDiffCounts(lines: List<CompactDiffLine>): Pair<Int, Int> {
-    var additions = 0
-    var deletions = 0
-    for (line in lines) {
-        if (line.kind == "add") additions += 1
-        if (line.kind == "del") deletions += 1
-    }
-    return additions to deletions
-}
-
 fun formatCompactDuration(ms: Long): String {
     val totalSeconds = maxOf(0L, Math.round(ms / 1000.0))
     if (totalSeconds < 60) return "$totalSeconds 秒"
     return "${totalSeconds / 60} 分 ${String.format("%02d", totalSeconds % 60)} 秒"
 }
 
-private data class CompactChangeTotals(val changed: Boolean, val additions: Int, val deletions: Int)
-
-private fun compactStepChangeTotals(steps: List<AgentChatItem>): CompactChangeTotals {
-    var additions = 0
-    var deletions = 0
-    var changed = false
-    for (step in steps) {
-        if (step.kind != "tool") continue
-        val hasDiff = !step.diff.isNullOrBlank()
-        val isFileChange = hasDiff || step.name == "file-change"
-        if (!isFileChange) continue
-        val derived = if (hasDiff) compactDiffCounts(compactDiffLines(step.diff.orEmpty())) else (0 to 0)
-        additions += step.additions ?: derived.first
-        deletions += step.deletions ?: derived.second
-        changed = true
-    }
-    return CompactChangeTotals(changed, additions, deletions)
+private fun compactStepLabel(step: AgentTimelineStep): String = when {
+    step.kind == "reasoning" -> "思考"
+    step.name == "file-change" || step.fileChange -> "文件修改"
+    else -> "工具"
 }
 
-private fun compactToolFailed(tool: AgentChatItem): Boolean = tool.status == "error" || tool.status == "failed" || tool.status == "declined"
+private fun compactStepTitle(step: AgentTimelineStep): String =
+    step.summary?.takeIf { it.isNotBlank() }
+        ?: step.title?.takeIf { it.isNotBlank() }
+        ?: step.name?.takeIf { it.isNotBlank() }
+        ?: step.kind
 
-private fun compactToolRunning(tool: AgentChatItem): Boolean = tool.status == "running" || tool.status == "inProgress"
+private fun compactStepFailed(status: String?): Boolean =
+    status == "error" || status == "failed" || status == "declined"
+
+private fun compactStepRunning(status: String?): Boolean =
+    status == "running" || status == "inProgress"
+
+private fun compactStepFailed(step: AgentTimelineStep): Boolean = compactStepFailed(step.status)
+
+/** 精简样式运行中轮次的活动文案：展示最新步骤的截断摘要，不显示“共 N 步”。 */
+fun compactActivityText(summary: AgentStepsSummary?): String {
+    val latest = summary?.latestStep ?: return "思考中…"
+    val title = latest.title.trim()
+    return when (latest.kind) {
+        "reasoning" -> title.ifEmpty { "思考中…" }
+        "tool" -> when {
+            compactStepRunning(latest.status) -> if (title.isNotEmpty()) "正在执行：$title" else "正在执行…"
+            compactStepFailed(latest.status) -> "一个工具步骤失败；正在查看结果并决定下一步尝试什么…"
+            else -> "正在分析刚才的工具结果…"
+        }
+        else -> title.ifEmpty { "思考中…" }
+    }
+}
 
 // ------------------------- 精简头像 -------------------------
 
@@ -565,9 +525,10 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAvatarFace(expr
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CompactUserBubble(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     selected: Boolean,
-    editable: Boolean,
+    canEdit: Boolean,
+    canDelete: Boolean,
     palette: CompactPalette,
     onToggleSelect: () -> Unit,
     onEdit: () -> Unit,
@@ -590,7 +551,7 @@ fun CompactUserBubble(
                     CompactAttachmentList(item.attachments, palette, onOpenImage)
                 }
             }
-            if (selected && editable) {
+            if (selected && (canEdit || canDelete)) {
                 Row(
                     modifier = Modifier
                         .padding(top = 4.dp)
@@ -599,11 +560,15 @@ fun CompactUserBubble(
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Edit, contentDescription = "编辑消息", tint = palette.accentText, modifier = Modifier.size(16.dp))
+                    if (canEdit) {
+                        IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Edit, contentDescription = "编辑消息", tint = palette.accentText, modifier = Modifier.size(16.dp))
+                        }
                     }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "删除消息", tint = palette.dangerText, modifier = Modifier.size(16.dp))
+                    if (canDelete) {
+                        IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Delete, contentDescription = "删除消息", tint = palette.dangerText, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             }
@@ -613,7 +578,7 @@ fun CompactUserBubble(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun CompactAssistantBubble(item: AgentChatItem, palette: CompactPalette, onLongPress: () -> Unit = {}) {
+fun CompactAssistantBubble(item: AgentTimelineEntry, palette: CompactPalette, onLongPress: () -> Unit = {}) {
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
         Column(
             modifier = Modifier
@@ -632,7 +597,7 @@ fun CompactAssistantBubble(item: AgentChatItem, palette: CompactPalette, onLongP
 }
 
 @Composable
-fun CompactErrorCard(item: AgentChatItem, palette: CompactPalette, onRetryLastMessage: () -> Unit) {
+fun CompactErrorCard(item: AgentTimelineEntry, palette: CompactPalette, onRetryLastMessage: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -721,7 +686,11 @@ fun rememberPreviewBitmap(dataUrl: String?): ImageBitmap? {
 // ------------------------- 聚合活动指示器 -------------------------
 
 @Composable
-private fun ShineLabel(text: String, palette: CompactPalette) {
+private fun ShineLabel(text: String, palette: CompactPalette, animated: Boolean = true) {
+    if (!animated) {
+        Text(text, color = palette.textMuted, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.Medium, overflow = TextOverflow.Ellipsis)
+        return
+    }
     val transition = rememberInfiniteTransition(label = "shine")
     val phase by transition.animateFloat(
         initialValue = 0f,
@@ -736,187 +705,581 @@ private fun ShineLabel(text: String, palette: CompactPalette) {
         blue = palette.textMuted.blue + (palette.textPrimary.blue - palette.textMuted.blue) * (0.35f + amplitude * 0.65f),
         alpha = 1f,
     )
-    Text(text, color = color, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.Medium)
+    Text(text, color = color, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.Medium, overflow = TextOverflow.Ellipsis)
 }
 
+/** 判断执行中轮次是否显示带头像的活动行；没有步骤且没有用户消息的空卡片轮次不显示。 */
+fun compactShowRunningActivity(turn: AgentTimelineTurn, sessionWorking: Boolean): Boolean {
+    if (turn.status != "running") return false
+    val stepCount = turn.stepsSummary?.stepCount ?: 0
+    val hasUserEntry = turn.entries.any { it.kind == "user" }
+    return stepCount > 0 || (hasUserEntry && sessionWorking)
+}
+
+/** 判断已完成轮次是否显示无头像的合并汇总行；没有步骤也没有文件更改时不显示。 */
+fun compactShowCompletedSummary(turn: AgentTimelineTurn): Boolean {
+    if (turn.status == "running") return false
+    val stepCount = turn.stepsSummary?.stepCount ?: 0
+    val hasFiles = (turn.fileChanges?.fileCount ?: 0) > 0
+    return stepCount > 0 || hasFiles
+}
+
+/**
+ * 精简样式的总步骤汇总行：默认收起，点击展开本轮步骤列表并按需加载单步详情。
+ * 文案与统计全部来自服务端 stepsSummary，客户端不重新计算步骤或失败数。
+ */
 @Composable
-fun CompactActivityItem(
-    steps: List<AgentChatItem>,
-    live: Boolean,
-    durationMs: Long?,
+fun CompactStepsSummaryRow(
+    turn: AgentTimelineTurn,
+    stepsState: AgentTurnStepsState?,
+    stepDetails: Map<String, AgentStepDetailState>,
+    expandedSteps: Set<String>,
+    expanded: Boolean,
     avatarSeed: String,
     palette: CompactPalette,
+    reducedMotion: Boolean,
+    onToggle: () -> Unit,
+    onToggleStep: (String) -> Unit,
+    onRetrySteps: () -> Unit,
+    onLoadMoreSteps: () -> Unit,
+    onRetryStepDetail: (String) -> Unit,
+    onLoadMoreStepDetail: (String) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    val runningTool = steps.lastOrNull { it.kind == "tool" && compactToolRunning(it) }
-    val latestTool = steps.lastOrNull { it.kind == "tool" }
-    val failedCount = steps.count { it.kind == "tool" && compactToolFailed(it) }
-    val totals = remember(steps) { compactStepChangeTotals(steps) }
-    val durationLabel = if (!live && durationMs != null) formatCompactDuration(durationMs) else null
-    val summary = when {
-        runningTool != null -> "正在执行：${compactToolExecutionSummary(runningTool)}"
-        !live -> "共 ${steps.size} 步"
-        latestTool != null && compactToolFailed(latestTool) -> "一个工具步骤失败；正在查看结果并决定下一步尝试什么…"
-        latestTool != null -> "正在分析刚才的工具结果…"
-        else -> "思考中…"
+    val running = turn.status == "running"
+    val summary = turn.stepsSummary
+    val stepCount = summary?.stepCount ?: 0
+    val failedCount = summary?.failedCount ?: 0
+    var now by remember(turn.id) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(turn.status) {
+        now = System.currentTimeMillis()
+        if (running) {
+            while (true) {
+                delay(500)
+                now = System.currentTimeMillis()
+            }
+        }
+    }
+    val durationMs = if (running && turn.startedAt > 0) {
+        maxOf(summary?.durationMs ?: 0L, turn.durationMs ?: 0L, maxOf(0L, now - turn.startedAt))
+    } else {
+        summary?.durationMs ?: turn.durationMs
+    }
+    val durationLabel = durationMs?.let { formatCompactDuration(it) }
+    val summaryText = if (running) {
+        compactActivityText(summary)
+    } else if (durationLabel != null) {
+        "共 $stepCount 步 · $durationLabel"
+    } else {
+        "共 $stepCount 步"
     }
     val mood = when {
-        runningTool != null || latestTool != null -> "working"
-        else -> "thinking"
+        running && stepCount == 0 -> "thinking"
+        running -> "working"
+        failedCount > 0 -> "failed"
+        else -> "idle"
     }
-    val thinkingOnly = steps.isNotEmpty() && steps.all { it.kind == "reasoning" }
-
-    if (live && steps.isEmpty()) {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            CompactAvatar(seed = avatarSeed, mood = "thinking", size = 36.dp)
-            ShineLabel(summary, palette)
-        }
-        return
-    }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        if (live) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            // 只有正在执行的活动行显示头像，已完成轮次由 CompactCompletedSummaryRow 渲染。
+            if (running) {
                 CompactAvatar(seed = avatarSeed, mood = mood, size = 36.dp)
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { expanded = !expanded }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    ShineLabel(summary, palette)
-                    CompactChangeBadge(totals, palette)
-                    if (failedCount > 0) {
-                        Text("失败 $failedCount 个", color = palette.dangerText, fontSize = 12.sp)
-                    }
-                    Text(if (expanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
-                }
             }
-            if (expanded) {
-                CompactStepsPanel(steps, palette, Modifier.padding(start = 40.dp, bottom = 8.dp))
-            }
-        } else {
             Row(
-                modifier = Modifier
-                    .clickable { expanded = !expanded }
-                    .padding(vertical = 2.dp)
-                    .padding(start = 2.dp),
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (thinkingOnly) {
-                    Text("✦", color = palette.textMuted, fontSize = 12.sp)
+                if (running) {
+                    ShineLabel(summaryText, palette, animated = !reducedMotion)
+                } else {
+                    Text(summaryText, color = palette.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                 }
-                Text(summary, color = palette.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                CompactChangeBadge(totals, palette)
                 if (failedCount > 0) {
                     Text("失败 $failedCount 个", color = palette.dangerText, fontSize = 12.sp)
                 }
-                if (durationLabel != null) {
-                    Text(durationLabel, color = palette.textMuted, fontSize = 12.sp)
-                }
                 Text(if (expanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
             }
-            if (expanded) {
-                CompactStepsPanel(steps, palette, Modifier.padding(start = 16.dp, top = 2.dp))
+        }
+        if (expanded) {
+            CompactStepsPanel(
+                stepsState = stepsState,
+                stepDetails = stepDetails,
+                expandedSteps = expandedSteps,
+                palette = palette,
+                startPadding = if (running) 44.dp else 4.dp,
+                onToggleStep = onToggleStep,
+                onRetrySteps = onRetrySteps,
+                onLoadMoreSteps = onLoadMoreSteps,
+                onRetryStepDetail = onRetryStepDetail,
+                onLoadMoreStepDetail = onLoadMoreStepDetail,
+            )
+        }
+    }
+}
+
+/** 精简样式已完成轮次的合并汇总行：无头像，总步骤与文件更改同一行，点击哪项只展开哪项。 */
+@Composable
+fun CompactCompletedSummaryRow(
+    turn: AgentTimelineTurn,
+    stepsState: AgentTurnStepsState?,
+    filesState: AgentFileChangesState?,
+    stepDetails: Map<String, AgentStepDetailState>,
+    expandedSteps: Set<String>,
+    stepsExpanded: Boolean,
+    filesExpanded: Boolean,
+    palette: CompactPalette,
+    onToggleSteps: () -> Unit,
+    onToggleFiles: () -> Unit,
+    onToggleStep: (String) -> Unit,
+    onRetrySteps: () -> Unit,
+    onLoadMoreSteps: () -> Unit,
+    onRetryStepDetail: (String) -> Unit,
+    onLoadMoreStepDetail: (String) -> Unit,
+    onRetryFiles: () -> Unit,
+) {
+    val summary = turn.stepsSummary
+    val stepCount = summary?.stepCount ?: 0
+    val failedCount = summary?.failedCount ?: 0
+    val fileSummary = turn.fileChanges
+    val hasFiles = fileSummary != null && fileSummary.fileCount > 0
+    if (stepCount <= 0 && !hasFiles) return
+    val durationMs = summary?.durationMs ?: turn.durationMs
+    val durationLabel = durationMs?.let { formatCompactDuration(it) }
+    val stepsText = when {
+        stepCount <= 0 -> ""
+        durationLabel != null -> "共 $stepCount 步 · $durationLabel"
+        else -> "共 $stepCount 步"
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (stepCount > 0) {
+                Row(
+                    modifier = Modifier.clickable(onClick = onToggleSteps),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(stepsText, color = palette.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    if (failedCount > 0) {
+                        Text("失败 $failedCount 个", color = palette.dangerText, fontSize = 12.sp)
+                    }
+                    Text(if (stepsExpanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
+                }
             }
+            if (hasFiles && fileSummary != null) {
+                Row(
+                    modifier = Modifier.clickable(onClick = onToggleFiles),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("${fileSummary.fileCount} 个文件 ·", color = palette.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                    Text("+${fileSummary.additions}", color = palette.successText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Text("-${fileSummary.deletions}", color = palette.dangerText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Text(if (filesExpanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
+                }
+            }
+        }
+        if (stepsExpanded && stepCount > 0) {
+            CompactStepsPanel(
+                stepsState = stepsState,
+                stepDetails = stepDetails,
+                expandedSteps = expandedSteps,
+                palette = palette,
+                startPadding = 4.dp,
+                onToggleStep = onToggleStep,
+                onRetrySteps = onRetrySteps,
+                onLoadMoreSteps = onLoadMoreSteps,
+                onRetryStepDetail = onRetryStepDetail,
+                onLoadMoreStepDetail = onLoadMoreStepDetail,
+            )
+        } else if (filesExpanded && hasFiles) {
+            CompactFilesPanel(
+                filesState = filesState,
+                palette = palette,
+                startPadding = 4.dp,
+                onRetry = onRetryFiles,
+            )
         }
     }
 }
 
 @Composable
-private fun CompactChangeBadge(totals: CompactChangeTotals, palette: CompactPalette) {
-    if (!totals.changed) return
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("+${totals.additions}", color = palette.successText, fontSize = 12.sp)
-        Text("-${totals.deletions}", color = palette.dangerText, fontSize = 12.sp)
-    }
-}
-
-@Composable
-private fun CompactStepsPanel(steps: List<AgentChatItem>, palette: CompactPalette, modifier: Modifier = Modifier) {
+private fun CompactStepsPanel(
+    stepsState: AgentTurnStepsState?,
+    stepDetails: Map<String, AgentStepDetailState>,
+    expandedSteps: Set<String>,
+    palette: CompactPalette,
+    startPadding: Dp,
+    onToggleStep: (String) -> Unit,
+    onRetrySteps: () -> Unit,
+    onLoadMoreSteps: () -> Unit,
+    onRetryStepDetail: (String) -> Unit,
+    onLoadMoreStepDetail: (String) -> Unit,
+) {
     Column(
-        modifier = modifier
-            .heightIn(max = 320.dp)
-            .verticalScroll(rememberScrollState())
-            .padding(start = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = startPadding, top = 2.dp, bottom = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        val loading = stepsState?.loading == true
+        val steps = stepsState?.steps.orEmpty()
+        if (loading && steps.isEmpty()) {
+            Text("正在加载步骤…", color = palette.textMuted, fontSize = 12.sp)
+        }
+        stepsState?.error?.takeIf { it.isNotBlank() }?.let { message ->
+            CompactInlineError(message, palette, onRetrySteps)
+        }
         steps.forEach { step ->
-            if (step.kind == "reasoning") {
-                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("✦", color = palette.textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
+            val stepExpanded = step.id in expandedSteps
+            val detailState = stepDetails[step.id]
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleStep(step.id) }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(if (stepExpanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
                     Text(
-                        step.text.orEmpty(),
+                        if (step.kind == "reasoning") "✦" else "◆",
                         color = palette.textMuted,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        fontStyle = FontStyle.Italic,
+                        fontSize = 11.sp,
+                    )
+                    Text(compactStepLabel(step), color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        compactStepTitle(step),
+                        color = palette.textMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
+                    Text(
+                        compactToolStatusLabel(step.status),
+                        color = when {
+                            compactStepFailed(step) -> palette.dangerText
+                            compactStepRunning(step.status) -> palette.accentText
+                            else -> palette.textMuted
+                        },
+                        fontSize = 11.sp,
+                    )
+                    if (detailState?.loading == true) {
+                        Text("加载中…", color = palette.textMuted, fontSize = 11.sp)
+                    }
                 }
-            } else {
-                if (!step.diff.isNullOrBlank()) {
-                    CompactDiffCard(step, palette, Modifier.weight(1f))
-                } else {
-                    CompactToolCard(step, palette, Modifier.weight(1f))
+                if (stepExpanded) {
+                    CompactStepDetailPanel(
+                        step = step,
+                        detailState = detailState,
+                        palette = palette,
+                        onRetry = { onRetryStepDetail(step.id) },
+                        onLoadMore = { onLoadMoreStepDetail(step.id) },
+                    )
                 }
+            }
+        }
+        if (stepsState?.hasMore == true) {
+            Text(
+                "加载更多步骤",
+                color = palette.accentText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clickable(enabled = !loading, onClick = onLoadMoreSteps)
+                    .padding(vertical = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactInlineError(message: String, palette: CompactPalette, onRetry: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(message, color = palette.dangerText, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        Text(
+            "重试",
+            color = palette.dangerText,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.clickable(onClick = onRetry),
+        )
+    }
+}
+
+@Composable
+private fun CompactStepDetailPanel(
+    step: AgentTimelineStep,
+    detailState: AgentStepDetailState?,
+    palette: CompactPalette,
+    onRetry: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val loading = detailState?.loading == true || detailState?.loadingMore == true
+        val detail = detailState?.detail
+        if (detailState?.error?.takeIf { it.isNotBlank() } != null) {
+            CompactInlineError(detailState.error ?: "", palette, onRetry)
+        }
+        if (loading && detail == null) {
+            Text("正在加载详情…", color = palette.textMuted, fontSize = 12.sp)
+        }
+        if (detail != null) {
+            CompactStepDetailContent(detail, palette)
+        } else if (!loading && detailState?.error.isNullOrBlank() && !step.preview.isNullOrBlank()) {
+            Text(step.preview ?: "", color = palette.textMuted, fontSize = 12.sp)
+        }
+        if (detailState?.hasMore == true) {
+            Text(
+                if (loading) "正在加载更多…" else "加载更多",
+                color = palette.accentText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.clickable(enabled = !loading, onClick = onLoadMore),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactStepDetailContent(detail: AgentTimelineStepDetail, palette: CompactPalette) {
+    if (detail.kind == "reasoning") {
+        Text(
+            detail.text?.takeIf { it.isNotBlank() } ?: "（无内容）",
+            color = palette.textMuted,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            fontStyle = FontStyle.Italic,
+        )
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        detail.input?.let { input ->
+            Text(input.toString(), color = palette.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        if (!detail.filePath.isNullOrBlank() || detail.additions != null || detail.deletions != null) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    detail.filePath?.takeIf { it.isNotBlank() } ?: "文件变更",
+                    color = palette.textPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                detail.additions?.let { Text("+$it", color = palette.successText, fontSize = 12.sp) }
+                detail.deletions?.let { Text("-$it", color = palette.dangerText, fontSize = 12.sp) }
+            }
+        }
+        if (!detail.diff.isNullOrBlank()) {
+            CompactDiffLinesBlock(detail.diff, palette)
+        }
+        if (!detail.output.isNullOrBlank()) {
+            Text(detail.output, color = palette.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        if (!detail.error.isNullOrBlank()) {
+            Text(detail.error, color = palette.dangerText, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        if (!detail.summary.isNullOrBlank() && detail.output.isNullOrBlank() && detail.diff.isNullOrBlank() && detail.text.isNullOrBlank()) {
+            Text(detail.summary, color = palette.textMuted, fontSize = 12.sp)
+        }
+        if (detail.images.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                detail.images.forEach { image ->
+                    val bitmap = rememberPreviewBitmap(image.dataUrl)
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = image.name ?: "工具图片",
+                            modifier = Modifier.size(72.dp).border(1.dp, palette.border, RoundedCornerShape(6.dp)),
+                        )
+                    } else {
+                        Text(
+                            image.name ?: "图片",
+                            color = palette.textMuted,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+        if (detail.imagesOmitted > 0) {
+            Text("另有 ${detail.imagesOmitted} 张图片未显示", color = palette.textMuted, fontSize = 11.sp)
+        }
+        detail.children.forEach { child ->
+            CompactChildStepDetail(child, palette, depth = 1)
+        }
+        detail.subEntries.forEach { subEntry ->
+            val text = subEntry.text?.takeIf { it.isNotBlank() }
+                ?: subEntry.notice?.text?.takeIf { it.isNotBlank() }
+                ?: subEntry.title?.takeIf { it.isNotBlank() }
+            if (!text.isNullOrBlank()) {
+                Text(text, color = palette.textSecondary, fontSize = 12.sp)
             }
         }
     }
 }
 
 @Composable
-private fun CompactToolCard(item: AgentChatItem, palette: CompactPalette, modifier: Modifier = Modifier) {
-    var expanded by remember(item.id) { mutableStateOf(false) }
-    Column(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(compactToolExecutionSummary(item), color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+private fun CompactChildStepDetail(detail: AgentTimelineStepDetail, palette: CompactPalette, depth: Int) {
+    if (depth > 3) return
+    val title = detail.title?.takeIf { it.isNotBlank() }
+        ?: detail.name?.takeIf { it.isNotBlank() }
+        ?: detail.kind.ifBlank { "子步骤" }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp * depth, top = 3.dp)
+            .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(title, color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        if (!detail.text.isNullOrBlank()) {
+            Text(detail.text, color = palette.textSecondary, fontSize = 12.sp)
+        }
+        if (!detail.output.isNullOrBlank()) {
+            Text(detail.output, color = palette.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        }
+        if (!detail.diff.isNullOrBlank()) {
+            Text(detail.diff, color = palette.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        }
+        if (!detail.error.isNullOrBlank()) {
+            Text(detail.error, color = palette.dangerText, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        }
+        detail.children.forEach { child -> CompactChildStepDetail(child, palette, depth + 1) }
+    }
+}
+
+@Composable
+private fun CompactDiffLinesBlock(diff: String, palette: CompactPalette) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.insetBg, RoundedCornerShape(8.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+            .padding(6.dp),
+    ) {
+        compactDiffLines(diff).forEach { line ->
+            val background = when (line.kind) {
+                "add" -> palette.successSoft
+                "del" -> palette.dangerSoft
+                "hunk" -> palette.hunkBg
+                else -> Color.Transparent
+            }
+            val color = when (line.kind) {
+                "add" -> palette.successText
+                "del" -> palette.dangerText
+                "hunk" -> palette.hunkText
+                else -> palette.textSecondary
+            }
             Text(
-                compactToolStatusLabel(item.status),
-                color = when {
-                    compactToolFailed(item) -> palette.dangerText
-                    compactToolRunning(item) -> palette.accentText
-                    else -> palette.textMuted
-                },
-                fontSize = 12.sp,
+                line.text.ifEmpty { " " },
+                color = color,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                modifier = Modifier.fillMaxWidth().background(background),
             )
-            if (item.durationMs != null) Text("${item.durationMs}ms", color = palette.textMuted, fontSize = 12.sp)
-            if (item.exitCode != null) Text("退出码 ${item.exitCode}", color = palette.textMuted, fontSize = 12.sp)
+        }
+    }
+}
+
+/** 精简样式的文件更改汇总行：默认收起，展开后显示后端按路径合并后的文件列表。 */
+@Composable
+fun CompactFilesSummaryRow(
+    turnId: String,
+    summary: AgentFileChangesSummary,
+    filesState: AgentFileChangesState?,
+    expanded: Boolean,
+    palette: CompactPalette,
+    onToggle: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    if (summary.fileCount <= 0) return
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(vertical = 3.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text("${summary.fileCount} 个文件 ·", color = palette.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            Text("+${summary.additions}", color = palette.successText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text("-${summary.deletions}", color = palette.dangerText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             Text(if (expanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
         }
         if (expanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp)
-                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            CompactFilesPanel(
+                filesState = filesState,
+                palette = palette,
+                startPadding = 44.dp,
+                onRetry = onRetry,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactFilesPanel(
+    filesState: AgentFileChangesState?,
+    palette: CompactPalette,
+    startPadding: Dp,
+    onRetry: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = startPadding, top = 2.dp, bottom = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val loading = filesState?.loading == true
+        val files: List<AgentFileChange> = filesState?.files.orEmpty()
+        if (loading && files.isEmpty()) {
+            Text("正在加载文件更改…", color = palette.textMuted, fontSize = 12.sp)
+        }
+        filesState?.error?.takeIf { it.isNotBlank() }?.let { message ->
+            CompactInlineError(message, palette, onRetry)
+        }
+        files.forEach { file ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                item.input?.let { input ->
-                    Text(input.toString(), color = palette.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                }
-                if (!item.output.isNullOrBlank()) {
-                    Text(item.output, color = palette.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                }
-                if (!item.error.isNullOrBlank()) {
-                    Text(item.error, color = palette.dangerText, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                }
+                Text(
+                    file.path,
+                    color = palette.textPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("+${file.additions}", color = palette.successText, fontSize = 12.sp)
+                Text("-${file.deletions}", color = palette.dangerText, fontSize = 12.sp)
             }
         }
     }
@@ -931,69 +1294,11 @@ private fun compactToolStatusLabel(status: String?): String = when (status) {
     else -> status
 }
 
-@Composable
-private fun CompactDiffCard(item: AgentChatItem, palette: CompactPalette, modifier: Modifier = Modifier) {
-    var expanded by remember(item.id) { mutableStateOf(false) }
-    val lines = remember(item.diff) { compactDiffLines(item.diff.orEmpty()) }
-    val derived = remember(lines) { compactDiffCounts(lines) }
-    val additions = item.additions ?: derived.first
-    val deletions = item.deletions ?: derived.second
-    val path = item.filePath?.takeIf { it.isNotBlank() }
-        ?: lines.firstOrNull { it.kind == "header" && it.text.startsWith("+++ ") }?.text?.removePrefix("+++ ")?.removePrefix("b/")?.trim()
-        ?: item.title?.takeIf { it.isNotBlank() }
-        ?: "文件变更"
-    Column(modifier = modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(path, color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
-            Text("+$additions", color = palette.successText, fontSize = 12.sp)
-            Text("-$deletions", color = palette.dangerText, fontSize = 12.sp)
-            Text(if (expanded) "▾" else "▸", color = palette.textMuted, fontSize = 12.sp)
-        }
-        if (expanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp)
-                    .background(palette.insetBg, RoundedCornerShape(8.dp))
-                    .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                    .verticalScroll(rememberScrollState())
-                    .padding(6.dp),
-            ) {
-                lines.forEach { line ->
-                    val background = when (line.kind) {
-                        "add" -> palette.successSoft
-                        "del" -> palette.dangerSoft
-                        "hunk" -> palette.hunkBg
-                        else -> Color.Transparent
-                    }
-                    val color = when (line.kind) {
-                        "add" -> palette.successText
-                        "del" -> palette.dangerText
-                        "hunk" -> palette.hunkText
-                        else -> palette.textSecondary
-                    }
-                    Text(
-                        line.text.ifEmpty { " " },
-                        color = color,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        modifier = Modifier.fillMaxWidth().background(background),
-                    )
-                }
-            }
-        }
-    }
-}
-
 // ------------------------- 精简交互卡片 -------------------------
 
 @Composable
 fun CompactApprovalCard(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     approval: AgentApproval,
     palette: CompactPalette,
     onRespond: (String) -> Unit,
@@ -1101,7 +1406,7 @@ fun CompactApprovalCard(
 
 @Composable
 fun CompactElicitationCard(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     elicitation: AgentElicitationData,
     palette: CompactPalette,
     onRespond: suspend (String, String, Map<String, Any?>?) -> Boolean,
@@ -1275,7 +1580,7 @@ fun CompactNoticeCard(notice: AgentNoticeData, palette: CompactPalette) {
 
 @Composable
 fun CompactQuestionCard(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     palette: CompactPalette,
     onAnswer: (List<AgentQuestionAnswer>) -> Unit,
 ) {
@@ -1743,29 +2048,34 @@ fun CompactControlBar(viewModel: TaskAIViewModel, session: AgentSessionRecord, p
                 }
             }
         }
-        Box {
-            Text(
-                agentPermissionModeLabel(session.info.agent, session.info.mode),
-                color = palette.textMuted,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .clickable(enabled = !session.readOnly) { permissionMenu = true }
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-            )
-            DropdownMenu(expanded = permissionMenu, onDismissRequest = { permissionMenu = false }) {
-                agentPermissionModeOptions(session.info.agent).forEach { option ->
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text((if (session.info.mode == option.value) "✓ " else "") + option.label, color = palette.textPrimary)
-                                Text(option.description, color = palette.textMuted, fontSize = 11.sp)
-                            }
-                        },
-                        onClick = {
-                            permissionMenu = false
-                            viewModel.setAgentPermissionMode(session, option.value)
-                        },
-                    )
+        val permissionModes = agentPermissionModeOptions(session.info.agent)
+        if (permissionModes.isNotEmpty()) {
+            Box {
+                Text(
+                    agentPermissionModeLabel(session.info.agent, session.info.mode),
+                    color = palette.textMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .clickable(enabled = !session.readOnly) { permissionMenu = true }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+                DropdownMenu(expanded = permissionMenu, onDismissRequest = { permissionMenu = false }) {
+                    permissionModes.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text((if (session.info.mode == option.value) "✓ " else "") + option.label, color = palette.textPrimary)
+                                    if (option.description.isNotBlank()) {
+                                        Text(option.description, color = palette.textMuted, fontSize = 11.sp)
+                                    }
+                                }
+                            },
+                            onClick = {
+                                permissionMenu = false
+                                viewModel.setAgentPermissionMode(session, option.value)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -1792,7 +2102,7 @@ fun CompactImagePreviewDialog(attachment: AgentAttachment?, onDismiss: () -> Uni
 
 
 @Composable
-fun AgentTaskPanel(tasks: List<AgentTaskEntry>, palette: CompactPalette?, onStop: (String) -> Unit) {
+fun AgentTaskPanel(tasks: List<AgentTaskEntry>, palette: CompactPalette?, canStop: Boolean = false, onStop: (String) -> Unit) {
     if (tasks.isEmpty()) return
     var collapsed by remember { mutableStateOf(false) }
     val running = tasks.count { it.status == "pending" || it.status == "running" || it.status == "stopping" }
@@ -1839,7 +2149,7 @@ fun AgentTaskPanel(tasks: List<AgentTaskEntry>, palette: CompactPalette?, onStop
                             Text(details, color = if (task.status == "failed") dangerText else textMuted, fontSize = 11.sp, maxLines = 2)
                         }
                     }
-                    if (task.stoppable && (task.status == "running" || task.status == "pending" || task.status == "stopping")) {
+                    if (canStop && task.stoppable && (task.status == "running" || task.status == "pending" || task.status == "stopping")) {
                         TextButton(onClick = { onStop(task.id) }, enabled = task.status != "stopping") {
                             Text(if (task.status == "stopping") "停止中…" else "停止", fontSize = 12.sp)
                         }

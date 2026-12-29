@@ -266,24 +266,26 @@ func TestRemoteSessionOwnershipCatalogTransferAndCleanup(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("手机发送代理消息失败: %d %s", status, body)
 	}
-	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "GetAgentSessionSnapshot", []any{started.ID, agentID})
+	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "GetAgentTimeline", []any{map[string]any{"taskId": started.ID, "sessionId": agentID}, "compact", "", 0})
 	if status != http.StatusOK {
-		t.Fatalf("手机获取代理会话快照失败: %d %s", status, body)
+		t.Fatalf("手机获取代理会话时间线失败: %d %s", status, body)
 	}
-	var agentSnapshot struct {
-		Result agent.SessionSnapshot `json:"result"`
+	var agentTimeline struct {
+		Result agent.TimelinePage `json:"result"`
 	}
-	if err := json.Unmarshal(body, &agentSnapshot); err != nil {
-		t.Fatalf("解析代理快照失败: %v", err)
+	if err := json.Unmarshal(body, &agentTimeline); err != nil {
+		t.Fatalf("解析代理时间线失败: %v", err)
 	}
 	foundUserMessage := false
-	for _, event := range agentSnapshot.Result.Events {
-		if event.Type == agent.EventUserMessage {
-			foundUserMessage = true
+	for _, turn := range agentTimeline.Result.Turns {
+		for _, entry := range turn.Entries {
+			if entry.Kind == "user" && entry.ID == "user-phone-1" {
+				foundUserMessage = true
+			}
 		}
 	}
-	if !foundUserMessage || agentSnapshot.Result.Seq == 0 {
-		t.Fatalf("代理快照缺少用户消息事件: %+v", agentSnapshot.Result.Events)
+	if !foundUserMessage || agentTimeline.Result.Seq == 0 {
+		t.Fatalf("代理时间线缺少用户消息: %+v", agentTimeline.Result.Turns)
 	}
 	if err := app.TransferSessionOwnership("agent", started.ID, agentID, device.ID); err != nil {
 		t.Fatalf("PC 转移代理会话失败: %v", err)
@@ -295,9 +297,9 @@ func TestRemoteSessionOwnershipCatalogTransferAndCleanup(t *testing.T) {
 	if status != http.StatusConflict || !strings.Contains(string(body), "session_running_elsewhere") {
 		t.Fatalf("重复恢复他人运行中的会话应冲突: %d %s", status, body)
 	}
-	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "ReadAgentSessionHistory", []any{started.ID, "claude", "fake-session", ""})
+	status, body, _ = postRemoteRPC(t, server.URL, origin, token, "GetAgentTimeline", []any{map[string]any{"taskId": started.ID, "agent": "claude", "sessionRef": "fake-session"}, "compact", "", 0})
 	if status != http.StatusForbidden {
-		t.Fatalf("非所有者读取运行中会话历史状态码 = %d，响应 %s", status, body)
+		t.Fatalf("非所有者读取运行中会话时间线状态码 = %d，响应 %s", status, body)
 	}
 	if err := app.CloseAgentChat(started.ID, agentID); err != nil {
 		t.Fatalf("关闭代理会话失败: %v", err)

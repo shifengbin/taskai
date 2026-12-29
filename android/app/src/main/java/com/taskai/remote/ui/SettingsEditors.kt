@@ -40,6 +40,10 @@ import com.taskai.remote.model.TaskTemplate
 import com.taskai.remote.model.TaskTemplateField
 import com.taskai.remote.model.TerminalShortcut
 import com.taskai.remote.model.TerminalShortcutStep
+import com.taskai.remote.model.agentDescriptor
+import com.taskai.remote.model.agentDisplayName
+import com.taskai.remote.model.agentKindForCommand
+import com.taskai.remote.model.isDetectedAgentMenuItemId
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 
@@ -62,16 +66,6 @@ fun lifecycleChainAppliesTo(chain: LifecycleCommandChain, hook: String): Boolean
 
 fun lifecycleCommandAllowsChainArguments(command: LifecycleCommand?): Boolean =
     command?.chainArgumentMode != "disabled"
-
-fun agentKindForCommand(command: String?): String? {
-    val value = command?.trim()?.lowercase().orEmpty()
-    if (value.isEmpty()) return null
-    val basename = value.split('/', '\\').last().replace(Regex("\\.(exe|cmd|bat)$"), "")
-    return if (basename == "claude" || basename == "codex") basename else null
-}
-
-fun isDetectedAgentMenuItemId(id: String): Boolean =
-    id == "auto.agent.codex" || id == "auto.agent.claude"
 
 fun cloneTaskMenuItem(item: TaskMenuItem): TaskMenuItem = item.copy(
     arguments = item.arguments?.toList(),
@@ -375,7 +369,7 @@ fun MenuItemEditorDialog(
                         value = draft.command.orEmpty(),
                         onValueChange = { draft = draft.copy(command = it); error = "" },
                         label = { Text("启动命令") },
-                        supportingText = { Text("claude、codex 或它们的可执行文件路径可以设为代理聊天。") },
+                        supportingText = { Text("检测到的代理命令或可执行文件路径可以设为代理聊天。") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -383,7 +377,7 @@ fun MenuItemEditorDialog(
                         OutlinedButton(
                             onClick = { draft = draft.copy(kind = "agent-chat", agent = commandAgentKind) },
                             modifier = Modifier.padding(vertical = 4.dp),
-                        ) { Text("设为代理聊天（$commandAgentKind）") }
+                        ) { Text("设为代理聊天（${agentDisplayName(commandAgentKind)}）") }
                     }
                     OutlinedTextField(
                         value = argumentsText,
@@ -544,8 +538,8 @@ fun MenuItemEditorDialog(
                         draft.kind == "agent-chat" -> {
                             val agent = draft.agent.orEmpty().trim()
                             val command = draft.command.orEmpty().trim()
-                            if (agent != "claude" && agent != "codex") {
-                                error = "代理聊天菜单项必须指定 claude 或 codex"
+                            if (agent.isEmpty() || agentDescriptor(agent) == null) {
+                                error = "代理聊天菜单项必须指定已注册的代理"
                                 return@Button
                             }
                             if (!detectedAgentChat && command.isEmpty()) {

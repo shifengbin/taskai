@@ -8,7 +8,9 @@ import {api} from '../api'
 import {agentFileMarkdownUrlTransform, isLocalAgentFileTarget, normalizeLocalAgentFileTarget} from '../agent-file-links'
 
 import type {AgentAttachment, AgentAttachmentPathCheck, AgentChatItem, AgentChatState, AgentCommand, AgentElicitationData, AgentElicitationField, AgentFileLink, AgentFileRewindResult, AgentGoal, AgentHistorySummary, AgentInputPart, AgentMCPServer, AgentPlan, AgentQuestionAnswer, AgentRateLimit, AgentRequestError, AgentReviewTarget, AgentSessionRecord, AgentSideQuestionEntry, AgentSkill, AgentTaskEntry, AgentToolImage, AgentTruncatePlan, AgentUsage, QueuedAgentMessage} from '../agent-chat'
-import {agentModelEffortLevels, agentPermissionModeLabel, agentPermissionModeOptions} from '../agent-chat'
+import {agentAppCommands, agentFeatureSupported, agentHandlesAppCommand, agentKindLabel, agentLimitLabel, agentModelEffortLevels, agentPermissionModeLabel, agentPermissionModeOptions} from '../agent-chat'
+import type {AgentTimelineEntry, AgentTimelineStep, AgentTimelineStepDetail, AgentTimelineStepsSummary, AgentTimelineTurn, AgentTimelineWatch} from '../agent-timeline'
+import {timelineEntriesToViewEntries, timelineEntryToChatItem, timelineTurnsItems} from '../agent-timeline'
 import type {AgentChatDisplayStyle, AgentChatPermissionMode, TerminalNoteTemplate} from '../types'
 import {PrivilegeCard} from './PrivilegeCard'
 import {AgentSelectionActions} from './AgentSelectionActions'
@@ -16,7 +18,7 @@ import {AgentCompactAvatar, type AgentCompactAvatarMood} from './AgentCompactAva
 import {composeQuotedMessage} from '../agent-selection-actions'
 import {usePrefersReducedMotion} from '../motion'
 import {parseAgentSystemNotification} from '../agent-notification'
-import {groupCompactAgentActivity, groupThinkingWithTools, toolExecutionSummary} from '../agent-thinking-tools'
+import {toolExecutionSummary} from '../agent-thinking-tools'
 import {defaultTerminalNoteTemplate, formatTerminalNotes, type TerminalNote} from '../terminal-notes'
 import {
   Button as SnapButton,
@@ -137,6 +139,10 @@ export interface AgentChatViewProps {
   onClearSideQuestions?(): void
   onFork?(prompt: string): void
   onStopTask?(backgroundTaskID: string): Promise<void> | void
+  onLoadTurnSteps?(turnId: string, cursor?: string): void
+  onLoadStepDetail?(stepId: string, turnId: string): void
+  onLoadTurnFileChanges?(turnId: string): void
+  onSetDetailWatch?(watch: AgentTimelineWatch): void
 }
 
 function AgentChatViewImpl({
@@ -209,6 +215,10 @@ function AgentChatViewImpl({
   onClearSideQuestions = () => {},
   onFork = () => {},
   onStopTask,
+  onLoadTurnSteps = () => {},
+  onLoadStepDetail = () => {},
+  onLoadTurnFileChanges = () => {},
+  onSetDetailWatch = () => {},
 }: AgentChatViewProps) {
   const [showJump, setShowJump] = useState(false)
   const [effortPreview, setEffortPreview] = useState<string | undefined>()
@@ -239,7 +249,7 @@ function AgentChatViewImpl({
   const usagePercent = usageContextPercentage(usage)
   const hasUsage = Boolean(usage && (usage.contextUsed !== undefined || usage.contextMax !== undefined || usagePercent !== undefined || usage.last || usage.total || usage.costUsd !== undefined || usage.turns !== undefined || (usage.limits?.length ?? 0) > 0))
   const usageContextSignature = `${usage?.contextUsed ?? ''}:${usage?.contextMax ?? ''}:${usage?.contextPercentage ?? ''}:${usage?.categories?.length ?? 0}`
-  const canRefreshUsage = session.agent === 'claude' && session.state === 'idle' && !session.readOnly && !usageRefreshing
+  const canRefreshUsage = agentFeatureSupported(session.agent, 'refreshUsage') && session.state === 'idle' && !session.readOnly && !usageRefreshing
   const refreshUsage = () => {
     if (!canRefreshUsage) {
       return
@@ -305,17 +315,17 @@ function AgentChatViewImpl({
   }
   const [zoomedImage, setZoomedImage] = useState<{src: string; name: string}>()
   const [fileNotice, setFileNotice] = useState<string>()
-  const [codexModeNoticeVersion, setCodexModeNoticeVersion] = useState(0)
+  const [modeNextTurnNoticeVersion, setModeNextTurnNoticeVersion] = useState(0)
   useEffect(() => {
-    setCodexModeNoticeVersion(0)
+    setModeNextTurnNoticeVersion(0)
   }, [session.id])
   useEffect(() => {
-    if (!codexModeNoticeVersion) {
+    if (!modeNextTurnNoticeVersion) {
       return
     }
-    const timer = window.setTimeout(() => setCodexModeNoticeVersion(0), 8000)
+    const timer = window.setTimeout(() => setModeNextTurnNoticeVersion(0), 8000)
     return () => window.clearTimeout(timer)
-  }, [codexModeNoticeVersion])
+  }, [modeNextTurnNoticeVersion])
   const fileLinkCacheRef = useRef(new Map<string, AgentFileCacheEntry>())
   useEffect(() => {
     fileLinkCacheRef.current.clear()
@@ -344,15 +354,54 @@ function AgentChatViewImpl({
     onOpenImage: (src: string, name: string) => setZoomedImage({src, name}),
     onNotice: (message: string) => setFileNotice(message),
   }), [session.taskId, resolveAgentFile, saveAgentFile])
-  const [activityDurations, setActivityDurations] = useState<Record<string, number>>({})
-  const activityStartsRef = useRef<Map<string, number>>(new Map())
-  const pendingTurnStartRef = useRef<number>()
-  const trackedSessionRef = useRef(session.id)
   const reducedMotion = usePrefersReducedMotion()
-  const entries = useMemo(
-    () => displayStyle === 'compact' ? groupCompactAgentActivity(chat.items) : groupThinkingWithTools(chat.items),
-    [chat.items, displayStyle],
+  const timelineTurns = chat.turns ?? []
+  const items = useMemo(
+    () => timelineTurnsItems(timelineTurns, chat.stepDetails),
+    [timelineTurns, chat.stepDetails],
   )
+  const entries = useMemo(
+    () => displayStyle === 'detailed'
+      ? timelineTurns.flatMap((turn) => timelineEntriesToViewEntries(turn.entries ?? [], turn.id, chat.stepDetails ?? {}))
+      : [],
+    [displayStyle, timelineTurns, chat.stepDetails],
+  )
+  const [compactExpandedTurns, setCompactExpandedTurns] = useState<Record<string, boolean>>({})
+  const [compactExpandedFiles, setCompactExpandedFiles] = useState<Record<string, boolean>>({})
+  const [compactExpandedSteps, setCompactExpandedSteps] = useState<Record<string, boolean>>({})
+  const [timelineNow, setTimelineNow] = useState(() => Date.now())
+  const timelineWatchRef = useRef<{turnIds: Set<string>; stepIds: Set<string>; fileChangeTurnIds: Set<string>}>({
+    turnIds: new Set(), stepIds: new Set(), fileChangeTurnIds: new Set(),
+  })
+  const stepsRefreshSignatureRef = useRef<Record<string, string>>({})
+  const syncTimelineWatch = () => {
+    onSetDetailWatch({
+      turnIds: Array.from(timelineWatchRef.current.turnIds),
+      stepIds: Array.from(timelineWatchRef.current.stepIds),
+      fileChangeTurnIds: Array.from(timelineWatchRef.current.fileChangeTurnIds),
+    })
+  }
+  useEffect(() => {
+    timelineWatchRef.current = {turnIds: new Set(), stepIds: new Set(), fileChangeTurnIds: new Set()}
+    stepsRefreshSignatureRef.current = {}
+    setCompactExpandedTurns({})
+    setCompactExpandedFiles({})
+    setCompactExpandedSteps({})
+    onSetDetailWatch({})
+    return () => {
+      timelineWatchRef.current = {turnIds: new Set(), stepIds: new Set(), fileChangeTurnIds: new Set()}
+      onSetDetailWatch({})
+    }
+  }, [session.id])
+  const hasRunningTimelineTurn = displayStyle === 'compact'
+    && timelineTurns.some((turn) => turn.status === 'running')
+  useEffect(() => {
+    if (!hasRunningTimelineTurn) {
+      return
+    }
+    const timer = window.setInterval(() => setTimelineNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [hasRunningTimelineTurn])
   // 固定传给消息条目的回调引用，避免上层重渲染导致所有条目 memo 失效。
   const chatHandlersRef = useRef({onRespondApproval, onAnswerQuestion, onRespondElicitation, onRetryLastMessage, onRespondPrivilege})
   chatHandlersRef.current = {onRespondApproval, onAnswerQuestion, onRespondElicitation, onRetryLastMessage, onRespondPrivilege}
@@ -399,7 +448,7 @@ function AgentChatViewImpl({
     element.scrollTop = element.scrollHeight
     lastScrollTopRef.current = element.scrollTop
     setShowJump(false)
-  }, [chat.items, session.state, session.status])
+  }, [items, session.state, session.status])
 
   useLayoutEffect(() => {
     const element = scrollRef.current
@@ -409,7 +458,7 @@ function AgentChatViewImpl({
     }
     prependRef.current = null
     element.scrollTop = pending.top + (element.scrollHeight - pending.height)
-  }, [chat.items])
+  }, [items])
 
   useEffect(() => {
     if (!historyLoading) {
@@ -600,68 +649,6 @@ function AgentChatViewImpl({
     completeNotesAction()
   }
 
-  // 精简样式：消息发出后、首个思考或工具事件到达前，在时间线末尾立即显示“思考中”指示器。
-  const activeAgentSession = session.state === 'working' || session.state === 'starting'
-  const lastTimelineEntry = entries[entries.length - 1]
-  const lastChatItem = chat.items[chat.items.length - 1]
-  const showPendingThinking = displayStyle === 'compact'
-    && activeAgentSession
-    && session.status !== 'question'
-    && lastTimelineEntry?.kind !== 'compact-activity'
-    && !(lastChatItem?.kind === 'assistant' && lastChatItem.streaming === true)
-
-  // 精简模式记录每个代理活动块的耗时：从发出消息/出现“思考中”开始，到活动块结束为止。
-  useEffect(() => {
-    if (trackedSessionRef.current !== session.id) {
-      trackedSessionRef.current = session.id
-      activityStartsRef.current.clear()
-      pendingTurnStartRef.current = undefined
-      setActivityDurations({})
-      return
-    }
-    if (showPendingThinking && pendingTurnStartRef.current === undefined) {
-      pendingTurnStartRef.current = Date.now()
-    }
-    const starts = activityStartsRef.current
-    const presentKeys = new Set<string>()
-    for (let index = 0; index < entries.length; index += 1) {
-      const entry = entries[index]
-      if (entry.kind !== 'compact-activity') {
-        continue
-      }
-      presentKeys.add(entry.key)
-      const live = index === entries.length - 1 && activeAgentSession && session.status !== 'question'
-      if (live) {
-        if (!starts.has(entry.key)) {
-          starts.set(entry.key, pendingTurnStartRef.current ?? Date.now())
-          pendingTurnStartRef.current = undefined
-        }
-        continue
-      }
-      const start = starts.get(entry.key)
-      if (start !== undefined) {
-        starts.delete(entry.key)
-        const elapsed = Math.max(0, Date.now() - start)
-        setActivityDurations((current) => ({...current, [entry.key]: elapsed}))
-        continue
-      }
-      const pendingStart = pendingTurnStartRef.current
-      if (pendingStart !== undefined) {
-        pendingTurnStartRef.current = undefined
-        const elapsed = Math.max(0, Date.now() - pendingStart)
-        setActivityDurations((current) => current[entry.key] !== undefined ? current : ({...current, [entry.key]: elapsed}))
-      }
-    }
-    for (const key of Array.from(starts.keys())) {
-      if (!presentKeys.has(key)) {
-        starts.delete(key)
-      }
-    }
-    if (!activeAgentSession) {
-      pendingTurnStartRef.current = undefined
-    }
-  }, [entries, activeAgentSession, session.status, session.id, showPendingThinking])
-
   const sendCompactSelectionInstruction = (body: string) => {
     const parts = [{type: 'text' as const, text: body}]
     if (session.state === 'working') {
@@ -710,13 +697,13 @@ function AgentChatViewImpl({
 
   const editableSession = !session.readOnly && (session.state === 'idle' || session.state === 'working')
   const lastUserMessageID = useMemo(() => {
-    for (let index = chat.items.length - 1; index >= 0; index -= 1) {
-      if (chat.items[index].kind === 'user') {
-        return chat.items[index].id
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if (items[index].kind === 'user') {
+        return items[index].id
       }
     }
     return undefined
-  }, [chat.items])
+  }, [items])
 
   const selectUserMessage = (item: AgentChatItem) => {
     if (!editableSession || editingMessage) {
@@ -813,7 +800,7 @@ function AgentChatViewImpl({
         return
       }
       // Claude 实时会话即使编辑最后一条消息也弹出确认框，以提供“同时还原文件改动”选项。
-      const rewindCapable = Boolean(onRewindFiles) && session.agent === 'claude'
+      const rewindCapable = Boolean(onRewindFiles) && agentFeatureSupported(session.agent, 'rewindFiles')
         && !session.readOnly && session.state !== 'exited' && session.state !== 'starting'
       if (current.message.id !== lastUserMessageID || plan.adjustedForTurnBoundary || rewindCapable) {
         setEditingMessage((item) => item && item.message.id === current.message.id ? {...item, submitting: false} : item)
@@ -894,7 +881,7 @@ function AgentChatViewImpl({
   }
 
   const confirmLaterCount = confirmMessageAction
-    ? Math.max(0, chat.items.length - chat.items.findIndex((item) => item.id === confirmMessageAction.message.id) - 1)
+    ? Math.max(0, items.length - items.findIndex((item) => item.id === confirmMessageAction.message.id) - 1)
     : 0
   const confirmBoundaryNote = confirmMessageAction?.plan.adjustedForTurnBoundary
     ? `这条消息位于执行中的回合中间，实际会从完整回合边界开始删除${confirmMessageAction.plan.deleteCount > 0 ? `（共影响 ${confirmMessageAction.plan.deleteCount} 条内容）` : '，同一回合中更早的内容也会一起删除'}。`
@@ -920,6 +907,358 @@ function AgentChatViewImpl({
     onEditTextChange: changeEditText,
     onCancelEdit: cancelEditUserMessage,
     onSubmitEdit: submitEditUserMessage,
+  }
+
+  const detailStateForIDs = (ids: string[]) => {
+    const loading = ids.some((id) => chat.detailLoading?.[id])
+    const error = ids.map((id) => chat.detailErrors?.[id]).find((value): value is string => Boolean(value))
+    return {loading, error}
+  }
+  const requestStepDetail = (stepId: string, turnId: string) => {
+    if (!chat.stepDetails?.[stepId] && !chat.detailLoading?.[stepId]) {
+      onLoadStepDetail(stepId, turnId)
+    }
+  }
+  const toggleStepWatch = (stepId: string, turnId: string, expanded: boolean) => {
+    if (expanded) {
+      timelineWatchRef.current.stepIds.add(stepId)
+      requestStepDetail(stepId, turnId)
+    } else {
+      timelineWatchRef.current.stepIds.delete(stepId)
+    }
+    syncTimelineWatch()
+  }
+  const toggleGroupWatch = (item: AgentChatItem, expanded: boolean) => {
+    const stepIDs = item.stepIds ?? (item.stepId ? [item.stepId] : [])
+    for (const stepId of stepIDs) {
+      if (expanded) {
+        timelineWatchRef.current.stepIds.add(stepId)
+        if (item.turnId) {
+          requestStepDetail(stepId, item.turnId)
+        }
+      } else {
+        timelineWatchRef.current.stepIds.delete(stepId)
+      }
+    }
+    syncTimelineWatch()
+  }
+  const toggleDetailIDs = (ids: string[], turnId: string, expanded: boolean) => {
+    for (const stepId of ids) {
+      if (expanded) {
+        timelineWatchRef.current.stepIds.add(stepId)
+        requestStepDetail(stepId, turnId)
+      } else {
+        timelineWatchRef.current.stepIds.delete(stepId)
+      }
+    }
+    syncTimelineWatch()
+  }
+  const renderChatItem = (item: AgentChatItem, key: string, enableDetail = false) => {
+    const stepIDs = item.stepIds ?? (item.stepId ? [item.stepId] : [])
+    const {loading, error} = enableDetail ? detailStateForIDs(stepIDs) : {loading: false, error: undefined as string | undefined}
+    const isEditingItem = editingMessage?.message.id === item.id
+    return <ChatItemView
+      key={key}
+      item={item}
+      displayStyle={displayStyle}
+      onRespondApproval={chatItemHandlers.onRespondApproval}
+      onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
+      onRespondElicitation={chatItemHandlers.onRespondElicitation}
+      onRespondPrivilege={chatItemHandlers.onRespondPrivilege}
+      privilegeAgentLabel={agentLabel(session.agent)}
+      privilegeSessionLabel={sessionTitle}
+      privilegeTaskTitle={taskTitle}
+      onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
+      editableSession={editableSession}
+      selectedUserMessageID={actionMessageID}
+      actionPending={actionLoadingID === item.id}
+      editingText={isEditingItem ? editingMessage?.text : undefined}
+      editSubmitting={isEditingItem ? editingMessage?.submitting : undefined}
+      editTruncated={isEditingItem ? editingMessage?.truncated : undefined}
+      editError={isEditingItem ? editingMessage?.error : undefined}
+      onSelectUserMessage={chatItemHandlers.onSelectUserMessage}
+      onEditUserMessage={chatItemHandlers.onEditUserMessage}
+      onDeleteUserMessage={chatItemHandlers.onDeleteUserMessage}
+      onOpenImage={chatItemHandlers.onOpenImage}
+      onEditTextChange={chatItemHandlers.onEditTextChange}
+      onCancelEdit={chatItemHandlers.onCancelEdit}
+      onSubmitEdit={chatItemHandlers.onSubmitEdit}
+      detailLoading={loading}
+      detailError={error}
+      onRetryDetail={enableDetail && stepIDs.length === 1 && item.turnId ? () => requestStepDetail(stepIDs[0], item.turnId ?? '') : undefined}
+      onExpandChange={enableDetail && stepIDs.length === 1 && item.turnId ? (expanded) => toggleStepWatch(stepIDs[0], item.turnId ?? '', expanded) : undefined}
+    />
+  }
+  const renderStepDetail = (detail: AgentTimelineStepDetail) => {
+    if (detail.kind === 'reasoning') {
+      return <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-snap-surface-2 p-2 font-sans text-xs text-snap-ink">{detail.text || '（无内容）'}</pre>
+    }
+    const input = detail.input !== undefined ? (typeof detail.input === 'string' ? detail.input : JSON.stringify(detail.input, null, 2)) : ''
+    return (
+      <div className="grid gap-1 rounded bg-snap-surface-2 p-2 text-xs">
+        {input && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono">{input}</pre>}
+        {detail.filePath && <div className="break-all font-mono">{detail.filePath}{detail.additions !== undefined ? ` +${detail.additions}` : ''}{detail.deletions !== undefined ? ` -${detail.deletions}` : ''}</div>}
+        {detail.diff && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono">{detail.diff}</pre>}
+        {detail.output && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono">{detail.output}</pre>}
+        {detail.error && <div className="whitespace-pre-wrap break-words text-snap-error">{detail.error}</div>}
+        {detail.summary && !detail.output && !detail.diff && !detail.text && <div className="text-snap-muted">{detail.summary}</div>}
+      </div>
+    )
+  }
+  const toggleCompactSteps = (turnId: string) => {
+    const next = !compactExpandedTurns[turnId]
+    setCompactExpandedTurns((current) => ({...current, [turnId]: next}))
+    if (next) {
+      // 同一轮只展开一个汇总面板：打开步骤时收起文件更改。
+      setCompactExpandedFiles((current) => current[turnId] ? {...current, [turnId]: false} : current)
+      timelineWatchRef.current.fileChangeTurnIds.delete(turnId)
+      timelineWatchRef.current.turnIds.add(turnId)
+      // 每次展开都重新拉取第一页，避免复用运行早期缓存的少量步骤。
+      onLoadTurnSteps(turnId)
+    } else {
+      timelineWatchRef.current.turnIds.delete(turnId)
+    }
+    syncTimelineWatch()
+  }
+  const toggleCompactStepsExpanded = (turnId: string, stepId: string) => {
+    const next = !compactExpandedSteps[stepId]
+    setCompactExpandedSteps((current) => ({...current, [stepId]: next}))
+    toggleStepWatch(stepId, turnId, next)
+  }
+  const toggleCompactFiles = (turnId: string) => {
+    const next = !compactExpandedFiles[turnId]
+    setCompactExpandedFiles((current) => ({...current, [turnId]: next}))
+    if (next) {
+      // 同一轮只展开一个汇总面板：打开文件更改时收起步骤。
+      setCompactExpandedTurns((current) => current[turnId] ? {...current, [turnId]: false} : current)
+      timelineWatchRef.current.turnIds.delete(turnId)
+      timelineWatchRef.current.fileChangeTurnIds.add(turnId)
+      if (!chat.fileChangeLists?.[turnId] && !chat.detailLoading?.[`files:${turnId}`]) {
+        onLoadTurnFileChanges(turnId)
+      }
+    } else {
+      timelineWatchRef.current.fileChangeTurnIds.delete(turnId)
+    }
+    syncTimelineWatch()
+  }
+  // 已展开的步骤列表在步数或最新步骤变化时刷新，避免沿用运行早期缓存的少量步骤。
+  useEffect(() => {
+    if (displayStyle !== 'compact') {
+      return
+    }
+    for (const turn of timelineTurns) {
+      if (!compactExpandedTurns[turn.id]) {
+        continue
+      }
+      const summary = turn.stepsSummary
+      const steps = chat.stepLists?.[turn.id]
+      if (!summary || !steps || chat.detailLoading?.[`steps:${turn.id}`]) {
+        continue
+      }
+      const stepCount = summary.stepCount ?? 0
+      const latestStepID = summary.latestStep?.stepId ?? ''
+      const hasMore = Boolean(chat.stepListMore?.[turn.id]?.hasMore)
+      const staleCount = stepCount > steps.length && !hasMore
+      const staleLatest = Boolean(latestStepID) && steps.length > 0 && steps[steps.length - 1]?.id !== latestStepID
+      if (!staleCount && !staleLatest) {
+        continue
+      }
+      const signature = `${stepCount}:${latestStepID}`
+      if (stepsRefreshSignatureRef.current[turn.id] === signature) {
+        continue
+      }
+      stepsRefreshSignatureRef.current[turn.id] = signature
+      onLoadTurnSteps(turn.id)
+    }
+  }, [displayStyle, timelineTurns, compactExpandedTurns, chat.stepLists, chat.stepListMore, chat.detailLoading, onLoadTurnSteps])
+
+  const renderCompactTurn = (turn: AgentTimelineTurn) => {
+    const running = turn.status === 'running'
+    const summary = turn.stepsSummary
+    const stepCount = summary?.stepCount ?? 0
+    const entries = turn.entries ?? []
+    const lastEntry = entries[entries.length - 1]
+    const lastStreamingAssistant = lastEntry?.kind === 'assistant' && lastEntry.streaming === true
+    // 只有会话仍在执行且轮次等待首个输出时才显示“思考中…”，已空闲的空卡片轮次不显示。
+    const pending = running && stepCount === 0 && !lastStreamingAssistant && session.status !== 'question' && session.state === 'working'
+    const showSteps = pending || stepCount > 0
+    const hasDuration = !pending && (turn.durationMs !== undefined || (running && turn.startedAt !== undefined))
+    const durationMS = turn.durationMs !== undefined
+      ? turn.durationMs
+      : running && turn.startedAt ? Math.max(0, timelineNow - turn.startedAt) : 0
+    const durationText = hasDuration ? formatCompactDuration(durationMS) : ''
+    const countText = stepCount > 0 ? `共 ${stepCount} 步` : '思考中…'
+    const summaryText = running
+      ? compactActivityText(summary)
+      : [countText, durationText].filter(Boolean).join(' · ')
+    const failedCount = summary?.failedCount ?? 0
+    const stepsExpanded = Boolean(compactExpandedTurns[turn.id])
+    const stepsLoading = Boolean(chat.detailLoading?.[`steps:${turn.id}`])
+    const stepsError = chat.detailErrors?.[`steps:${turn.id}`]
+    const steps = chat.stepLists?.[turn.id] ?? []
+    const stepsMore = chat.stepListMore?.[turn.id]
+    const fileSummary = turn.fileChanges
+    const hasFiles = Boolean(fileSummary && fileSummary.fileCount > 0)
+    const filesExpanded = Boolean(compactExpandedFiles[turn.id])
+    const filesLoading = Boolean(chat.detailLoading?.[`files:${turn.id}`])
+    const filesError = chat.detailErrors?.[`files:${turn.id}`]
+    const files = chat.fileChangeLists?.[turn.id] ?? []
+    const legacyActivityTestId = pending ? 'agent-compact-activity-thinking' : `agent-compact-activity-${turn.id}`
+
+    const stepsToggle = showSteps && (
+      <button
+        type="button"
+        aria-expanded={stepsExpanded}
+        aria-label={`${stepsExpanded ? '收起步骤' : '展开步骤'}：${summaryText}`}
+        onClick={() => toggleCompactSteps(turn.id)}
+        className="agent-compact-activity-toggle"
+        data-testid={`agent-timeline-steps-${turn.id}`}
+      >
+        <span className="agent-compact-activity-label">
+          {running ? summaryText : (
+            <>
+              {countText}
+              {durationText && <> · <span data-testid="agent-compact-step-duration">{durationText}</span></>}
+            </>
+          )}
+          {running && <ActivityShine text={summaryText}/>}
+        </span>
+        {failedCount > 0 && <span className="agent-compact-steps-failed">失败 {failedCount} 个</span>}
+        <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
+      </button>
+    )
+
+    const filesToggle = hasFiles && fileSummary && (
+      <button
+        type="button"
+        aria-expanded={filesExpanded}
+        onClick={() => toggleCompactFiles(turn.id)}
+        className="agent-compact-activity-toggle agent-compact-activity-toggle--files"
+        data-testid={`agent-timeline-files-${turn.id}`}
+      >
+        <span className="agent-compact-activity-label">
+          文件更改：{fileSummary.fileCount} 个文件 · <span data-testid="agent-compact-step-changes"><span className="agent-compact-steps-add">+{fileSummary.additions}</span>{' '}<span className="agent-compact-steps-del">-{fileSummary.deletions}</span></span>
+        </span>
+        <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
+      </button>
+    )
+
+    const stepsPanel = stepsExpanded && (
+      <div className="agent-compact-steps-panel" data-testid={`agent-timeline-steps-panel-${turn.id}`}>
+        {stepsLoading && !steps.length && <div className="px-3 py-2 text-xs text-snap-muted">正在加载步骤…</div>}
+        {stepsError && (
+          <div className="px-3 py-2 text-xs text-snap-error">{stepsError}
+            <button type="button" className="ml-2 font-bold underline" onClick={() => onLoadTurnSteps(turn.id)}>重试</button>
+          </div>
+        )}
+        {steps.length > 0 && (
+          <ol aria-label="助手的步骤" className="agent-compact-steps-list">
+            {steps.map((step) => {
+              const expanded = Boolean(compactExpandedSteps[step.id])
+              const detail = chat.stepDetails?.[step.id]
+              const loading = Boolean(chat.detailLoading?.[step.id])
+              const error = chat.detailErrors?.[step.id]
+              const label = step.kind === 'reasoning' ? '思考' : step.name === 'file-change' ? '文件修改' : '工具'
+              const title = step.summary || step.title || step.name || ''
+              return (
+                <li key={step.id} className="agent-compact-step" data-kind={step.kind} data-testid={`agent-timeline-step-${step.id}`}>
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => toggleCompactStepsExpanded(turn.id, step.id)}
+                    className="flex w-full min-w-0 items-center gap-2 text-left text-xs"
+                  >
+                    {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0"/> : <ChevronRight className="h-3.5 w-3.5 shrink-0"/>}
+                    {step.kind === 'reasoning' ? <Sparkles className="agent-compact-step-icon" aria-hidden="true"/> : <Puzzle className="agent-compact-step-icon" aria-hidden="true"/>}
+                    <span className="shrink-0 font-bold">{label}</span>
+                    <span className="min-w-0 flex-1 truncate text-snap-muted">{title}</span>
+                  </button>
+                  {expanded && (
+                    <div className="agent-compact-step-detail min-w-0">
+                      {loading && <div className="text-xs text-snap-muted">正在加载详情…</div>}
+                      {error && (
+                        <div className="text-xs text-snap-error">{error}
+                          <button type="button" className="ml-2 font-bold underline" onClick={() => requestStepDetail(step.id, turn.id)}>重试</button>
+                        </div>
+                      )}
+                      {detail ? renderStepDetail(detail) : (!loading && !error && step.preview ? <div className="whitespace-pre-wrap text-xs text-snap-muted">{step.preview}</div> : null)}
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ol>
+        )}
+        {stepsMore?.hasMore && (
+          <button type="button" className="px-3 py-2 text-xs font-bold underline" onClick={() => onLoadTurnSteps(turn.id, stepsMore.cursor)}>加载更多步骤</button>
+        )}
+      </div>
+    )
+
+    const filesPanel = filesExpanded && (
+      <div className="agent-compact-steps-panel" data-testid={`agent-timeline-files-panel-${turn.id}`}>
+        {filesLoading && !files.length && <div className="px-3 py-2 text-xs text-snap-muted">正在加载文件更改…</div>}
+        {filesError && (
+          <div className="px-3 py-2 text-xs text-snap-error">{filesError}
+            <button type="button" className="ml-2 font-bold underline" onClick={() => onLoadTurnFileChanges(turn.id)}>重试</button>
+          </div>
+        )}
+        {files.map((file) => (
+          <div key={file.path} className="flex min-w-0 items-center justify-between gap-2 px-3 py-1 text-xs" data-testid={`agent-timeline-file-${file.path}`}>
+            <span className="min-w-0 break-all font-mono text-snap-ink">{file.path}</span>
+            <span className="shrink-0 tabular-nums"><span className="agent-compact-steps-add">+{file.additions}</span> <span className="agent-compact-steps-del">-{file.deletions}</span></span>
+          </div>
+        ))}
+      </div>
+    )
+
+    return (
+      <div key={turn.id} className="grid min-w-0 gap-3" data-testid={`agent-timeline-turn-${turn.id}`}>
+        {entries.map((entry) => renderChatItem(timelineEntryToChatItem(entry, turn.id, chat.stepDetails), `turn-${turn.id}-${entry.kind}-${entry.id}`))}
+        {(showSteps || hasFiles) && (
+          running ? (
+            <div data-testid={legacyActivityTestId} data-live="">
+              {pending ? (
+                <div className="agent-compact-activity" data-live="" data-testid={`agent-timeline-steps-${turn.id}`}>
+                  <div className="agent-compact-activity-content" role="status" aria-label="思考中…">
+                    <AgentCompactAvatar seed={agentAvatarSeed} mood="thinking" size={36} className="agent-compact-activity-avatar"/>
+                    <span className="agent-compact-activity-label">
+                      思考中…
+                      <ActivityShine text="思考中…"/>
+                    </span>
+                  </div>
+                </div>
+              ) : showSteps && (
+                <div className="agent-compact-activity" data-live="" data-avatar="">
+                  <div className="agent-compact-activity-content">
+                    <AgentCompactAvatar seed={agentAvatarSeed} mood="working" size={36} className="agent-compact-activity-avatar"/>
+                    {stepsToggle}
+                  </div>
+                  {stepsPanel}
+                </div>
+              )}
+              {hasFiles && fileSummary && (
+                <div className="agent-compact-activity">
+                  <div className="agent-compact-activity-content">
+                    {filesToggle}
+                  </div>
+                  {filesPanel}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="agent-compact-activity" data-testid={legacyActivityTestId}>
+              <div className="agent-compact-activity-content agent-compact-activity-content--summary">
+                {stepsToggle}
+                {filesToggle}
+              </div>
+              {stepsPanel}
+              {filesPanel}
+            </div>
+          )
+        )}
+      </div>
+    )
   }
 
   return (
@@ -1036,8 +1375,8 @@ function AgentChatViewImpl({
                 return
               }
               onSetMode(nextMode)
-              if (session.agent === 'codex') {
-                setCodexModeNoticeVersion((current) => current + 1)
+              if (agentFeatureSupported(session.agent, 'modeNextTurn')) {
+                setModeNextTurnNoticeVersion((current) => current + 1)
               }
             }}>
               {permissionModeOptions.map((option) => (
@@ -1063,7 +1402,7 @@ function AgentChatViewImpl({
                 <span>MCP {mcpServers.length}</span>
               </button>
             </SnapPopoverTrigger>
-            <SnapPopoverContent align="end" className="w-96 p-3">
+            <SnapPopoverContent align="end" className="w-96 max-h-[70vh] overflow-y-auto p-3">
               <AgentMCPPanel servers={mcpServers} refreshing={mcpRefreshing} error={mcpError} onRefresh={() => void refreshMCP()}/>
             </SnapPopoverContent>
           </SnapPopover>
@@ -1133,8 +1472,8 @@ function AgentChatViewImpl({
           {onRetryRestore && <button type="button" className="shrink-0 font-bold underline" onClick={onRetryRestore}>重试恢复</button>}
         </div>
       )}
-      {session.agent === 'codex' && codexModeNoticeVersion > 0 && (
-        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted" data-testid="agent-codex-mode-notice">Codex 权限模式切换从下一个回合开始生效。</div>
+      {agentFeatureSupported(session.agent, 'modeNextTurn') && modeNextTurnNoticeVersion > 0 && (
+        <div className="border-b border-snap-outline/40 px-3 py-1 text-xs text-snap-muted" data-testid="agent-codex-mode-notice">{agentKindLabel(session.agent)} 权限模式切换从下一个回合开始生效。</div>
       )}
 
       <div className="relative flex min-h-0 min-w-0 flex-1">
@@ -1163,9 +1502,9 @@ function AgentChatViewImpl({
         className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
         data-testid="agent-chat-timeline"
       >
-        {chat.items.length === 0 && (
+        {items.length === 0 && timelineTurns.length === 0 && (
           <div className="flex h-full items-center justify-center text-sm text-snap-muted">
-            输入消息开始与 {session.agent === 'codex' ? 'Codex' : 'Claude'} 对话
+            输入消息开始与 {agentKindLabel(session.agent)} 对话
           </div>
         )}
         {historyLoading && (
@@ -1174,47 +1513,45 @@ function AgentChatViewImpl({
           </div>
         )}
         <div className="grid min-w-0 gap-3">
-          {entries.map((entry, entryIndex) => {
-            if (entry.kind === 'compact-activity') {
-              const live = entryIndex === entries.length - 1 && activeAgentSession && session.status !== 'question'
-              return <CompactAgentActivity key={entry.key} steps={entry.steps} live={live} durationMs={activityDurations[entry.key]} avatarSeed={agentAvatarSeed} onOpenImage={openToolImage}/>
-            }
-            if (entry.kind === 'thinking-tools') {
-              return <ToolExecutionCard key={entry.key} thinking={entry.thinking} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle} onOpenImage={openToolImage}/>
-            }
-            if (entry.kind === 'tool-group') {
-              return <ToolExecutionCard key={entry.key} tools={entry.tools} reducedMotion={reducedMotion} displayStyle={displayStyle} onOpenImage={openToolImage}/>
-            }
-            const isEditingItem = editingMessage?.message.id === entry.item.id
-            return <ChatItemView
-              key={entry.key}
-              item={entry.item}
-              displayStyle={displayStyle}
-              onRespondApproval={chatItemHandlers.onRespondApproval}
-              onAnswerQuestion={chatItemHandlers.onAnswerQuestion}
-              onRespondElicitation={chatItemHandlers.onRespondElicitation}
-              onRespondPrivilege={chatItemHandlers.onRespondPrivilege}
-              privilegeAgentLabel={agentLabel(session.agent)}
-              privilegeSessionLabel={sessionTitle}
-              privilegeTaskTitle={taskTitle}
-              onRetryLastMessage={chatItemHandlers.onRetryLastMessage}
-              editableSession={editableSession}
-              selectedUserMessageID={actionMessageID}
-              actionPending={actionLoadingID === entry.item.id}
-              editingText={isEditingItem ? editingMessage?.text : undefined}
-              editSubmitting={isEditingItem ? editingMessage?.submitting : undefined}
-              editTruncated={isEditingItem ? editingMessage?.truncated : undefined}
-              editError={isEditingItem ? editingMessage?.error : undefined}
-              onSelectUserMessage={chatItemHandlers.onSelectUserMessage}
-              onEditUserMessage={chatItemHandlers.onEditUserMessage}
-              onDeleteUserMessage={chatItemHandlers.onDeleteUserMessage}
-              onOpenImage={chatItemHandlers.onOpenImage}
-              onEditTextChange={chatItemHandlers.onEditTextChange}
-              onCancelEdit={chatItemHandlers.onCancelEdit}
-              onSubmitEdit={chatItemHandlers.onSubmitEdit}
-            />
-          })}
-          {editingMessage && !chat.items.some((item) => item.id === editingMessage.message.id) && (
+          {displayStyle === 'compact'
+            ? timelineTurns.map((turn) => renderCompactTurn(turn))
+            : entries.map((entry) => {
+              if (entry.kind === 'thinking-tools') {
+                const ids = [...(entry.thinking.stepIds ?? []), ...entry.tools.map((tool) => tool.stepId).filter((id): id is string => Boolean(id))]
+                const turnId = entry.thinking.turnId ?? entry.tools[0]?.turnId ?? ''
+                const detail = detailStateForIDs(ids)
+                return <ToolExecutionCard
+                  key={entry.key}
+                  thinking={entry.thinking}
+                  tools={entry.tools}
+                  reducedMotion={reducedMotion}
+                  displayStyle={displayStyle}
+                  onOpenImage={openToolImage}
+                  onExpandChange={(expanded) => toggleDetailIDs(ids, turnId, expanded)}
+                  detailLoading={detail.loading}
+                  detailError={detail.error}
+                  onRetryDetail={() => ids.forEach((id) => requestStepDetail(id, turnId))}
+                />
+              }
+              if (entry.kind === 'tool-group') {
+                const ids = entry.tools.map((tool) => tool.stepId).filter((id): id is string => Boolean(id))
+                const turnId = entry.tools[0]?.turnId ?? ''
+                const detail = detailStateForIDs(ids)
+                return <ToolExecutionCard
+                  key={entry.key}
+                  tools={entry.tools}
+                  reducedMotion={reducedMotion}
+                  displayStyle={displayStyle}
+                  onOpenImage={openToolImage}
+                  onExpandChange={(expanded) => toggleDetailIDs(ids, turnId, expanded)}
+                  detailLoading={detail.loading}
+                  detailError={detail.error}
+                  onRetryDetail={() => ids.forEach((id) => requestStepDetail(id, turnId))}
+                />
+              }
+              return renderChatItem(entry.item, entry.key, true)
+            })}
+        {editingMessage && !items.some((item) => item.id === editingMessage.message.id) && (
             <div className="flex justify-end" data-testid="agent-message-editor-standalone">
               <UserMessageEditor
                 displayStyle={displayStyle}
@@ -1230,7 +1567,6 @@ function AgentChatViewImpl({
               />
             </div>
           )}
-          {showPendingThinking && <CompactAgentActivity key="pending-thinking" steps={[]} live avatarSeed={agentAvatarSeed}/>}
         </div>
         {showJump && (
           <button
@@ -1338,7 +1674,7 @@ function AgentChatViewImpl({
         >
           {session.status === 'question' ? (
             <span className="shrink-0 font-bold">
-              {chat.items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
+              {items.some((item) => item.kind === 'question' && !item.submitted) ? '等待你的回答' : '等待你的确认'}
             </span>
           ) : (
             <>
@@ -1703,22 +2039,7 @@ function AgentComposer({
   }, [focusRequest, session.id])
 
   const paletteItems = useMemo(() => {
-    const appCommands: AgentCommand[] = [
-      {name: 'resume', description: '恢复历史会话', kind: 'command'},
-      {name: 'clear', description: '清空当前对话', kind: 'command'},
-      {name: 'btw', description: '向当前会话旁问，不打断主任务', kind: 'command'},
-      {name: 'fork', description: '复制当前会话到后台新会话', kind: 'command'},
-      {name: 'compact', description: '压缩上下文', argumentHint: '可附说明', kind: 'command'},
-      ...(session.agent === 'claude'
-        ? [{name: 'context', description: '查看上下文用量', kind: 'command' as const}]
-        : [
-            {name: 'review', description: '选择目标并启动代码审查', kind: 'command' as const},
-            {name: 'rename', description: '重命名当前会话', argumentHint: '新名称', kind: 'command' as const},
-            {name: 'archive', description: '归档并关闭当前会话', kind: 'command' as const},
-            {name: 'delete', description: '删除并关闭当前会话', kind: 'command' as const},
-            {name: 'goal', description: '设置、查看或清除会话目标', argumentHint: '目标文本 | clear', kind: 'command' as const},
-          ]),
-    ]
+    const appCommands: AgentCommand[] = agentAppCommands(session.agent)
     return buildPalette(appCommands, session.commands ?? [], session.skills ?? [])
   }, [session.agent, session.commands, session.skills])
   const slashToken = slashQuery(input)
@@ -1783,7 +2104,7 @@ function AgentComposer({
   /** 按当前输入构造发送给代理的内容部分。 */
   const composeParts = (text: string, commandMatch: RegExpExecArray | null): AgentInputPart[] => {
     const parts: AgentInputPart[] = []
-    if (commandMatch && session.agent === 'codex') {
+    if (commandMatch) {
       const skill = (session.skills ?? []).find((item) => item.name === commandMatch[1])
       if (skill) {
         parts.push({type: 'skill', name: skill.name, path: skill.path})
@@ -1831,7 +2152,7 @@ function AgentComposer({
         return
       }
       if (name === 'clear') {
-        if (session.agent === 'claude') {
+        if (agentFeatureSupported(session.agent, 'clearInPlace')) {
           onSend([{type: 'text', text: '/clear'}], '/clear', [])
           onClearChat()
         } else {
@@ -1849,8 +2170,8 @@ function AgentComposer({
       }
       if (name === 'compact') {
         const instruction = (commandMatch[2] ?? '').trim()
-        if (session.agent === 'codex' && instruction) {
-          setNotice('Codex 不支持压缩说明，将忽略说明并执行普通压缩')
+        if (!agentFeatureSupported(session.agent, 'compactInstruction') && instruction) {
+          setNotice(`${agentKindLabel(session.agent)} 不支持压缩说明，将忽略说明并执行普通压缩`)
         }
         onCompact(instruction)
         setInput('')
@@ -2332,7 +2653,7 @@ function AgentComposer({
               <button type="button" className="justify-self-start font-bold underline" onClick={onLoadExternalSessions}>重试</button>
             </div>
           ) : externalSessions.length === 0 ? (
-            <p className="py-3 text-sm text-snap-muted">当前任务目录下暂无 Claude/Codex 本机会话记录。</p>
+            <p className="py-3 text-sm text-snap-muted">当前任务目录下暂无本机会话记录。</p>
           ) : (
             <div className="grid max-h-80 gap-1 overflow-y-auto">
               {externalSessions.map((history) => (
@@ -2524,6 +2845,10 @@ function ChatItemViewComponent({
   onEditTextChange,
   onCancelEdit,
   onSubmitEdit,
+  detailLoading = false,
+  detailError,
+  onRetryDetail,
+  onExpandChange,
 }: {
   item: AgentChatItem
   displayStyle: AgentChatDisplayStyle
@@ -2549,6 +2874,10 @@ function ChatItemViewComponent({
   onEditTextChange?(text: string): void
   onCancelEdit?(): void
   onSubmitEdit?(): void
+  detailLoading?: boolean
+  detailError?: string
+  onRetryDetail?: () => void
+  onExpandChange?: (expanded: boolean) => void
 }) {
   if (item.kind === 'user') {
     if (parseAgentSystemNotification(item.text)) {
@@ -2655,13 +2984,17 @@ function ChatItemViewComponent({
     )
   }
   if (item.kind === 'tool') {
-    if (item.diff) {
-      return <DiffCard item={item} displayStyle={displayStyle}/>
+    if (item.diff || item.fileChange) {
+      return <DiffCard item={item} displayStyle={displayStyle} detailLoading={detailLoading} detailError={detailError} onRetryDetail={onRetryDetail} onExpandChange={onExpandChange}/>
     }
     return (
       <ToolCard
         item={item}
         displayStyle={displayStyle}
+        detailLoading={detailLoading}
+        detailError={detailError}
+        onRetryDetail={onRetryDetail}
+        onExpandChange={onExpandChange}
         onOpenImage={(image) => onOpenImage?.({
           id: `tool-image-${item.id}-${image.name ?? 'image'}`, name: image.name || '工具图片', path: '',
           kind: 'image', size: 0, previewDataUrl: image.dataUrl, copied: true,
@@ -2899,160 +3232,14 @@ function ActivityShine({text}: {text: string}) {
   )
 }
 
-function CompactAgentStepsPanel({steps, onOpenImage}: {steps: AgentChatItem[]; onOpenImage?: (image: AgentToolImage) => void}) {
-  return (
-    <div className="agent-compact-steps-panel">
-      <div className="agent-compact-steps-viewport">
-        <ol aria-label="助手的步骤" className="agent-compact-steps-list">
-          {steps.map((step) => (
-            <li key={step.id} className="agent-compact-step" data-kind={step.kind}>
-              {step.kind === 'reasoning' ? (
-                <>
-                  <Sparkles className="agent-compact-step-icon" aria-hidden="true"/>
-                  <span className="agent-compact-step-text">{step.text}</span>
-                </>
-              ) : (
-                <>
-                  <Puzzle className="agent-compact-step-icon" aria-hidden="true"/>
-                  {step.diff ? <DiffCard item={step} displayStyle="compact"/> : <ToolCard item={step} displayStyle="compact" onOpenImage={onOpenImage}/>}
-                </>
-              )}
-            </li>
-          ))}
-        </ol>
-      </div>
-    </div>
-  )
-}
-
-/** 累计活动块中文件变更的增删行数，缺少显式行数时从 diff 推导。 */
-function compactStepChangeTotals(steps: AgentChatItem[]): {changed: boolean; additions: number; deletions: number} {
-  let additions = 0
-  let deletions = 0
-  let changed = false
-  for (const step of steps) {
-    if (step.kind !== 'tool') {
-      continue
-    }
-    const hasDiff = Boolean(step.diff?.trim())
-    const isFileChange = hasDiff || step.name === 'file-change'
-    if (!isFileChange) {
-      continue
-    }
-    const derived = hasDiff ? diffCounts(diffLines(step.diff ?? '')) : {additions: 0, deletions: 0}
-    additions += step.additions ?? derived.additions
-    deletions += step.deletions ?? derived.deletions
-    changed = true
-  }
-  return {changed, additions, deletions}
-}
-
-/** 精简样式总计耗时格式化，与 openbot 的秒/分秒显示一致。 */
-function formatCompactDuration(ms: number): string {
-  const totalSeconds = Math.max(0, Math.round(ms / 1000))
-  if (totalSeconds < 60) {
-    return `${totalSeconds} 秒`
-  }
-  return `${Math.floor(totalSeconds / 60)} 分 ${String(totalSeconds % 60).padStart(2, '0')} 秒`
-}
-
-/** 精简样式的聚合代理活动指示器：执行中显示 openbot 风格活动行和流光文字，完成后显示可展开的步骤摘要。 */
-function CompactAgentActivity({steps, live, durationMs, avatarSeed, onOpenImage}: {steps: AgentChatItem[]; live: boolean; durationMs?: number; avatarSeed: string; onOpenImage?: (image: AgentToolImage) => void}) {
+function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyle, onOpenImage, onExpandChange, detailLoading, detailError, onRetryDetail}: ToolExecutionCardProps) {
   const [expanded, setExpanded] = useState(false)
-  const runningTool = [...steps].reverse().find((step) => step.kind === 'tool' && step.status === 'running')
-  const failedCount = steps.filter((step) => step.kind === 'tool' && step.status === 'error').length
-  const changeTotals = compactStepChangeTotals(steps)
-  const latestTool = [...steps].reverse().find((step) => step.kind === 'tool')
-  const durationLabel = !live && durationMs !== undefined ? formatCompactDuration(durationMs) : undefined
-  let summary: string
-  if (runningTool) {
-    summary = `正在执行：${toolExecutionSummary(runningTool)}`
-  } else if (!live) {
-    summary = `共 ${steps.length} 步`
-  } else if (latestTool?.status === 'error') {
-    summary = '一个工具步骤失败；正在查看结果并决定下一步尝试什么…'
-  } else if (latestTool) {
-    // 参考 openbot：工具完成后保持“分析工具结果”状态，不反复切回“思考中…”。
-    summary = '正在分析刚才的工具结果…'
-  } else {
-    summary = '思考中…'
-  }
-  const actionLabel = expanded ? '收起步骤' : '展开步骤'
-  const changesText = changeTotals.changed ? `，+${changeTotals.additions} -${changeTotals.deletions}` : ''
-  const ariaLabel = `${actionLabel}：${summary}${changesText}${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}${durationLabel ? `，${durationLabel}` : ''}`
-  const changesBadge = changeTotals.changed && (
-    <span className="agent-compact-steps-changes" data-testid="agent-compact-step-changes">
-      <span className="agent-compact-steps-add">+{changeTotals.additions}</span>
-      <span className="agent-compact-steps-del">-{changeTotals.deletions}</span>
-    </span>
-  )
-  const testId = steps.length > 0 ? `agent-compact-activity-${steps[0].id}` : 'agent-compact-activity-thinking'
-  if (live && steps.length === 0) {
-    return (
-      <div className="agent-compact-activity" data-live="" data-testid={testId}>
-        <div className="agent-compact-activity-content" role="status" aria-label={summary}>
-          <AgentCompactAvatar seed={avatarSeed} mood="thinking" size={36} className="agent-compact-activity-avatar"/>
-          <span className="agent-compact-activity-label">
-            {summary}
-            <ActivityShine text={summary}/>
-          </span>
-        </div>
-      </div>
-    )
-  }
-  if (live) {
-    return (
-      <div className="agent-compact-activity" data-live="" data-open={expanded ? '' : undefined} data-testid={testId}>
-        <div className="agent-compact-activity-content">
-          <AgentCompactAvatar seed={avatarSeed} mood={runningTool || latestTool ? 'working' : 'thinking'} size={36} className="agent-compact-activity-avatar"/>
-          <button
-            type="button"
-            aria-expanded={expanded}
-            aria-label={ariaLabel}
-            onClick={() => setExpanded((current) => !current)}
-            className="agent-compact-activity-toggle"
-          >
-            <span className="agent-compact-activity-label">
-              {summary}
-              <ActivityShine text={summary}/>
-            </span>
-            {changesBadge}
-            {failedCount > 0 && <span className="agent-compact-steps-failed">失败 {failedCount} 个</span>}
-            <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
-          </button>
-        </div>
-        {expanded && <CompactAgentStepsPanel steps={steps} onOpenImage={onOpenImage}/>}
-      </div>
-    )
-  }
-  const thinkingOnly = steps.every((step) => step.kind === 'reasoning')
-  return (
-    <div className="agent-compact-activity" data-open={expanded ? '' : undefined} data-testid={testId}>
-      <div className="agent-compact-steps">
-        <div className="agent-compact-steps-bar">
-          <button
-            type="button"
-            aria-expanded={expanded}
-            aria-label={ariaLabel}
-            onClick={() => setExpanded((current) => !current)}
-            className="agent-compact-steps-header"
-          >
-            {thinkingOnly && <Sparkles className="agent-compact-icon" aria-hidden="true"/>}
-            <span className="agent-compact-steps-summary">{summary}</span>
-            {changesBadge}
-            {failedCount > 0 && <span className="agent-compact-steps-failed">失败 {failedCount} 个</span>}
-            {durationLabel && <span className="agent-compact-steps-duration" data-testid="agent-compact-step-duration">{durationLabel}</span>}
-            <ChevronRight className="agent-compact-chevron" aria-hidden="true"/>
-          </button>
-        </div>
-        {expanded && <CompactAgentStepsPanel steps={steps} onOpenImage={onOpenImage}/>}
-      </div>
-    </div>
-  )
-}
-
-function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyle, onOpenImage}: ToolExecutionCardProps) {
-  const [expanded, setExpanded] = useState(false)
+  const detailIDs = [...(thinking?.stepIds ?? []), ...tools.map((tool) => tool.stepId).filter((id): id is string => Boolean(id))]
+  const toggleExpanded = () => setExpanded((current) => {
+    const next = !current
+    onExpandChange?.(next, detailIDs)
+    return next
+  })
   const activeIndex = tools.length > 0 ? tools.map((tool) => tool.status).lastIndexOf('running') : -1
   const shownIndex = tools.length > 0 ? (activeIndex >= 0 ? activeIndex : tools.length - 1) : -1
   const shownTool = shownIndex >= 0 ? tools[shownIndex] : undefined
@@ -3095,7 +3282,7 @@ function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyl
           <button
             type="button"
             aria-expanded={expanded}
-            onClick={() => setExpanded((current) => !current)}
+            onClick={toggleExpanded}
             className={cn('flex w-full min-w-0 items-center gap-2 px-3 pt-2 text-left text-sm', tools.length === 0 && 'pb-2')}
           >
             {thinkingHeader}
@@ -3109,12 +3296,22 @@ function ToolExecutionCardComponent({thinking, tools, reducedMotion, displayStyl
         <button
           type="button"
           aria-expanded={expanded}
-          onClick={() => setExpanded((current) => !current)}
+          onClick={toggleExpanded}
           className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm"
         >
           {expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
           {execution}
         </button>
+      )}
+      {expanded && (detailLoading || detailError) && (
+        <div className="border-t border-snap-outline/40 px-3 py-2 text-xs text-snap-muted" data-testid="agent-step-detail-status">
+          {detailLoading && <span>正在加载详情…</span>}
+          {detailError && (
+            <span className="text-snap-error">{detailError}
+              {onRetryDetail && <button type="button" className="ml-2 font-bold underline" onClick={onRetryDetail}>重试</button>}
+            </span>
+          )}
+        </div>
       )}
       {thinking && execution && (
         <div className="flex min-w-0 items-end gap-2 px-3 py-2">
@@ -3137,6 +3334,10 @@ type ToolExecutionCardProps = {
   reducedMotion: boolean
   displayStyle: AgentChatDisplayStyle
   onOpenImage?: (image: AgentToolImage) => void
+  onExpandChange?: (expanded: boolean, ids: string[]) => void
+  detailLoading?: boolean
+  detailError?: string
+  onRetryDetail?: () => void
 }
 
 // 分组每次都会生成新的 tools 数组，按元素引用比较，避免无关的工具组重渲染。
@@ -3145,6 +3346,10 @@ export function toolExecutionCardPropsEqual(previous: ToolExecutionCardProps, ne
     && previous.reducedMotion === next.reducedMotion
     && previous.displayStyle === next.displayStyle
     && previous.onOpenImage === next.onOpenImage
+    && previous.onExpandChange === next.onExpandChange
+    && previous.detailLoading === next.detailLoading
+    && previous.detailError === next.detailError
+    && previous.onRetryDetail === next.onRetryDetail
     && sameToolItems(previous.tools, next.tools)
 }
 
@@ -3188,7 +3393,15 @@ function toolEntryClassName(displayStyle: AgentChatDisplayStyle): string {
     : 'min-w-0 max-w-full overflow-hidden rounded-snap border-2 border-snap-outline'
 }
 
-function ToolCard({item, displayStyle, onOpenImage}: {item: AgentChatItem; displayStyle: AgentChatDisplayStyle; onOpenImage?: (image: AgentToolImage) => void}) {
+function ToolCard({item, displayStyle, onOpenImage, detailLoading = false, detailError, onRetryDetail, onExpandChange}: {
+  item: AgentChatItem
+  displayStyle: AgentChatDisplayStyle
+  onOpenImage?: (image: AgentToolImage) => void
+  detailLoading?: boolean
+  detailError?: string
+  onRetryDetail?: () => void
+  onExpandChange?: (expanded: boolean) => void
+}) {
   const [open, setOpen] = useState(item.status === 'error' || item.status === 'failed')
   const [subagentOpen, setSubagentOpen] = useState(false)
   const subagentItems = item.subagentItems ?? []
@@ -3213,7 +3426,11 @@ function ToolCard({item, displayStyle, onOpenImage}: {item: AgentChatItem; displ
   const title = oneLine(item.title ?? '', 120)
   return (
     <div className={toolEntryClassName(displayStyle)} data-testid={`agent-tool-${item.id}`}>
-      <button type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm" onClick={() => setOpen((current) => !current)}>
+      <button type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm" onClick={() => setOpen((current) => {
+        const next = !current
+        onExpandChange?.(next)
+        return next
+      })}>
         {open ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
         <span className="shrink-0 font-bold">{title ? `${label}：` : label}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-snap-muted" title={item.title}>{title}</span>
@@ -3273,6 +3490,12 @@ function ToolCard({item, displayStyle, onOpenImage}: {item: AgentChatItem; displ
       )}
       {open && (
         <div className="grid min-w-0 gap-2 border-t border-snap-outline/40 px-3 py-2 text-xs">
+          {detailLoading && <span className="text-snap-muted" data-testid="agent-step-detail-loading">正在加载详情…</span>}
+          {detailError && (
+            <span className="text-snap-error" data-testid="agent-step-detail-error">{detailError}
+              {onRetryDetail && <button type="button" className="ml-2 font-bold underline" onClick={onRetryDetail}>重试</button>}
+            </span>
+          )}
           {input && <pre className="max-h-48 max-w-full overflow-auto rounded bg-snap-surface-2 p-2 font-mono">{input}</pre>}
           {item.filePath && <div className="min-w-0 break-all font-mono">{item.filePath} {item.additions !== undefined && <span className="text-snap-cobalt">+{item.additions}</span>} {item.deletions !== undefined && <span className="text-snap-error">-{item.deletions}</span>}</div>}
           {item.output && <pre className="max-h-64 max-w-full overflow-auto whitespace-pre-wrap rounded bg-snap-surface-2 p-2 font-mono">{item.output}</pre>}
@@ -3286,7 +3509,14 @@ function ToolCard({item, displayStyle, onOpenImage}: {item: AgentChatItem; displ
   )
 }
 
-function DiffCard({item, displayStyle}: {item: AgentChatItem; displayStyle: AgentChatDisplayStyle}) {
+function DiffCard({item, displayStyle, detailLoading = false, detailError, onRetryDetail, onExpandChange}: {
+  item: AgentChatItem
+  displayStyle: AgentChatDisplayStyle
+  detailLoading?: boolean
+  detailError?: string
+  onRetryDetail?: () => void
+  onExpandChange?: (expanded: boolean) => void
+}) {
   const [expanded, setExpanded] = useState(false)
   const lines = diffLines(item.diff ?? '')
   const derived = diffCounts(lines)
@@ -3301,7 +3531,11 @@ function DiffCard({item, displayStyle}: {item: AgentChatItem; displayStyle: Agen
       <button
         type="button"
         aria-expanded={expanded}
-        onClick={() => setExpanded((current) => !current)}
+        onClick={() => setExpanded((current) => {
+          const next = !current
+          onExpandChange?.(next)
+          return next
+        })}
         className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-sm"
       >
         {expanded ? <ChevronDown className="h-4 w-4 shrink-0"/> : <ChevronRight className="h-4 w-4 shrink-0"/>}
@@ -3316,6 +3550,12 @@ function DiffCard({item, displayStyle}: {item: AgentChatItem; displayStyle: Agen
       {expanded && (
         <div className="border-t border-snap-outline/40">
           {fullPath && <div className="break-all px-3 py-1 font-mono text-[11px] text-snap-muted">{fullPath}</div>}
+          {detailLoading && <div className="px-3 py-2 text-xs text-snap-muted" data-testid="agent-step-detail-loading">正在加载详情…</div>}
+          {detailError && (
+            <div className="px-3 py-2 text-xs text-snap-error" data-testid="agent-step-detail-error">{detailError}
+              {onRetryDetail && <button type="button" className="ml-2 font-bold underline" onClick={onRetryDetail}>重试</button>}
+            </div>
+          )}
           <div className="agent-diff max-h-[28rem] overflow-auto py-1 font-mono text-xs">
             {lines.map((line, index) => (
               <div key={index} className={cn('agent-diff-line', `agent-diff-line--${line.kind}`)}>{line.text || ' '}</div>
@@ -3394,7 +3634,7 @@ function rewindMessageUnavailableReason(
   onRewindFiles: ((messageID: string) => Promise<AgentFileRewindResult>) | undefined,
   message?: AgentChatItem,
 ): string {
-  if (session.agent !== 'claude') return 'Codex 会话不支持还原文件改动。'
+  if (!agentFeatureSupported(session.agent, 'rewindFiles')) return `${agentKindLabel(session.agent)} 会话不支持还原文件改动。`
   if (session.readOnly || session.state === 'exited' || session.state === 'starting') return '当前会话不是实时会话，无法还原文件改动。'
   if (!onRewindFiles) return '当前窗口未提供文件还原能力。'
   if (!message?.id) return '这条消息没有可用的检查点标识。'
@@ -3433,8 +3673,8 @@ function AgentMCPPanel({servers, refreshing, error, onRefresh}: {
   onRefresh(): void
 }) {
   return (
-    <div className="grid gap-2" data-testid="agent-mcp-panel">
-      <div className="flex items-center justify-between gap-2">
+    <div className="grid min-w-0 gap-2" data-testid="agent-mcp-panel">
+      <div className="flex min-w-0 items-center justify-between gap-2">
         <span className="font-display text-sm font-bold text-snap-ink">MCP 服务</span>
         <button
           type="button"
@@ -3446,17 +3686,17 @@ function AgentMCPPanel({servers, refreshing, error, onRefresh}: {
           {refreshing ? '刷新中…' : '刷新'}
         </button>
       </div>
-      {error && <div role="alert" className="rounded-snap border border-snap-error/40 bg-snap-error/5 px-2 py-1 text-xs text-snap-error">刷新失败：{error}</div>}
-      <div className="grid gap-2">
+      {error && <div role="alert" className="min-w-0 whitespace-pre-wrap break-all rounded-snap border border-snap-error/40 bg-snap-error/5 px-2 py-1 text-xs text-snap-error">刷新失败：{error}</div>}
+      <div className="grid min-w-0 gap-2">
         {servers.map((server) => (
-          <div key={server.name} className="grid gap-0.5 rounded-snap border border-snap-outline bg-snap-surface-2 p-2 text-xs" data-testid={`agent-mcp-server-${server.name}`}>
-            <div className="flex items-center justify-between gap-2">
+          <div key={server.name} className="grid min-w-0 gap-0.5 rounded-snap border border-snap-outline bg-snap-surface-2 p-2 text-xs" data-testid={`agent-mcp-server-${server.name}`}>
+            <div className="flex min-w-0 items-center justify-between gap-2">
               <span className="min-w-0 truncate font-bold text-snap-ink">{server.name}</span>
               <span className="shrink-0 text-snap-muted">{mcpStatusLabel(server.status)}</span>
             </div>
             {server.authStatus && <div className="text-snap-muted">认证：{mcpAuthStatusLabel(server.authStatus)}</div>}
             {server.toolCount !== undefined && <div className="text-snap-muted">工具数：{server.toolCount}</div>}
-            {server.error && <div className="break-words text-snap-error">{server.error}</div>}
+            {server.error && <div className="min-w-0 whitespace-pre-wrap break-all text-snap-error">{server.error}</div>}
           </div>
         ))}
       </div>
@@ -4549,10 +4789,7 @@ function slashQuery(value: string): string | undefined {
 
 /** 判断斜杠命令是否由聊天窗口自己处理，而不是作为消息发给代理。 */
 function isAppLevelCommand(agent: AgentSessionRecord['agent'], name: string): boolean {
-  if (name === 'resume' || name === 'clear' || name === 'fork' || name === 'btw' || name === 'compact') {
-    return true
-  }
-  return agent === 'codex' && (name === 'new' || name === 'stop' || name === 'review' || name === 'rename' || name === 'archive' || name === 'delete' || name === 'goal')
+  return agentHandlesAppCommand(agent, name)
 }
 
 function sessionStatusLabel(session: AgentSessionRecord): string {
@@ -4665,7 +4902,7 @@ function oneLine(value: string, limit: number): string {
 }
 
 function agentLabel(agent: AgentSessionRecord['agent']): string {
-  return agent === 'codex' ? 'Codex' : 'Claude'
+  return agentKindLabel(agent)
 }
 
 function formatToolDuration(ms: number): string {
@@ -4883,6 +5120,38 @@ function usageContextPercentage(usage?: AgentUsage): number | undefined {
   return undefined
 }
 
+/** 精简样式运行中轮次的活动文案：优先展示最新步骤的截断摘要，不使用“共 N 步”。 */
+function compactActivityText(summary?: AgentTimelineStepsSummary): string {
+  const latest = summary?.latestStep
+  if (!latest) {
+    return '思考中…'
+  }
+  const title = latest.title?.trim() ?? ''
+  if (latest.kind === 'reasoning') {
+    return title || '思考中…'
+  }
+  if (latest.kind === 'tool') {
+    const status = latest.status?.trim()
+    if (status === 'running') {
+      return title ? `正在执行：${title}` : '正在执行…'
+    }
+    if (status === 'error' || status === 'failed') {
+      return '一个工具步骤失败；正在查看结果并决定下一步尝试什么…'
+    }
+    return '正在分析刚才的工具结果…'
+  }
+  return title || '思考中…'
+}
+
+/** 精简样式总计耗时格式化，与 openbot 的秒/分秒显示一致。 */
+function formatCompactDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000))
+  if (totalSeconds < 60) {
+    return `${totalSeconds} 秒`
+  }
+  return `${Math.floor(totalSeconds / 60)} 分 ${String(totalSeconds % 60).padStart(2, '0')} 秒`
+}
+
 function formatUsageTokens(value?: number): string {
   if (value === undefined || !Number.isFinite(value)) {
     return ''
@@ -4913,24 +5182,8 @@ function formatUsageReset(value?: number): string {
   return date.toLocaleString()
 }
 
-function usageLimitScopeLabel(limit: AgentRateLimit): string {
-  const name = limit.name?.trim()
-  if (name) {
-    return name
-  }
-  if (limit.scope === 'primary') {
-    return '主窗口'
-  }
-  if (limit.scope === 'secondary') {
-    return '次窗口'
-  }
-  if (limit.kind === 'claude') {
-    return 'Claude 用量'
-  }
-  if (limit.kind === 'codex') {
-    return 'Codex 限额'
-  }
-  return '限额'
+function usageLimitScopeLabel(limit: AgentRateLimit, agent?: AgentSessionRecord['agent']): string {
+  return agentLimitLabel(agent, limit)
 }
 
 function usageButtonLabel(usage: AgentUsage, percentage?: number): string {
@@ -4952,7 +5205,7 @@ function AgentUsagePanel({session, usage, refreshing, onRefresh}: {session: Agen
   const last = usage.last
   const total = usage.total
   const limits = usage.limits ?? []
-  const canRefresh = session.agent === 'claude'
+  const canRefresh = agentFeatureSupported(session.agent, 'refreshUsage')
   const refreshDisabled = session.state !== 'idle' || session.readOnly || refreshing
   const totalTokens = total?.totalTokens ?? (total && (total.inputTokens !== undefined || total.outputTokens !== undefined)
     ? (total.inputTokens ?? 0) + (total.outputTokens ?? 0)
@@ -5030,7 +5283,7 @@ function AgentUsagePanel({session, usage, refreshing, onRefresh}: {session: Agen
             return (
               <div key={`${limit.kind ?? ''}-${limit.scope ?? ''}-${limit.name ?? ''}-${index}`} className="grid gap-0.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate text-snap-muted">{usageLimitScopeLabel(limit)}</span>
+                  <span className="min-w-0 truncate text-snap-muted">{usageLimitScopeLabel(limit, session.agent)}</span>
                   <span className={cn('shrink-0 tabular-nums', limit.status === 'reached' ? 'text-snap-error' : 'text-snap-ink')}>
                     {limit.usedPercent !== undefined ? formatUsagePercent(limit.usedPercent) : limit.status === 'reached' ? '已用尽' : ''}
                   </span>

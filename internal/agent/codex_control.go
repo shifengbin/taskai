@@ -7,12 +7,16 @@ import (
 	"strings"
 )
 
-// ensureCodexControlTarget 校验 Codex 会话可执行控制操作并返回线程 ID。
-func (session *Session) ensureCodexControlTarget(action string) (string, error) {
+// ensureCodexControlTarget 校验会话能力并返回可执行控制操作的线程 ID。
+func (session *Session) ensureCodexControlTarget(action string, supports func(AgentCapabilityFlags) bool) (string, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if session.Agent != AgentCodex {
-		return "", fmt.Errorf("只有 Codex 会话支持%s", action)
+	if !agentSupports(session.Agent, supports) {
+		legacy := ""
+		if session.Agent == AgentClaude || session.Agent == AgentCodex {
+			legacy = fmt.Sprintf("只有 Codex 会话支持%s", action)
+		}
+		return "", agentUnsupportedError(session.Agent, action, legacy)
 	}
 	if session.closed || session.state == StateExited {
 		return "", ErrSessionExited
@@ -75,9 +79,13 @@ func (session *Session) StartReview(target ReviewTarget) error {
 		return err
 	}
 	session.mu.Lock()
-	if session.Agent != AgentCodex {
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.Review }) {
+		legacy := ""
+		if session.Agent == AgentClaude || session.Agent == AgentCodex {
+			legacy = "只有 Codex 会话支持代码审查"
+		}
 		session.mu.Unlock()
-		return errors.New("只有 Codex 会话支持代码审查")
+		return agentUnsupportedError(session.Agent, "代码审查", legacy)
 	}
 	if session.closed || session.state == StateExited {
 		session.mu.Unlock()
@@ -140,7 +148,7 @@ func (session *Session) RenameThread(name string) error {
 	if name == "" {
 		return errors.New("会话名称不能为空")
 	}
-	threadID, err := session.ensureCodexControlTarget("重命名")
+	threadID, err := session.ensureCodexControlTarget("重命名", func(capabilities AgentCapabilityFlags) bool { return capabilities.SessionManage })
 	if err != nil {
 		return err
 	}
@@ -157,7 +165,7 @@ func (manager *Manager) ArchiveThread(taskID, sessionID string) error {
 	if session == nil {
 		return errors.New("代理会话不存在")
 	}
-	threadID, err := session.ensureCodexControlTarget("归档")
+	threadID, err := session.ensureCodexControlTarget("归档", func(capabilities AgentCapabilityFlags) bool { return capabilities.SessionManage })
 	if err != nil {
 		return err
 	}
@@ -175,7 +183,7 @@ func (manager *Manager) DeleteThread(taskID, sessionID string) error {
 	if session == nil {
 		return errors.New("代理会话不存在")
 	}
-	threadID, err := session.ensureCodexControlTarget("删除")
+	threadID, err := session.ensureCodexControlTarget("删除", func(capabilities AgentCapabilityFlags) bool { return capabilities.SessionManage })
 	if err != nil {
 		return err
 	}
@@ -202,7 +210,7 @@ func (session *Session) SetGoal(objective string) error {
 	if objective == "" {
 		return errors.New("目标内容不能为空")
 	}
-	threadID, err := session.ensureCodexControlTarget("设置目标")
+	threadID, err := session.ensureCodexControlTarget("设置目标", func(capabilities AgentCapabilityFlags) bool { return capabilities.Goal })
 	if err != nil {
 		return err
 	}
@@ -240,7 +248,7 @@ func (manager *Manager) ClearGoal(taskID, sessionID string) error {
 
 // ClearGoal 调用 thread/goal/clear 并清除前端目标状态。
 func (session *Session) ClearGoal() error {
-	threadID, err := session.ensureCodexControlTarget("清除目标")
+	threadID, err := session.ensureCodexControlTarget("清除目标", func(capabilities AgentCapabilityFlags) bool { return capabilities.Goal })
 	if err != nil {
 		return err
 	}
@@ -264,7 +272,7 @@ func (manager *Manager) RefreshSkills(taskID, sessionID string) error {
 
 // RefreshSkills 强制重新读取 Codex 技能并更新会话状态。
 func (session *Session) RefreshSkills() error {
-	if _, err := session.ensureCodexControlTarget("刷新技能"); err != nil {
+	if _, err := session.ensureCodexControlTarget("刷新技能", func(capabilities AgentCapabilityFlags) bool { return capabilities.Skills }); err != nil {
 		return err
 	}
 	skills, err := session.fetchCodexSkillsWithReload(true)
@@ -365,7 +373,7 @@ func (session *Session) handleCodexGoalUpdated(params json.RawMessage) {
 
 // fetchCodexGoal 通过 thread/goal/get 读取当前会话目标。
 func (session *Session) fetchCodexGoal() (*GoalState, error) {
-	threadID, err := session.ensureCodexControlTarget("读取目标")
+	threadID, err := session.ensureCodexControlTarget("读取目标", func(capabilities AgentCapabilityFlags) bool { return capabilities.Goal })
 	if err != nil {
 		return nil, err
 	}

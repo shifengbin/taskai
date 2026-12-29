@@ -280,6 +280,8 @@ func (app *App) transferSessionOwnershipAs(clientID, kind, taskID, sessionID, ex
 		if err := app.agents.SetOwner(taskID, sessionID, clientID); err != nil {
 			return remote.NewError(404, "session_not_found", "代理会话不存在或已结束")
 		}
+		// 所有权转移后清空旧所有者的展开订阅，由新所有者按需重新登记。
+		_ = app.agents.SetDetailWatch(taskID, sessionID, agent.TimelineWatch{})
 	default:
 		return remote.NewError(400, "invalid_session_kind", "不支持的会话类型")
 	}
@@ -309,23 +311,6 @@ func (app *App) getTerminalSnapshotAs(clientID, taskID, terminalID string) (term
 	snapshot, found := app.terminals.Snapshot(taskID, terminalID)
 	if !found {
 		return terminal.Snapshot{}, remote.NewError(404, "terminal_not_found", "终端不存在或已结束")
-	}
-	return snapshot, nil
-}
-
-// GetAgentSessionSnapshot 返回 PC 视角的代理会话事件回放快照。
-func (app *App) GetAgentSessionSnapshot(taskID, sessionID string) (agent.SessionSnapshot, error) {
-	return app.getAgentSessionSnapshotAs(localClientID, taskID, sessionID)
-}
-
-// getAgentSessionSnapshotAs 校验所有者后返回代理会话快照。
-func (app *App) getAgentSessionSnapshotAs(clientID, taskID, sessionID string) (agent.SessionSnapshot, error) {
-	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
-		return agent.SessionSnapshot{}, err
-	}
-	snapshot, found := app.agents.Snapshot(taskID, sessionID)
-	if !found {
-		return agent.SessionSnapshot{}, remote.NewError(404, "agent_session_not_found", "代理会话不存在或已结束")
 	}
 	return snapshot, nil
 }
@@ -558,22 +543,6 @@ func (app *App) askAgentSideQuestionAs(clientID, taskID, sessionID, question str
 	return app.agents.AskSideQuestion(taskID, sessionID, question, history)
 }
 
-// readAgentSessionHistoryAs 读取原生会话历史；正在他人设备运行的会话禁止读取。
-func (app *App) readAgentSessionHistoryAs(clientID, taskID, agentKind, sessionRef, cursor string) (agent.HistoryPage, error) {
-	clientID = ownedClientID(clientID)
-	if live, found := app.agents.FindBySessionRef(taskID, sessionRef); found {
-		owner, _ := app.sessionOwner("agent", taskID, live.ID)
-		if owner != clientID {
-			return agent.HistoryPage{}, remote.NewError(403, "session_not_owned", "该会话属于其它设备，需要先转移所有权")
-		}
-	}
-	_, directory, _, err := app.taskOperationContext(taskID)
-	if err != nil {
-		return agent.HistoryPage{}, err
-	}
-	return agent.ReadExternalHistory(directory, agentKind, sessionRef, cursor)
-}
-
 // getAgentSessionAs 校验归属后返回代理会话信息。
 func (app *App) getAgentSessionAs(clientID, taskID, sessionID string) (agent.SessionInfo, error) {
 	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
@@ -602,12 +571,16 @@ func (app *App) planAgentTruncateAs(clientID, taskID, sessionID, messageID strin
 	return app.agents.PlanTruncate(taskID, sessionID, messageID)
 }
 
-// truncateAgentChatAs 校验归属后截断会话消息。
-func (app *App) truncateAgentChatAs(clientID, taskID, sessionID, messageID string) (agent.HistoryPage, error) {
+// truncateAgentChatAs 校验归属后截断会话消息并返回刷新后的时间线页。
+func (app *App) truncateAgentChatAs(clientID, taskID, sessionID, messageID string) (agent.TimelinePage, error) {
 	if err := app.ensureSessionOwner("agent", taskID, sessionID, clientID); err != nil {
-		return agent.HistoryPage{}, err
+		return agent.TimelinePage{}, err
 	}
-	return app.agents.Truncate(taskID, sessionID, messageID)
+	page, err := app.agents.TruncateTimeline(taskID, sessionID, messageID, agent.TimelineViewDetailed)
+	if err != nil {
+		return agent.TimelinePage{}, mapAgentTimelineError(err)
+	}
+	return page, nil
 }
 
 // validateAgentMessageAttachmentsAs 校验归属后检查附件是否仍可用。
@@ -764,7 +737,8 @@ func agentCatalogEvent(eventType string) bool {
 		agent.EventTurnStarted, agent.EventTurnCompleted, agent.EventApprovalRequested,
 		agent.EventApprovalResolved, agent.EventQuestionRequested, agent.EventQuestionAnswered,
 		agent.EventElicitation, agent.EventElicitationDone,
-		agent.EventExited, agent.EventCommandsUpdated, agent.EventError:
+		agent.EventExited, agent.EventCommandsUpdated, agent.EventError,
+		"timeline.turn", "timeline.entry":
 		return true
 	default:
 		return false

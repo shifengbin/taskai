@@ -8,6 +8,7 @@ import {AgentChatView, KeepAliveAgentChatView, SelectedAgentChatView, toolExecut
 import {createAgentChatState, createAgentSessionRecord, type AgentAttachmentPathCheck, type AgentChatItem, type AgentChatState, type AgentHistorySummary, type AgentSessionRecord, type AgentSideQuestionEntry, type QueuedAgentMessage} from '../agent-chat'
 import type {AgentChatDisplayStyle} from '../types'
 import type {AgentFileLink} from '../agent-chat'
+import {chatStateFromItems, resolveTimelineTestChat} from '../test/timelineTestState'
 
 const compactStyles = readFileSync('src/compact-chat.css', 'utf8')
 
@@ -62,8 +63,8 @@ function session(overrides: Partial<AgentSessionRecord> = {}): AgentSessionRecor
   }
 }
 
-function chatState(items: AgentChatItem[] = []): AgentChatState {
-  return {...createAgentChatState(), items}
+function chatState(items: AgentChatItem[] = [], durationMs?: number): AgentChatState {
+  return chatStateFromItems(items, {durationMs})
 }
 
 function renderView(overrides: {
@@ -173,10 +174,16 @@ function renderView(overrides: {
   const onSetGoal = overrides.onSetGoal ?? vi.fn().mockResolvedValue(true)
   const onClearGoal = overrides.onClearGoal ?? vi.fn().mockResolvedValue(true)
   const View = overrides.view ?? AgentChatView
+  const effectiveSession = overrides.session ?? session()
+  const effectiveChat = resolveTimelineTestChat(
+    overrides.chat ?? chatState(),
+    overrides.displayStyle ?? 'detailed',
+    effectiveSession.state === 'working' || effectiveSession.state === 'starting',
+  )
   const element = (
     <View
-      session={overrides.session ?? session()}
-      chat={overrides.chat ?? chatState()}
+      session={effectiveSession}
+      chat={effectiveChat}
       displayStyle={overrides.displayStyle}
       queuedMessages={overrides.queuedMessages ?? []}
       onSend={onSend}
@@ -257,7 +264,7 @@ function ToolGroupSwitchHarness() {
       ])}>下一个工具</button>
       <AgentChatView
         session={session()}
-        chat={{...createAgentChatState(), items}}
+        chat={chatState(items)}
         queuedMessages={[]}
         onSend={vi.fn()}
         onQueue={vi.fn()}
@@ -305,7 +312,7 @@ function ThinkingSwitchHarness() {
       ])}>下一个工具</button>
       <AgentChatView
         session={session()}
-        chat={{...createAgentChatState(), items}}
+        chat={chatState(items)}
         queuedMessages={[]}
         onSend={vi.fn()}
         onQueue={vi.fn()}
@@ -681,30 +688,31 @@ describe('AgentChatView', () => {
     })
 
     const indicator = screen.getByTestId('agent-compact-activity-r1')
-    const toggle = screen.getByRole('button', {name: '展开步骤：共 3 步，+2 -1，失败 1 个'})
+    const toggle = screen.getByRole('button', {name: '展开步骤：共 3 步'})
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
     expect(indicator).toHaveTextContent('共 3 步')
     expect(indicator).toHaveTextContent('失败 1 个')
-    expect(within(indicator).getByTestId('agent-compact-step-changes')).toHaveTextContent('+2-1')
+    expect(indicator.querySelector('.agent-compact-activity-avatar')).toBeNull()
+    expect(toggle.parentElement).toBe(screen.getByTestId('agent-timeline-files-r1').parentElement)
+    expect(within(indicator).getByTestId('agent-compact-step-changes')).toHaveTextContent('+2 -1')
+    expect(screen.getByTestId('agent-timeline-files-r1')).toHaveTextContent('文件更改：1 个文件 · +2 -1')
+    expect(screen.getByTestId('agent-compact-step-changes').querySelector('.agent-compact-steps-add')).toHaveTextContent('+2')
+    expect(screen.getByTestId('agent-compact-step-changes').querySelector('.agent-compact-steps-del')).toHaveTextContent('-1')
     expect(screen.queryByText('先检查目录结构')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('agent-tool-t1')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('agent-diff-f1')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('agent-timeline-steps-panel-r1')).not.toBeInTheDocument()
 
     await user.click(toggle)
-    expect(screen.getByRole('button', {name: '收起步骤：共 3 步，+2 -1，失败 1 个'})).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', {name: '收起步骤：共 3 步'})).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByRole('list', {name: '助手的步骤'})).toBeInTheDocument()
-    expect(screen.getByText('先检查目录结构')).toBeInTheDocument()
-    const toolCard = screen.getByTestId('agent-tool-t1')
-    expect(toolCard.className).not.toContain('border-2')
-    await user.click(within(toolCard).getByRole('button'))
+    await user.click(within(screen.getByTestId('agent-timeline-step-r1')).getByRole('button'))
+    expect(await screen.findByText('先检查目录结构')).toBeInTheDocument()
+    await user.click(within(screen.getByTestId('agent-timeline-step-t1')).getByRole('button'))
     expect(await screen.findByText('file-a')).toBeInTheDocument()
-    const diff = screen.getByTestId('agent-diff-f1')
-    expect(diff.className).not.toContain('border-2')
-    expect(diff).toHaveTextContent('失败')
-    await user.click(within(diff).getByRole('button'))
-    expect(await screen.findByText('+new')).toBeInTheDocument()
+    await user.click(within(screen.getByTestId('agent-timeline-step-f1')).getByRole('button'))
+    expect(screen.getByTestId('agent-timeline-step-f1')).toHaveTextContent('/tmp/project/a.txt')
+    expect(screen.getByTestId('agent-timeline-step-f1')).toHaveTextContent('+new')
 
-    await user.click(screen.getByRole('button', {name: /收起步骤/}))
+    await user.click(screen.getByRole('button', {name: '收起步骤：共 3 步'}))
     expect(screen.queryByRole('list', {name: '助手的步骤'})).not.toBeInTheDocument()
     expect(screen.queryByText('先检查目录结构')).not.toBeInTheDocument()
   })
@@ -721,8 +729,9 @@ describe('AgentChatView', () => {
     })
 
     const changes = screen.getByTestId('agent-compact-step-changes')
-    expect(changes).toHaveTextContent('+4-2')
-    expect(screen.getByRole('button', {name: '展开步骤：共 4 步，+4 -2'})).toBeInTheDocument()
+    expect(changes).toHaveTextContent('+4 -2')
+    expect(screen.getByTestId('agent-timeline-files-r1')).toHaveTextContent('文件更改：2 个文件 · +4 -2')
+    expect(screen.getByRole('button', {name: '展开步骤：共 4 步'})).toBeInTheDocument()
 
     cleanup()
     renderView({
@@ -734,6 +743,7 @@ describe('AgentChatView', () => {
     })
     expect(screen.queryByTestId('agent-compact-step-changes')).not.toBeInTheDocument()
     expect(screen.getByRole('button', {name: '展开步骤：共 2 步'})).toBeInTheDocument()
+    expect(screen.queryByTestId('agent-timeline-files-r2')).not.toBeInTheDocument()
   })
 
   it('scrolls to the bottom when the user sends a message even if scrolled up and content grows', async () => {
@@ -757,10 +767,10 @@ describe('AgentChatView', () => {
     await user.keyboard('{Enter}')
     height = 1060
     view.rerender(cloneElement(view.element, {
-      chat: chatState([
+      chat: resolveTimelineTestChat(chatState([
         {id: 'u1', kind: 'user', text: '旧消息'},
         {id: 'u2', kind: 'user', text: '新消息'},
-      ]),
+      ]), 'compact', true),
       session: session({state: 'working'}),
     }))
     // 模拟新内容撑高后浏览器触发 scroll 事件，不应被误判为用户向上滚动。
@@ -837,47 +847,42 @@ describe('AgentChatView', () => {
       session: session({state: 'working'}),
       chat: chatState([{id: 'r2', kind: 'reasoning', text: '继续思考'}]),
     })
-    expect(screen.getByRole('button', {name: '展开步骤：思考中…'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '展开步骤：继续思考'})).toBeInTheDocument()
   })
 
   it('shows total duration after the compact step summary once the activity block completes', () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-12-17T00:00:00Z'))
     const view = renderView({
       displayStyle: 'compact',
       session: session({state: 'working'}),
       chat: chatState([{id: 'u1', kind: 'user', text: '开始'}]),
     })
     expect(screen.getByTestId('agent-compact-activity-thinking')).toBeInTheDocument()
-    vi.advanceTimersByTime(12_000)
     view.rerender(cloneElement(view.element, {
       session: session({state: 'idle'}),
-      chat: chatState([
+      chat: resolveTimelineTestChat(chatState([
         {id: 'u1', kind: 'user', text: '开始'},
         {id: 'r1', kind: 'reasoning', text: '思考'},
         {id: 't1', kind: 'tool', name: 'Bash', title: 'ls', status: 'success', input: {description: '查看目录'}},
-      ]),
+      ], 12_000), 'compact', false),
     }))
     expect(screen.getByTestId('agent-compact-step-duration')).toHaveTextContent('12 秒')
-    expect(screen.getByRole('button', {name: '展开步骤：共 2 步，12 秒'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '展开步骤：共 2 步 · 12 秒'})).toBeInTheDocument()
 
     cleanup()
-    vi.setSystemTime(new Date('2026-12-17T00:01:00Z'))
     const minutesView = renderView({
       displayStyle: 'compact',
       session: session({state: 'working'}),
       chat: chatState([{id: 'u1', kind: 'user', text: '开始'}]),
     })
-    vi.advanceTimersByTime(65_000)
     minutesView.rerender(cloneElement(minutesView.element, {
       session: session({state: 'idle'}),
-      chat: chatState([
+      chat: resolveTimelineTestChat(chatState([
         {id: 'u1', kind: 'user', text: '开始'},
         {id: 'r1', kind: 'reasoning', text: '思考'},
-      ]),
+      ], 65_000), 'compact', false),
     }))
     expect(screen.getByTestId('agent-compact-step-duration')).toHaveTextContent('1 分 05 秒')
-    expect(screen.getByRole('button', {name: '展开步骤：共 1 步，1 分 05 秒'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '展开步骤：共 1 步 · 1 分 05 秒'})).toBeInTheDocument()
   })
 
   it('keeps the live compact activity status stable between tools like openbot', () => {
@@ -915,7 +920,8 @@ describe('AgentChatView', () => {
         {id: 't1', kind: 'tool', name: 'Bash', title: 'ls -la', status: 'error', input: {description: '查看目录'}},
       ]),
     })
-    expect(screen.getByRole('button', {name: '展开步骤：一个工具步骤失败；正在查看结果并决定下一步尝试什么…，失败 1 个'})).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: '展开步骤：一个工具步骤失败；正在查看结果并决定下一步尝试什么…'})).toBeInTheDocument()
+    expect(screen.getByText('失败 1 个')).toBeInTheDocument()
   })
 
   it('keeps thick-bordered tool cards in detailed style', () => {
@@ -1526,7 +1532,7 @@ describe('AgentChatView', () => {
       return (
         <AgentChatView
           session={session()}
-          chat={{...createAgentChatState(), items}}
+          chat={chatState(items)}
           queuedMessages={[]}
           onSend={vi.fn()}
           onQueue={vi.fn()}
@@ -1994,7 +2000,7 @@ describe('AgentChatView', () => {
     renderView({externalSessions: []})
     await user.type(screen.getByLabelText('代理聊天输入框'), '/resume ')
     await user.keyboard('{Enter}')
-    expect(screen.getByText('当前任务目录下暂无 Claude/Codex 本机会话记录。')).toBeInTheDocument()
+    expect(screen.getByText('当前任务目录下暂无本机会话记录。')).toBeInTheDocument()
   })
 
   it('clears the chat when Claude receives /clear', async () => {
@@ -2151,10 +2157,7 @@ describe('AgentChatView', () => {
     expect(markdownRenderCounter.count).toBe(2)
 
     // 只有第二条文本变化：只应重新解析这一条。
-    const changed: AgentChatState = {
-      ...chat,
-      items: [chat.items[0], {...chat.items[1], text: '```js\nconst value = 2\n```'}],
-    }
+    const changed = chatState([items[0], {...items[1], text: '```js\nconst value = 2\n```'}])
     view.rerender(cloneElement(view.element, {chat: changed}))
     expect(markdownRenderCounter.count).toBe(3)
   })
@@ -2170,10 +2173,7 @@ describe('AgentChatView', () => {
     const view = renderView({chat})
     expect(markdownRenderCounter.count).toBe(3)
 
-    const changed: AgentChatState = {
-      ...chat,
-      items: chat.items.map((item) => item.id === 'm2' ? {...item, text: `${item.text}，继续输出`} : item),
-    }
+    const changed = chatState(items.map((item) => item.id === 'm2' ? {...item, text: `${item.text}，继续输出`} : item))
     view.rerender(cloneElement(view.element, {chat: changed}))
     expect(markdownRenderCounter.count).toBe(4)
   })
@@ -2266,7 +2266,7 @@ describe('AgentChatView', () => {
 
     for (let index = 0; index < 5; index += 1) {
       view.rerender(cloneElement(view.element, {
-        chat: {...chat, items: [{...chat.items[0], text: `${first}${'b'.repeat(index + 1)}`}]},
+        chat: chatState([{id: 'm1', kind: 'assistant', text: `${first}${'b'.repeat(index + 1)}`, streaming: true}]),
       }))
     }
     expect(markdownRenderCounter.count).toBe(1)
@@ -2278,7 +2278,7 @@ describe('AgentChatView', () => {
 
     const completed = `${first}完成`
     view.rerender(cloneElement(view.element, {
-      chat: {...chat, items: [{...chat.items[0], text: completed, streaming: false}]},
+      chat: chatState([{id: 'm1', kind: 'assistant', text: completed, streaming: false}]),
     }))
     expect(markdownRenderCounter.count).toBe(3)
     expect(screen.getByText(completed)).toBeInTheDocument()
@@ -2292,7 +2292,7 @@ describe('AgentChatView', () => {
     expect(markdownRenderCounter.count).toBe(1)
 
     view.rerender(cloneElement(view.element, {
-      chat: {...chat, items: [{...chat.items[0], text: `${'x'.repeat(9000)}更新`}]},
+      chat: chatState([{id: 'm1', kind: 'assistant', text: `${'x'.repeat(9000)}更新`, streaming: true}]),
     }))
     act(() => {
       vi.advanceTimersByTime(100)
@@ -2313,7 +2313,7 @@ describe('AgentChatView', () => {
     expect(markdownRenderCounter.count).toBe(1)
 
     view.rerender(cloneElement(view.element, {
-      chat: {...chat, items: [{...chat.items[0], text: `${'x'.repeat(21000)}更新`}]},
+      chat: chatState([{id: 'm1', kind: 'assistant', text: `${'x'.repeat(21000)}更新`, streaming: true}]),
     }))
     act(() => {
       vi.advanceTimersByTime(250)
@@ -3699,6 +3699,24 @@ describe('AgentChatView 文件还原、MCP 与 Codex 控制', () => {
 
     view.rerender(cloneElement(view.element, {session: session({mcpServers: []})}))
     expect(screen.queryByTestId('agent-mcp-button')).not.toBeInTheDocument()
+  })
+
+  it('wraps long MCP error text and limits popover height', async () => {
+    const longError = `stacktrace/${'a'.repeat(200)}`
+    const onRefreshMCP = vi.fn().mockRejectedValue(new Error(longError))
+    renderView({
+      onRefreshMCP,
+      session: session({mcpServers: [{name: 'fs', status: 'failed', error: longError}]}),
+    })
+    fireEvent.click(screen.getByTestId('agent-mcp-button'))
+    const serverCard = await screen.findByTestId('agent-mcp-server-fs')
+    expect(within(serverCard).getByText(longError).className).toContain('break-all')
+    fireEvent.click(screen.getByRole('button', {name: '刷新 MCP 状态'}))
+    const alert = await screen.findByRole('alert')
+    expect(alert.className).toContain('break-all')
+    const popoverContent = screen.getByTestId('agent-mcp-panel').parentElement
+    expect(popoverContent?.className).toContain('max-h-[70vh]')
+    expect(popoverContent?.className).toContain('overflow-y-auto')
   })
 
   it('表单模式 MCP 授权校验必填与类型并提交内容', async () => {

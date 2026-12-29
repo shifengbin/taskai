@@ -1121,12 +1121,13 @@ func (session *Session) handleCodexTurnCompleted(params json.RawMessage) {
 	mode := string(session.Mode)
 	session.mu.Unlock()
 	session.clearFinishedTasks()
-	session.emit(EventTurnCompleted, TurnEventData{
-		TurnID: message.Turn.ID, Status: message.Turn.Status, Error: errorMessage,
-	})
+	// 错误事件先于回合完成事件发出，确保错误卡片归属刚结束的失败回合。
 	if errorMessage != "" {
 		session.emit(EventError, ErrorEventData{Message: errorMessage})
 	}
+	session.emit(EventTurnCompleted, TurnEventData{
+		TurnID: message.Turn.ID, Status: message.Turn.Status, Error: errorMessage,
+	})
 	session.emit(EventSessionState, SessionStateData{State: state, Mode: mode})
 	session.maybeGenerateCodexTitle()
 }

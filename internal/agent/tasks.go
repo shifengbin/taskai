@@ -508,8 +508,12 @@ func (session *Session) handleClaudeToolProgress(line []byte) {
 // StopTask 停止运行中的后台任务或子代理。
 func (session *Session) StopTask(taskID string) error {
 	taskID = strings.TrimSpace(taskID)
-	if session.Agent != AgentClaude {
-		return errors.New("当前代理会话不支持停止后台任务")
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.BackgroundTaskStop }) {
+		legacy := ""
+		if session.Agent == AgentClaude || session.Agent == AgentCodex {
+			legacy = "当前代理会话不支持停止后台任务"
+		}
+		return agentUnsupportedError(session.Agent, "停止后台任务", legacy)
 	}
 	if taskID == "" {
 		return errors.New("任务 ID 不能为空")

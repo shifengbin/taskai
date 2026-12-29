@@ -1,4 +1,12 @@
 import '@testing-library/jest-dom/vitest'
+import {beforeEach} from 'vitest'
+import {setAgentCatalogCache} from '../agent-capabilities'
+import {builtinAgentCatalog} from './agentCatalog'
+
+// 测试默认加载与后端一致的内置代理能力目录，避免依赖已移除的客户端写死兜底。
+beforeEach(() => {
+  setAgentCatalogCache(builtinAgentCatalog)
+})
 
 // jsdom does not implement PointerEvent / pointer-capture APIs that Radix UI
 // (Toast, Dialog, Popover, Select ...) relies on in real browsers. Polyfill the

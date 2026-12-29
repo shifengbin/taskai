@@ -194,7 +194,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 4. 进入原生任务列表后确认：任务创建/状态变化能在另一端触发后实时显示；点击任务进入任务详情页，详情页可查看生命周期执行状态、额外信息、模板字段和 Git 仓库操作。
 5. 在另一台已登录客户端创建终端，在手机列表看到“归属 <设备名>”的条目；点击后出现应用内“转移会话所有权”确认框，确认后进入原生终端页，终端显示历史输出并提供快捷按键栏（Esc/Tab/Ctrl+C/方向键）。
 6. 在终端或 Agent 页面按安卓返回键回到上一级页面；在任务列表页按返回键退到后台。
-7. 把 App 切到后台后再切回前台，确认自动重连、刷新任务与会话目录并重新拉取终端/Agent 快照；重新打开 App，确认会话仍在有效期内直接进入任务列表并接回自己拥有的会话。
+7. 把 App 切到后台后再切回前台，确认自动重连、刷新任务与会话目录并重新拉取终端快照与 Agent 统一时间线；重新打开 App，确认会话仍在有效期内直接进入任务列表并接回自己拥有的会话。
 8. 在 PC 设置页注销该设备后，App 再次操作应回到登录页；在 App 中点击“退出登录”应回到登录页且 PC 设备列表减少一台设备。
 9. 桌面端远程访问设置页可看到登录与退出的审计记录。
 
@@ -242,3 +242,13 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 - `GET` 或 `HEAD` `/api/v1/agent-files/<taskId>/<relative-path>` 需要远程登录 Cookie；图片和 HTML 校验 5MB、2MB 上限后返回内容，其他普通文件流式返回并带下载文件名。未登录、任务不存在、路径越界、符号链接越界、目录、文件不存在或超出大小上限均返回明确的中文错误，不返回文件内容。
 - 安卓端 HTML 预览通过带 Cookie 的请求读取页面与相对资源；以 `/` 开头的站点根路径资源会携带预览 HTML 文件路径请求 PC 端，由 PC 端从预览 HTML 所在目录向上逐级查找任务工作目录内的站点根目录（兼容无扩展名 `.html` 路由和目录默认 `index.html`），并阻断其他 TaskAI 接口与目录外文件；外部 CDN 和第三方接口由 WebView 正常联网且不携带 TaskAI 登录信息；图片按路径缓存并在可见时加载，点击复用图片放大弹层；其他文件下载到手机“下载”目录，重名自动追加序号。
 - PC 端桌面资源路由 `/agent-task-files/<taskId>/<relative-path>` 负责消息中的图片和 HTML 预览，其他文件通过桌面另存为窗口保存副本，重名自动生成带序号的名称而不覆盖已有文件。
+
+## 十一、统一代理会话时间线与能力接口
+
+远程代理聊天已从“服务端推送原始增量事件、客户端各自归约和分组”改为“服务端统一生成时间线，客户端只渲染”：
+
+- RPC 方法：`GetAgentCatalog` 返回可用代理、显示名/颜色、权限模式、支持操作、应用命令和启动入口；`GetAgentTimeline` 按对话轮次分页返回精简（`compact`）或详细（`detailed`）视图；`GetAgentTurnSteps`、`GetAgentStepDetail` 按需返回轮次步骤列表与单步详情（大内容带截断标记和 `nextCursor`）；`GetAgentTurnFileChanges` 返回按文件路径累加后的增删行数；`SetAgentDetailWatch` 登记当前展开查看的轮次、步骤和文件更改列表。
+- WebSocket 仍通过登录后的 `/api/remote/v1/events` 推送 `task-agent:event`，负载改为统一视图事件：`timeline.turn`、`timeline.message.delta`、`timeline.message.completed`、`timeline.summary`、`timeline.entry`、`timeline.entries`、`timeline.fileChanges`、`timeline.detail`，以及会话级状态事件（`session.*`、`usage.updated`、`plan.updated`、`task.updated`、`mcp.updated`、`goal.updated`、`commands.updated`、`request.error`、`compaction.state`、`exited`）。旧版原始代理事件协议、`GetAgentSessionSnapshot` 和 `ReadAgentSessionHistory` 已移除，不兼容旧版安卓客户端。
+- 精简样式按轮次展示用户消息、中间回复、结论，之后依次显示总步骤汇总行（`共 N 步 · 耗时`，执行中带最新步骤）和文件更改汇总行（`N 个文件 · +x -y`），默认收起，展开时按需获取步骤或文件详情；审批、提问、错误和通知按发生顺序直接显示。详细样式由服务端返回已分组的条目，展开步骤时再获取思考正文、工具输出、diff 和图片。
+- 实时增量只对客户端登记的展开项推送 `timeline.detail`；断线重连后客户端重新拉取时间线快照并重新登记展开项，按序号丢弃重复事件，`nextCursor` 无效或详情失效时返回明确中文错误并刷新时间线。
+- 代理能力、权限模式、命令和菜单检测由后端 `internal/agent/capabilities.go` 统一提供，启动时同步给设置层；新增代理只需实现后端协议/历史适配并注册能力描述，桌面端和安卓端按能力动态渲染。

@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -94,46 +95,110 @@ class ModelSerializationTest {
         assertEquals("hello", terminal.data)
         assertEquals(42L, terminal.seq)
 
-        val tool = AgentToolData(
-            itemId = "tool-1",
+        val tool = AgentTimelineEntry(
+            id = "tool-1",
+            kind = "tool",
             name = "bash",
             title = "执行命令",
             status = "completed",
-            output = "ok",
-            exitCode = 0,
-            durationMs = 120,
+            filePath = "/work/a.go",
+            additions = 3,
+            deletions = 1,
         )
         val event = AgentEvent(
             taskId = "t1",
             sessionId = "s1",
-            type = "tool.completed",
-            data = AppJson.encodeToJsonElement(AgentToolData.serializer(), tool),
+            agent = "claude",
+            type = "timeline.entry",
+            data = AppJson.encodeToJsonElement(AgentTimelineEntryEventData(turnId = "turn-1", entry = tool)),
             seq = 7,
         )
         val encoded = AppJson.encodeToString(AgentEvent.serializer(), event)
         val decoded = AppJson.decodeFromString(AgentEvent.serializer(), encoded)
-        val decodedData = decoded.data?.let { AppJson.decodeFromJsonElement(AgentToolData.serializer(), it) }
-        assertNotNull(decodedData)
-        assertEquals("tool-1", decodedData?.itemId)
-        assertEquals(0, decodedData?.exitCode)
+        val decodedEvent = decoded.data?.let { AppJson.decodeFromJsonElement(AgentTimelineEntryEventData.serializer(), it) }
+        assertNotNull(decodedEvent)
+        assertEquals("turn-1", decodedEvent?.turnId)
+        assertEquals("tool-1", decodedEvent?.entry?.id)
+        assertEquals(3, decodedEvent?.entry?.additions)
     }
 
     @Test
-    fun agentSessionHistoryAndSnapshotDecode() {
-        val history = AppJson.decodeFromString(
-            AgentHistoryPage.serializer(),
-            """{"items":[{"id":"m1","kind":"assistant","text":"你好"}],"nextCursor":"cursor-1","hasMore":true}""",
+    fun agentTimelinePageAndCapabilitiesDecode() {
+        val page = AppJson.decodeFromString(
+            AgentTimelinePage.serializer(),
+            """
+            {
+              "view": "compact",
+              "info": {"id":"s1","taskId":"t1","agent":"claude","state":"working","mode":"bypass","effort":""},
+              "state": {"state":"working","mode":"bypass","effort":"","readOnly":false},
+              "turns": [{
+                "id":"user-1","status":"running","startedAt":1000,"durationMs":2500,
+                "entries":[
+                  {"id":"user-1","kind":"user","text":"你好"},
+                  {"id":"m1","kind":"assistant","text":"回复","streaming":true},
+                  {"id":"entry-1","kind":"approval","title":"审批","resolved":true,"decision":"allow-once"}
+                ],
+                "stepsSummary":{"stepCount":3,"durationMs":900,"status":"running","latestStep":{"stepId":"st1","kind":"tool","title":"bash","status":"running"},"failedCount":1},
+                "fileChanges":{"fileCount":2,"additions":10,"deletions":3}
+              }],
+              "nextCursor":"cursor-1",
+              "hasMore":true,
+              "seq":15
+            }
+            """.trimIndent(),
         )
-        assertEquals(1, history.items.size)
-        assertEquals("cursor-1", history.nextCursor)
-        assertTrue(history.hasMore)
+        assertEquals("compact", page.view)
+        assertEquals("claude", page.info?.agent)
+        assertEquals(1, page.turns.size)
+        assertEquals(3, page.turns.single().stepsSummary?.stepCount)
+        assertEquals("bash", page.turns.single().stepsSummary?.latestStep?.title)
+        assertEquals(2, page.turns.single().fileChanges?.fileCount)
+        assertEquals("allow-once", page.turns.single().entries.last().decision)
+        assertEquals(15L, page.seq)
+        assertTrue(page.hasMore)
 
-        val snapshot = AppJson.decodeFromString(
-            AgentSessionSnapshot.serializer(),
-            """{"info":{"id":"s1","taskId":"t1","agent":"claude","state":"idle","mode":"approval","effort":""},"events":[],"seq":15}""",
+        val detail = AppJson.decodeFromString(
+            AgentDetailPage.serializer(),
+            """{"detail":{"stepId":"st1","turnId":"user-1","kind":"tool","input":{"command":"ls"},"output":"part","diff":"@@","children":[{"stepId":"sub-1","kind":"tool"}],"subEntries":[{"id":"sub-m","kind":"assistant","text":"子回复"}]},"nextCursor":"output:65536","hasMore":true,"truncated":true,"seq":16}""",
         )
-        assertEquals("s1", snapshot.info.id)
-        assertEquals(15L, snapshot.seq)
+        assertEquals("st1", detail.detail.stepId)
+        assertEquals("output:65536", detail.nextCursor)
+        assertTrue(detail.truncated)
+        assertEquals(1, detail.detail.children.size)
+        assertEquals("子回复", detail.detail.subEntries.single().text)
+
+        val catalog = AppJson.decodeFromString(
+            AgentCatalog.serializer(),
+            """
+            {"agents":[{
+              "id":"demo","displayName":"演示代理","color":"amber","menuName":"演示","commandNames":["demo-agent"],
+              "autoMenuId":"auto.agent.demo","autoMenuOrder":2,
+              "permissionModes":[{"value":"fast","label":"快速","description":"直接执行","default":true},{"value":"safe","label":"安全"}],
+              "capabilities":{"refreshUsage":true,"rewindFiles":false,"fork":true,"compact":true,"sideQuestion":true,"goal":false,"review":true,"mcp":true,"skills":false,"messageEdit":true,"messageDelete":false,"backgroundTaskStop":true,"sessionManage":false,"modeNextTurn":false,"clearInPlace":true,"compactInstruction":false},
+              "appCommands":[{"name":"fork","description":"复制会话","kind":"command"}],
+              "handledCommands":["resume","clear","fork"],
+              "limitKindLabels":{"demo":"演示限额"}
+            }]}
+            """.trimIndent(),
+        )
+        val descriptor = catalog.agents.single()
+        assertEquals("演示代理", descriptor.displayName)
+        assertEquals("fast", descriptor.permissionModes.firstOrNull { it.default }?.value)
+        assertTrue(descriptor.capabilities.fork)
+        assertFalse(descriptor.capabilities.rewindFiles)
+        assertEquals("演示限额", descriptor.limitKindLabels["demo"])
+        assertEquals("fork", descriptor.appCommands.single().name)
+    }
+
+    @Test
+    fun timelineWatchSerializesEmptyLists() {
+        val encoded = AppJson.encodeToString(
+            AgentTimelineWatch.serializer(),
+            AgentTimelineWatch(turnIds = listOf("t1"), stepIds = listOf("s1"), fileChangeTurnIds = listOf("t1")),
+        )
+        val decoded = AppJson.decodeFromString(AgentTimelineWatch.serializer(), encoded)
+        assertEquals(listOf("t1"), decoded.turnIds)
+        assertEquals(listOf("s1"), decoded.stepIds)
     }
 
     @Test

@@ -762,14 +762,19 @@ func (repository *Repository) MergeDetectedAgentTaskMenuItems(detected settings.
 }
 
 func normalizeDismissedAgentTaskMenuItemIDs(ids []string) []string {
-	seen := make(map[string]bool, 2)
+	allowed := settings.DetectedAgentMenuItemIDs()
+	allowedSet := make(map[string]bool, len(allowed))
+	seen := make(map[string]bool, len(allowed))
+	for _, id := range allowed {
+		allowedSet[id] = true
+	}
 	for _, id := range ids {
-		if id == settings.TaskMenuItemDetectedCodexID || id == settings.TaskMenuItemDetectedClaudeID {
+		if allowedSet[id] {
 			seen[id] = true
 		}
 	}
 	normalized := make([]string, 0, len(seen))
-	for _, id := range []string{settings.TaskMenuItemDetectedCodexID, settings.TaskMenuItemDetectedClaudeID} {
+	for _, id := range allowed {
 		if seen[id] {
 			normalized = append(normalized, id)
 		}
@@ -784,7 +789,7 @@ func recordDeletedAutomaticAgentMenuItems(dismissed []string, previous, next []s
 	previousIDs := taskMenuItemIDs(previous)
 	nextIDs := taskMenuItemIDs(next)
 	updated := append([]string(nil), dismissed...)
-	for _, id := range []string{settings.TaskMenuItemDetectedCodexID, settings.TaskMenuItemDetectedClaudeID} {
+	for _, id := range settings.DetectedAgentMenuItemIDs() {
 		if previousIDs[id] && !nextIDs[id] {
 			updated = append(updated, id)
 		}

@@ -33,13 +33,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.taskai.remote.model.AgentChatItem
+import com.taskai.remote.model.AgentTimelineEntry
 import kotlinx.coroutines.launch
 
 /** 聊天流中的管理员授权卡片；密码只保存在卡片局部状态，提交或取消后立即清空。 */
 @Composable
 fun PrivilegeCard(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     contextLabel: String,
     onRespond: suspend (password: String, cancelled: Boolean) -> Boolean,
 ) {
@@ -131,7 +131,7 @@ fun PrivilegeCard(
 /** 精简样式聊天流中的管理员授权卡片。 */
 @Composable
 fun CompactPrivilegeCard(
-    item: AgentChatItem,
+    item: AgentTimelineEntry,
     contextLabel: String,
     palette: CompactPalette,
     onRespond: suspend (password: String, cancelled: Boolean) -> Boolean,

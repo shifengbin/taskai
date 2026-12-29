@@ -116,6 +116,9 @@ func (manager *Manager) RefreshMCP(taskID, sessionID string) ([]MCPServerStatus,
 	if session == nil {
 		return nil, errors.New("代理会话不存在")
 	}
+	if !agentSupports(session.Agent, func(capabilities AgentCapabilityFlags) bool { return capabilities.MCP }) {
+		return nil, agentUnsupportedError(session.Agent, "刷新 MCP 状态", "")
+	}
 	return session.RefreshMCPStatus()
 }
 

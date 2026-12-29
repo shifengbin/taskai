@@ -118,6 +118,7 @@ fun SettingsScreen(viewModel: TaskAIViewModel, onBack: () -> Unit) {
     val presets by viewModel.lifecyclePresets.collectAsStateWithLifecycle()
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val localUi by viewModel.localUi.collectAsStateWithLifecycle()
+    val agentCatalog by viewModel.agentCatalog.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf<SettingsRecord?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -129,6 +130,10 @@ fun SettingsScreen(viewModel: TaskAIViewModel, onBack: () -> Unit) {
     var templateEditorTarget by remember { mutableStateOf<TaskTemplate?>(null) }
     var statusHelpOpen by remember { mutableStateOf(false) }
     var themeExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(agentCatalog) {
+        if (agentCatalog == null) viewModel.loadAgentCatalog(silent = true)
+    }
 
     LaunchedEffect(settings) {
         val loaded = settings

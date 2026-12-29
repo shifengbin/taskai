@@ -404,7 +404,7 @@ data class AgentSkill(
 data class AgentSessionInfo(
     val id: String = "",
     val taskId: String = "",
-    val agent: String = "claude",
+    val agent: String = "",
     val command: String? = null,
     val state: String = "starting",
     val mode: String = "approval",
@@ -417,11 +417,12 @@ data class AgentSessionInfo(
     val skills: List<AgentSkill>? = null,
 )
 
+/** 代理事件信封：事件名与数据由服务端统一时间线和会话事件通道提供。 */
 @Serializable
 data class AgentEvent(
     val taskId: String = "",
     val sessionId: String = "",
-    val agent: String = "claude",
+    val agent: String = "",
     val type: String = "",
     val data: JsonElement? = null,
     val seq: Long = 0,
@@ -450,17 +451,10 @@ data class PrivilegeResolvedData(
     val agent: String = "",
 )
 
-@Serializable
-data class AgentSessionSnapshot(
-    val info: AgentSessionInfo = AgentSessionInfo(),
-    val events: List<AgentEvent> = emptyList(),
-    val seq: Long = 0,
-    val truncated: Boolean = false,
-)
-
+/** 历史会话目录摘要，仅用于选择历史会话恢复。 */
 @Serializable
 data class AgentHistorySummary(
-    val agent: String = "claude",
+    val agent: String = "",
     val sessionRef: String = "",
     val cwd: String = "",
     val title: String = "",
@@ -468,30 +462,369 @@ data class AgentHistorySummary(
     val alias: String? = null,
 )
 
+// ------------------------- 代理能力描述 -------------------------
+
 @Serializable
-data class AgentHistoryItem(
+data class AgentPermissionModeOption(
+    val value: String = "",
+    val label: String = "",
+    val description: String = "",
+    val default: Boolean = false,
+)
+
+@Serializable
+data class AgentCapabilityFlags(
+    val refreshUsage: Boolean = false,
+    val rewindFiles: Boolean = false,
+    val fork: Boolean = false,
+    val compact: Boolean = false,
+    val sideQuestion: Boolean = false,
+    val goal: Boolean = false,
+    val review: Boolean = false,
+    val mcp: Boolean = false,
+    val skills: Boolean = false,
+    val messageEdit: Boolean = false,
+    val messageDelete: Boolean = false,
+    val backgroundTaskStop: Boolean = false,
+    val sessionManage: Boolean = false,
+    val modeNextTurn: Boolean = false,
+    val clearInPlace: Boolean = false,
+    val compactInstruction: Boolean = false,
+)
+
+@Serializable
+data class AgentDescriptor(
     val id: String = "",
-    val kind: String = "assistant",
+    val displayName: String = "",
+    val color: String = "",
+    val menuName: String = "",
+    val commandNames: List<String> = emptyList(),
+    val autoMenuId: String = "",
+    val autoMenuOrder: Int = 0,
+    val defaultArguments: List<String> = emptyList(),
+    val permissionModes: List<AgentPermissionModeOption> = emptyList(),
+    val capabilities: AgentCapabilityFlags = AgentCapabilityFlags(),
+    val appCommands: List<AgentCommand> = emptyList(),
+    val handledCommands: List<String> = emptyList(),
+    val limitKindLabels: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class AgentCatalog(
+    val agents: List<AgentDescriptor> = emptyList(),
+)
+
+// ------------------------- 统一时间线接口 -------------------------
+
+@Serializable
+data class AgentTimelineTarget(
+    val taskId: String = "",
+    val sessionId: String = "",
+    val agent: String = "",
+    val sessionRef: String = "",
+)
+
+@Serializable
+data class AgentLatestStep(
+    val stepId: String = "",
+    val kind: String = "",
+    val title: String = "",
+    val status: String = "",
+)
+
+@Serializable
+data class AgentStepsSummary(
+    val stepCount: Int = 0,
+    val durationMs: Long? = null,
+    val status: String = "",
+    val latestStep: AgentLatestStep? = null,
+    val failedCount: Int = 0,
+)
+
+@Serializable
+data class AgentFileChangesSummary(
+    val fileCount: Int = 0,
+    val additions: Int = 0,
+    val deletions: Int = 0,
+)
+
+@Serializable
+data class AgentFileChange(
+    val path: String = "",
+    val additions: Int = 0,
+    val deletions: Int = 0,
+)
+
+@Serializable
+data class AgentCompactionData(
+    val state: String = "",
+    val trigger: String? = null,
+    val preTokens: Int? = null,
+    val error: String? = null,
+)
+
+/** 时间线条目：精简视图只含消息与交互，详细视图由后端返回分组后的结构。 */
+@Serializable
+data class AgentTimelineEntry(
+    val id: String = "",
+    val kind: String = "",
     val text: String? = null,
+    val preview: String? = null,
+    val previewTruncated: Boolean = false,
+    val streaming: Boolean = false,
+    val final: Boolean = false,
+    val name: String? = null,
+    val title: String? = null,
+    val summary: String? = null,
+    val status: String? = null,
+    val fileChange: Boolean = false,
+    val filePath: String? = null,
+    val additions: Int? = null,
+    val deletions: Int? = null,
+    val exitCode: Int? = null,
+    val durationMs: Long? = null,
+    val parentToolUseId: String? = null,
+    val children: List<AgentTimelineEntry> = emptyList(),
+    val stepIds: List<String> = emptyList(),
+    val attachments: List<AgentAttachment> = emptyList(),
+    val nativeRef: String? = null,
+    val resolved: Boolean = false,
+    val decision: String? = null,
+    val submitted: Boolean = false,
+    val elicitationAction: String? = null,
+    val approval: AgentApproval? = null,
+    val questions: List<AgentQuestion> = emptyList(),
+    val elicitation: AgentElicitationData? = null,
+    val notice: AgentNoticeData? = null,
+    val compaction: AgentCompactionData? = null,
+    val privilege: PrivilegeRequestData? = null,
+)
+
+@Serializable
+data class AgentTimelineTurn(
+    val id: String = "",
+    val status: String = "",
+    val startedAt: Long = 0,
+    val durationMs: Long? = null,
+    val entries: List<AgentTimelineEntry> = emptyList(),
+    val stepsSummary: AgentStepsSummary? = null,
+    val fileChanges: AgentFileChangesSummary? = null,
+)
+
+@Serializable
+data class AgentPlanStep(
+    val id: String = "",
+    val text: String = "",
+    val status: String = "",
+)
+
+@Serializable
+data class AgentPlanState(
+    val steps: List<AgentPlanStep> = emptyList(),
+    val explanation: String? = null,
+    val text: String? = null,
+    val draft: Boolean = false,
+)
+
+@Serializable
+data class AgentTimelineSessionState(
+    val title: String = "",
+    val state: String = "",
+    val mode: String = "",
+    val sessionRef: String = "",
+    val model: String = "",
+    val models: List<AgentModel> = emptyList(),
+    val commands: List<AgentCommand> = emptyList(),
+    val skills: List<AgentSkill> = emptyList(),
+    val effort: String = "",
+    val readOnly: Boolean = false,
+    val compacting: Boolean = false,
+    val plan: AgentPlanState? = null,
+    val tasks: List<AgentTaskEntry> = emptyList(),
+    val mcpServers: List<AgentMCPServer> = emptyList(),
+    val goal: AgentGoal? = null,
+    val readOnlyError: String = "",
+)
+
+@Serializable
+data class AgentTimelinePage(
+    val view: String = "",
+    val info: AgentSessionInfo? = null,
+    val state: AgentTimelineSessionState = AgentTimelineSessionState(),
+    val turns: List<AgentTimelineTurn> = emptyList(),
+    val nextCursor: String = "",
+    val hasMore: Boolean = false,
+    val seq: Long = 0,
+    val plan: AgentPlanState? = null,
+)
+
+@Serializable
+data class AgentTimelineStep(
+    val id: String = "",
+    val turnId: String = "",
+    val kind: String = "",
+    val name: String? = null,
+    val title: String? = null,
+    val summary: String? = null,
+    val status: String? = null,
+    val preview: String? = null,
+    val previewTruncated: Boolean = false,
+    val streaming: Boolean = false,
+    val fileChange: Boolean = false,
+    val filePath: String? = null,
+    val additions: Int? = null,
+    val deletions: Int? = null,
+    val exitCode: Int? = null,
+    val durationMs: Long? = null,
+    val parentStepId: String? = null,
+    val children: List<AgentTimelineStep> = emptyList(),
+)
+
+@Serializable
+data class AgentStepListPage(
+    val turnId: String = "",
+    val steps: List<AgentTimelineStep> = emptyList(),
+    val nextCursor: String = "",
+    val hasMore: Boolean = false,
+)
+
+@Serializable
+data class AgentToolImage(
+    val mediaType: String? = null,
+    val dataUrl: String = "",
+    val name: String? = null,
+)
+
+@Serializable
+data class AgentTimelineStepDetail(
+    val stepId: String = "",
+    val turnId: String = "",
+    val kind: String = "",
+    val name: String? = null,
+    val title: String? = null,
+    val summary: String? = null,
+    val status: String? = null,
+    val text: String? = null,
+    val input: JsonElement? = null,
+    val output: String? = null,
+    val diff: String? = null,
+    val error: String? = null,
+    val images: List<AgentToolImage> = emptyList(),
+    val imagesOmitted: Int = 0,
+    val exitCode: Int? = null,
+    val durationMs: Long? = null,
+    val filePath: String? = null,
+    val additions: Int? = null,
+    val deletions: Int? = null,
+    val children: List<AgentTimelineStepDetail> = emptyList(),
+    val subEntries: List<AgentTimelineEntry> = emptyList(),
+)
+
+@Serializable
+data class AgentDetailPage(
+    val detail: AgentTimelineStepDetail = AgentTimelineStepDetail(),
+    val nextCursor: String = "",
+    val hasMore: Boolean = false,
+    val truncated: Boolean = false,
+    val seq: Long = 0,
+)
+
+@Serializable
+data class AgentFileChangesPage(
+    val turnId: String = "",
+    val files: List<AgentFileChange> = emptyList(),
+    val summary: AgentFileChangesSummary = AgentFileChangesSummary(),
+    val seq: Long = 0,
+)
+
+@Serializable
+data class AgentTimelineWatch(
+    val turnIds: List<String> = emptyList(),
+    val stepIds: List<String> = emptyList(),
+    val fileChangeTurnIds: List<String> = emptyList(),
+)
+
+// ------------------------- 时间线事件数据 -------------------------
+
+@Serializable
+data class AgentToolEventData(
+    val itemId: String = "",
     val name: String? = null,
     val title: String? = null,
     val status: String? = null,
     val input: JsonElement? = null,
     val output: String? = null,
+    val outputDelta: String? = null,
+    val diff: String? = null,
     val error: String? = null,
     val exitCode: Int? = null,
     val durationMs: Long? = null,
     val filePath: String? = null,
     val additions: Int? = null,
     val deletions: Int? = null,
-    val diff: String? = null,
+    val images: List<AgentToolImage> = emptyList(),
+    val imagesOmitted: Int = 0,
+    val parentToolUseId: String? = null,
 )
 
 @Serializable
-data class AgentHistoryPage(
-    val items: List<AgentHistoryItem> = emptyList(),
-    val nextCursor: String = "",
-    val hasMore: Boolean = false,
+data class AgentTimelineTurnEventData(
+    val turnId: String = "",
+    val status: String? = null,
+    val startedAt: Long = 0,
+    val durationMs: Long? = null,
+    val finalAssistantId: String? = null,
+    val entry: AgentTimelineEntry? = null,
+    val stepsSummary: AgentStepsSummary? = null,
+    val fileChanges: AgentFileChangesSummary? = null,
+)
+
+@Serializable
+data class AgentTimelineMessageEventData(
+    val turnId: String = "",
+    val messageId: String = "",
+    val text: String = "",
+    val streaming: Boolean = false,
+    val final: Boolean = false,
+)
+
+@Serializable
+data class AgentTimelineSummaryEventData(
+    val turnId: String = "",
+    val stepsSummary: AgentStepsSummary = AgentStepsSummary(),
+    val fileChanges: AgentFileChangesSummary? = null,
+    val status: String? = null,
+)
+
+@Serializable
+data class AgentTimelineEntryEventData(
+    val turnId: String = "",
+    val entry: AgentTimelineEntry = AgentTimelineEntry(),
+)
+
+@Serializable
+data class AgentTimelineEntriesEventData(
+    val turnId: String = "",
+    val entries: List<AgentTimelineEntry> = emptyList(),
+)
+
+@Serializable
+data class AgentTimelineDetailEventData(
+    val turnId: String = "",
+    val stepId: String = "",
+    val parentStepId: String? = null,
+    val kind: String = "",
+    val textDelta: String? = null,
+    val tool: AgentToolEventData? = null,
+    val subEntries: List<AgentTimelineEntry> = emptyList(),
+    val done: Boolean = false,
+)
+
+@Serializable
+data class AgentTimelineFileChangesEventData(
+    val turnId: String = "",
+    val files: List<AgentFileChange> = emptyList(),
+    val summary: AgentFileChangesSummary = AgentFileChangesSummary(),
 )
 
 @Serializable
@@ -572,48 +905,11 @@ data class AgentSideQuestionTurn(
 )
 
 @Serializable
-data class AgentChatItem(
-    val id: String = "",
-    val kind: String = "assistant",
-    val text: String? = null,
-    val streaming: Boolean = false,
-    val name: String? = null,
-    val title: String? = null,
-    val status: String? = null,
-    val input: JsonElement? = null,
-    val output: String? = null,
-    val error: String? = null,
-    val exitCode: Int? = null,
-    val durationMs: Long? = null,
-    val filePath: String? = null,
-    val additions: Int? = null,
-    val deletions: Int? = null,
-    val diff: String? = null,
-    val request: AgentApproval? = null,
-    val questions: List<AgentQuestion> = emptyList(),
-    val notice: AgentNoticeData? = null,
-    val elicitation: AgentElicitationData? = null,
-    val privilege: PrivilegeRequestData? = null,
-    val decision: String? = null,
-    val submitted: Boolean = false,
-    val attachments: List<AgentAttachment> = emptyList(),
-    val nativeRef: String? = null,
-)
-
-@Serializable
 data class AgentRequestError(
     val message: String = "",
     val attempt: Int? = null,
     val maxRetries: Int? = null,
     val retrying: Boolean = false,
-)
-
-@Serializable
-data class AgentChatState(
-    val items: List<AgentChatItem> = emptyList(),
-    val pendingApprovals: List<String> = emptyList(),
-    val requestError: AgentRequestError? = null,
-    val lastError: String? = null,
 )
 
 @Serializable
@@ -643,32 +939,6 @@ data class AgentSessionStateData(
 @Serializable
 data class AgentSessionTitleData(
     val title: String? = null,
-)
-
-@Serializable
-data class AgentMessageData(
-    val itemId: String = "",
-    val text: String = "",
-    val parentToolUseId: String? = null,
-)
-
-@Serializable
-data class AgentToolData(
-    val itemId: String = "",
-    val name: String? = null,
-    val title: String? = null,
-    val status: String? = null,
-    val input: JsonElement? = null,
-    val output: String? = null,
-    val outputDelta: String? = null,
-    val diff: String? = null,
-    val error: String? = null,
-    val exitCode: Int? = null,
-    val durationMs: Long? = null,
-    val filePath: String? = null,
-    val additions: Int? = null,
-    val deletions: Int? = null,
-    val parentToolUseId: String? = null,
 )
 
 /** 后台任务或子代理任务的统一状态。 */
@@ -717,74 +987,6 @@ data class AgentNoticeData(
     val outputFile: String? = null,
     val durationMs: Long? = null,
 )
-
-@Serializable
-data class AgentTurnData(
-    val turnId: String? = null,
-    val status: String? = null,
-    val error: String? = null,
-    val queued: Boolean = false,
-)
-
-@Serializable
-data class AgentApprovalData(
-    val requestId: String = "",
-    val kind: String = "",
-    val title: String = "",
-    val description: String? = null,
-    val toolName: String? = null,
-    val input: JsonElement? = null,
-    val options: List<String> = emptyList(),
-    val allowSession: Boolean? = null,
-    val cwd: String? = null,
-    val commandActions: JsonElement? = null,
-    val approvalKind: String? = null,
-    val grantRoot: String? = null,
-    val permissions: JsonElement? = null,
-    val blockedPath: String? = null,
-    val decisionReason: String? = null,
-    val agentId: String? = null,
-    val toolUseId: String? = null,
-    val execPolicyAmendment: List<String>? = null,
-    val networkPolicyAmendments: JsonElement? = null,
-    val plan: String? = null,
-)
-
-/** 会话权限模式选项。 */
-data class AgentPermissionModeOption(
-    val value: String,
-    val label: String,
-    val description: String,
-)
-
-private val claudePermissionModes = listOf(
-    AgentPermissionModeOption("bypass", "跳过权限", "不询问，直接使用完整权限"),
-    AgentPermissionModeOption("approval", "需要审批", "执行敏感操作前逐项确认"),
-    AgentPermissionModeOption("acceptEdits", "自动接受编辑", "自动允许文件修改，命令仍需审批"),
-    AgentPermissionModeOption("plan", "仅规划", "只分析和制定计划，不修改文件"),
-    AgentPermissionModeOption("dontAsk", "不询问直接拒绝", "需要审批的操作直接拒绝"),
-    AgentPermissionModeOption("auto", "自动审查", "由分类器审查后自动执行"),
-)
-
-private val codexPermissionModes = listOf(
-    AgentPermissionModeOption("bypass", "跳过权限", "不询问，直接使用完整权限"),
-    AgentPermissionModeOption("approval", "需要审批", "执行敏感操作前逐项确认"),
-    AgentPermissionModeOption("readOnly", "只读分析", "只读沙箱，修改文件需审批"),
-)
-
-/** 按代理返回会话可选的权限模式。 */
-fun agentPermissionModeOptions(agent: String): List<AgentPermissionModeOption> =
-    if (agent == "codex") codexPermissionModes else claudePermissionModes
-
-/** 返回权限模式的展示名称。 */
-fun agentPermissionModeLabel(agent: String, mode: String): String =
-    agentPermissionModeOptions(agent).firstOrNull { it.value == mode }?.label ?: mode.ifBlank { "跳过权限" }
-
-/** 规范化会话权限模式；未知或该代理不支持的值回退为跳过权限。 */
-fun normalizeAgentPermissionMode(agent: String, mode: String?): String {
-    if (mode != null && agentPermissionModeOptions(agent).any { it.value == mode }) return mode
-    return "bypass"
-}
 
 /** 审批卡片上的一个操作按钮。 */
 data class AgentApprovalAction(
@@ -1090,41 +1292,6 @@ fun buildReviewTarget(
     }
     else -> Pair(null, "不支持的审查目标")
 }
-
-@Serializable
-data class AgentQuestionData(
-    val requestId: String = "",
-    val questions: List<AgentQuestion> = emptyList(),
-)
-
-@Serializable
-data class AgentUserMessageAttachment(
-    val id: String = "",
-    val name: String = "",
-    val kind: String? = null,
-    val size: Long = 0,
-    val previewDataUrl: String? = null,
-)
-
-@Serializable
-data class AgentUserMessageData(
-    val messageId: String = "",
-    val text: String? = null,
-    val attachments: List<AgentUserMessageAttachment> = emptyList(),
-    val nativeRef: String? = null,
-)
-
-@Serializable
-data class AgentResolutionData(
-    val requestId: String = "",
-    val decision: String? = null,
-)
-
-@Serializable
-data class AgentErrorData(
-    val message: String = "",
-    val code: String? = null,
-)
 
 @Serializable
 data class AgentRequestErrorData(

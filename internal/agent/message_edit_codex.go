@@ -144,7 +144,7 @@ func codexTruncateDeleteCount(directory, sessionRef, boundaryMessageID string) i
 	if err != nil {
 		return 0
 	}
-	items, _, err := cachedHistoryItems(source)
+	items, _, _, err := cachedHistoryItems(source)
 	if err != nil {
 		return 0
 	}

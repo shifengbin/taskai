@@ -18,12 +18,10 @@ import androidx.lifecycle.viewModelScope
 import com.taskai.remote.AndroidKeystoreCipher
 import com.taskai.remote.CredentialStore
 import com.taskai.remote.SharedPreferencesCredentialStorage
-import com.taskai.remote.model.AgentChatItem
-import com.taskai.remote.model.AgentChatState
+import com.taskai.remote.model.AgentCatalog
+import com.taskai.remote.model.AgentDetailPage
 import com.taskai.remote.model.AgentEvent
 import com.taskai.remote.model.AgentFileLink
-import com.taskai.remote.model.AgentHistoryItem
-import com.taskai.remote.model.AgentHistoryPage
 import com.taskai.remote.model.AgentHistorySummary
 import com.taskai.remote.model.AgentInputPart
 import com.taskai.remote.model.AgentMCPServer
@@ -31,11 +29,20 @@ import com.taskai.remote.model.AgentQuestionAnswer
 import com.taskai.remote.model.AgentReviewTarget
 import com.taskai.remote.model.AgentRewindFilesResult
 import com.taskai.remote.model.AgentSessionInfo
-import com.taskai.remote.model.AgentSessionSnapshot
+import com.taskai.remote.model.AgentSessionReadyData
 import com.taskai.remote.model.AgentSideQuestionEntry
 import com.taskai.remote.model.AgentSideQuestionTurn
+import com.taskai.remote.model.AgentStepListPage
+import com.taskai.remote.model.AgentTimelineEntry
+import com.taskai.remote.model.AgentTimelineFileChangesEventData
+import com.taskai.remote.model.AgentTimelinePage
+import com.taskai.remote.model.AgentTimelineStepDetail
+import com.taskai.remote.model.AgentTimelineTarget
+import com.taskai.remote.model.AgentTimelineTurnEventData
 import com.taskai.remote.model.AgentTruncatePlan
 import com.taskai.remote.model.AppJson
+import com.taskai.remote.model.agentSupports
+import com.taskai.remote.model.setAgentCatalogCache
 import com.taskai.remote.model.ExtraInfo
 import com.taskai.remote.model.ExtraInfoTemplate
 import com.taskai.remote.model.GitLabConnectionDefaults
@@ -188,8 +195,11 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private val _agentSessions = MutableStateFlow<List<AgentSessionRecord>>(emptyList())
     val agentSessions: StateFlow<List<AgentSessionRecord>> = _agentSessions
 
-    private val _agentChatStates = MutableStateFlow<Map<String, AgentChatState>>(emptyMap())
-    val agentChatStates: StateFlow<Map<String, AgentChatState>> = _agentChatStates
+    private val _agentCatalog = MutableStateFlow<AgentCatalog?>(null)
+    val agentCatalog: StateFlow<AgentCatalog?> = _agentCatalog
+
+    private val _agentTimelineStates = MutableStateFlow<Map<String, AgentTimelineState>>(emptyMap())
+    val agentTimelineStates: StateFlow<Map<String, AgentTimelineState>> = _agentTimelineStates
 
     private val _agentQueues = MutableStateFlow<Map<String, List<QueuedAgentMessage>>>(emptyMap())
     val agentQueues: StateFlow<Map<String, List<QueuedAgentMessage>>> = _agentQueues
@@ -231,16 +241,15 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private val hydratedAgentSessions = ConcurrentHashMap.newKeySet<String>()
     private val hydratingAgentSessions = ConcurrentHashMap.newKeySet<String>()
     private val pendingAgentEvents = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedQueue<AgentEvent>>()
+    private val resyncingSessions = ConcurrentHashMap.newKeySet<String>()
     private var firstConnectionHandled = false
-    private val historyCursors = ConcurrentHashMap<String, String>()
-    private val historyHasMore = ConcurrentHashMap<String, Boolean>()
-    private val historyLoading = ConcurrentHashMap<String, Boolean>()
     private val sessionCatalogSequence = AtomicLong()
     private val refreshMutex = Mutex()
     private val terminalOps = Channel<TerminalOp>(Channel.UNLIMITED)
     private val autoSteeringSessions = ConcurrentHashMap.newKeySet<String>()
     private val lastVisualReportAt = ConcurrentHashMap<String, Long>()
     private val pendingStartFeedback = ConcurrentHashMap.newKeySet<String>()
+    private val stepsRefreshSignatures = ConcurrentHashMap<String, String>()
 
     /** 触发开始任务反馈：StateFlow 保证离开详情返回列表时仍能收到最新一次反馈令牌。 */
     private fun requestStartFeedback(taskId: String) {
@@ -325,7 +334,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         _sessionCatalog.value = emptyList()
         _terminals.value = emptyList()
         _agentSessions.value = emptyList()
-        _agentChatStates.value = emptyMap()
+        _agentCatalog.value = null
+        setAgentCatalogCache(null)
+        _agentTimelineStates.value = emptyMap()
         _agentQueues.value = emptyMap()
         _privilegeRequests.value = emptyList()
         _extraInfoTemplates.value = emptyList()
@@ -341,16 +352,15 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         hydratedAgentSessions.clear()
         hydratingAgentSessions.clear()
         pendingAgentEvents.clear()
+        resyncingSessions.clear()
         autoSteeringSessions.clear()
         lastVisualReportAt.clear()
         pendingStartFeedback.clear()
+        stepsRefreshSignatures.clear()
         agentFileCache.clear()
         _startFeedback.value = null
         _initialDataLoaded.value = false
         firstConnectionHandled = false
-        historyCursors.clear()
-        historyHasMore.clear()
-        historyLoading.clear()
     }
 
     private fun checkSession() {
@@ -444,6 +454,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             runCatching {
                 refreshSharedData()
                 refreshSessionCatalog()
+                loadAgentCatalog(silent = true)
             }
             _reconnectGeneration.value += 1
             val openSessions = _agentSessions.value
@@ -489,6 +500,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     val infosDeferred = async { runCatching { api.call<List<ExtraInfo>>("ListExtraInfos") } }
                     val quickDeferred = async { runCatching { api.call<List<QuickInput>>("ListQuickInputs") } }
                     val catalogDeferred = async { runCatching { api.call<List<SessionCatalogEntry>>("ListSessionCatalog") } }
+                    val agentCatalogDeferred = async { runCatching { api.getAgentCatalog() } }
                     val commandsDeferred = async { runCatching { api.call<List<LifecycleCommand>>("ListLifecycleCommands") } }
                     val chainsDeferred = async { runCatching { api.call<List<LifecycleCommandChain>>("ListLifecycleCommandChains") } }
                     val presetsDeferred = async { runCatching { api.call<List<LifecyclePreset>>("ListLifecyclePresets") } }
@@ -500,6 +512,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     val infosResult = infosDeferred.await()
                     val quickResult = quickDeferred.await()
                     val catalogResult = catalogDeferred.await()
+                    val agentCatalogResult = agentCatalogDeferred.await()
                     val commandsResult = commandsDeferred.await()
                     val chainsResult = chainsDeferred.await()
                     val presetsResult = presetsDeferred.await()
@@ -514,12 +527,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                         _sessionCatalog.value = it
                         catalogLoaded = true
                     }
+                    agentCatalogResult.getOrNull()?.let { applyAgentCatalog(it) }
                     commandsResult.getOrNull()?.let { _lifecycleCommands.value = it }
                     chainsResult.getOrNull()?.let { _lifecycleChains.value = it }
                     presetsResult.getOrNull()?.let { _lifecyclePresets.value = it }
                     val errors = listOf(
                         tasksResult, settingsResult, shellsResult, fontsResult, templatesResult, infosResult,
-                        quickResult, catalogResult, commandsResult, chainsResult, presetsResult,
+                        quickResult, catalogResult, agentCatalogResult, commandsResult, chainsResult, presetsResult,
                     ).mapNotNull { it.exceptionOrNull() }
                         .filter { (it as? RemoteException)?.status != 401 }
                     errors.firstOrNull()?.let { showError(it) }
@@ -539,7 +553,24 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             runCatching { api.call<List<TaskRecord>>("ListTasks") }.onSuccess { _tasks.value = it }
             runCatching { api.call<SettingsRecord>("GetSettings") }.onSuccess { _settings.value = mergeLocalAppearance(it) }
             runCatching { api.call<List<SessionCatalogEntry>>("ListSessionCatalog") }.onSuccess { _sessionCatalog.value = it }
+            runCatching { api.getAgentCatalog() }.onSuccess { applyAgentCatalog(it) }
         }
+    }
+
+    /** 刷新代理能力目录；失败时显示明确错误且保持未声明能力关闭。 */
+    suspend fun loadAgentCatalog(silent: Boolean = false): Boolean {
+        return try {
+            applyAgentCatalog(api.getAgentCatalog())
+            true
+        } catch (error: Exception) {
+            if (!silent && (error as? RemoteException)?.status != 401) showError(error)
+            false
+        }
+    }
+
+    private fun applyAgentCatalog(catalog: AgentCatalog) {
+        _agentCatalog.value = catalog
+        setAgentCatalogCache(catalog)
     }
 
     private suspend fun refreshTasks() {
@@ -580,13 +611,11 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         hydratedAgentSessions.remove(session.id)
         hydratingAgentSessions.remove(session.id)
         pendingAgentEvents.remove(session.id)
+        resyncingSessions.remove(session.id)
         agentSnapshotSeq.remove(session.id)
-        historyCursors.remove(session.id)
-        historyHasMore.remove(session.id)
-        historyLoading.remove(session.id)
         if (clearRecord) {
             _agentSessions.update { current -> current.filterNot { it.id == session.id } }
-            _agentChatStates.update { it - session.id }
+            _agentTimelineStates.update { it - session.id }
             _agentQueues.update { it - session.id }
         }
         removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
@@ -705,15 +734,11 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 没有活动进程时按保存的原生会话 ID 恢复；原生记录不存在或不可读时跳过。 */
+    /** 没有活动进程时按保存的原生会话 ID 恢复；恢复成功后通过统一时间线加载历史。 */
     private fun restoreAgentFromHistory(open: OpenAgentState, savedAlias: String?) {
         val ref = open.sessionRef?.trim().orEmpty()
+        if (ref.isEmpty()) return
         viewModelScope.launch {
-            val page = try {
-                api.call<AgentHistoryPage>("ReadAgentSessionHistory", s(open.taskId), s(open.agent), s(ref), s(""))
-            } catch (_: Exception) {
-                return@launch
-            }
             try {
                 val info = api.call<AgentSessionInfo>(
                     "ResumeAgentChat",
@@ -723,12 +748,6 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 val registered = registerAgentSession(info)
                 val record = if (savedAlias == null) registered else registered.copy(alias = savedAlias)
                 syncOpenAgentState(record)
-                _agentChatStates.update { current ->
-                    if (current[record.id] != null) current
-                    else current + (record.id to AgentChatState(items = page.items.map { item -> item.toChatItem() }))
-                }
-                historyCursors[record.id] = page.nextCursor
-                historyHasMore[record.id] = page.hasMore
                 hydrateAgentSession(record)
             } catch (error: Exception) {
                 if ((error as? RemoteException)?.code == "session_running_elsewhere") {
@@ -782,15 +801,10 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                         if (current.any { it.requestId == request.requestId }) current else current + request
                     }
                     if (request.sessionId.isNotBlank()) {
-                        val event = AgentEvent(
-                            taskId = request.taskId,
-                            sessionId = request.sessionId,
-                            agent = request.agent,
-                            type = "privilege.requested",
-                            data = AppJson.encodeToJsonElement(PrivilegeRequestData.serializer(), request),
-                        )
-                        _agentChatStates.update { current ->
-                            current + (request.sessionId to applyAgentEvent(current[request.sessionId] ?: AgentChatState(), event))
+                        _agentTimelineStates.update { current ->
+                            val state = current[request.sessionId]
+                                ?: createEmptyTimelineState(timelineDefaultView())
+                            current + (request.sessionId to appendPrivilegeEntry(state, request))
                         }
                     }
                 }
@@ -798,17 +812,12 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             "task-privilege:resolved" -> decodeEvent<PrivilegeResolvedData>(data)?.let { resolved ->
                 if (resolved.requestId.isNotBlank()) {
                     _privilegeRequests.update { current -> current.filterNot { it.requestId == resolved.requestId } }
-                    val eventData = AppJson.encodeToJsonElement(PrivilegeResolvedData.serializer(), resolved)
-                    if (resolved.sessionId.isNotBlank()) {
-                        val event = AgentEvent(taskId = resolved.taskId, sessionId = resolved.sessionId, agent = resolved.agent, type = "privilege.resolved", data = eventData)
-                        _agentChatStates.update { current ->
-                            current + (resolved.sessionId to applyAgentEvent(current[resolved.sessionId] ?: AgentChatState(), event))
-                        }
-                    } else {
-                        _agentChatStates.update { current ->
-                            current.mapValues { (_, state) ->
-                                applyAgentEvent(state, AgentEvent(type = "privilege.resolved", data = eventData))
-                            }
+                    _agentTimelineStates.update { current ->
+                        if (resolved.sessionId.isNotBlank()) {
+                            val state = current[resolved.sessionId] ?: return@update current
+                            current + (resolved.sessionId to resolvePrivilegeEntry(state, resolved.requestId))
+                        } else {
+                            current.mapValues { (_, state) -> resolvePrivilegeEntry(state, resolved.requestId) }
                         }
                     }
                 }
@@ -858,12 +867,10 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 hydratedAgentSessions.remove(event.sessionId)
                 hydratingAgentSessions.remove(event.sessionId)
                 pendingAgentEvents.remove(event.sessionId)
+                resyncingSessions.remove(event.sessionId)
                 agentSnapshotSeq.remove(event.sessionId)
-                historyCursors.remove(event.sessionId)
-                historyHasMore.remove(event.sessionId)
-                historyLoading.remove(event.sessionId)
                 _agentSessions.update { current -> current.filterNot { it.id == event.sessionId } }
-                _agentChatStates.update { it - event.sessionId }
+                _agentTimelineStates.update { it - event.sessionId }
                 _agentQueues.update { it - event.sessionId }
             }
         }
@@ -932,40 +939,109 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun handleAgentEvent(event: AgentEvent) {
-        val snapshotSeq = agentSnapshotSeq[event.sessionId]
-        if (snapshotSeq != null && event.seq > 0 && event.seq <= snapshotSeq) {
-            return
+        val sessionId = event.sessionId
+        if (sessionId.isBlank()) return
+        val seq = event.seq
+        if (seq > 0) {
+            val lastSeq = agentSnapshotSeq[sessionId]
+            if (lastSeq != null && seq <= lastSeq) {
+                return
+            }
+            if (lastSeq != null && seq > lastSeq + 1) {
+                scheduleTimelineResync(sessionId)
+            }
+            agentSnapshotSeq[sessionId] = seq
         }
+        val previousSession = _agentSessions.value.firstOrNull { it.id == sessionId }
         var updatedSession: AgentSessionRecord? = null
         _agentSessions.update { current ->
             val next = applyAgentSessionEventToSessions(current, event, selectedAgentSessionId)
-            updatedSession = next.firstOrNull { it.id == event.sessionId }
+            updatedSession = next.firstOrNull { it.id == sessionId }
             next
         }
         if (event.type == "session.ready") {
             updatedSession?.let { session ->
                 viewModelScope.launch { syncOpenAgentState(session) }
+                val newRef = decodeEvent<AgentSessionReadyData>(event.data)?.sessionRef?.trim().orEmpty()
+                val oldRef = previousSession?.info?.sessionRef.orEmpty()
+                if (newRef.isNotEmpty() && newRef != oldRef && sessionId !in hydratingAgentSessions) {
+                    viewModelScope.launch { reloadSessionTimeline(session) }
+                }
             }
         }
-        if (event.sessionId in hydratingAgentSessions) {
-            pendingAgentEvents.getOrPut(event.sessionId) { java.util.concurrent.ConcurrentLinkedQueue() }.add(event)
+        if (sessionId in hydratingAgentSessions) {
+            pendingAgentEvents.getOrPut(sessionId) { java.util.concurrent.ConcurrentLinkedQueue() }.add(event)
             return
         }
-        _agentChatStates.update { current ->
-            val state = current[event.sessionId] ?: AgentChatState()
-            current + (event.sessionId to applyAgentEvent(state, event))
-        }
-        if (event.type == "turn.completed") {
-            val data = decodeEvent<com.taskai.remote.model.AgentTurnData>(event.data)
-            if (data?.queued != true) {
-                drainQueuedMessage(event.sessionId)
+        applyAgentEventToTimeline(sessionId, event)
+        if (event.type == "timeline.turn") {
+            val status = decodeEvent<AgentTimelineTurnEventData>(event.data)?.status
+            if (status == "completed" || status == "failed" || status == "interrupted") {
+                drainQueuedMessage(sessionId)
             }
-        } else if (event.type == "tool.completed") {
-            drainQueuedMessage(event.sessionId)
+        } else if (event.type == "timeline.summary") {
+            drainQueuedMessage(sessionId)
+            refreshExpandedTurnSteps(sessionId)
         }
-        if (event.type == "exited") {
-            // 会话退出后保留在列表里，由用户关闭。
+    }
+
+    /** 已展开轮次的步数或最新步骤变化时重新拉取第一页，避免继续显示旧缓存。 */
+    private fun refreshExpandedTurnSteps(sessionId: String) {
+        val session = _agentSessions.value.firstOrNull { it.id == sessionId } ?: return
+        val state = _agentTimelineStates.value[sessionId] ?: return
+        for (turn in state.turns) {
+            if (turn.id !in state.expandedTurnSteps) continue
+            val summary = turn.stepsSummary ?: continue
+            val stepsState = state.turnSteps[turn.id] ?: continue
+            if (stepsState.loading) continue
+            val latestStepId = summary.latestStep?.stepId.orEmpty()
+            val staleCount = summary.stepCount > stepsState.steps.size && !stepsState.hasMore
+            val staleLatest = latestStepId.isNotBlank() && stepsState.steps.isNotEmpty() && stepsState.steps.last().id != latestStepId
+            if (!staleCount && !staleLatest) continue
+            val signature = "${summary.stepCount}:$latestStepId"
+            val key = "$sessionId:${turn.id}"
+            if (stepsRefreshSignatures[key] == signature) continue
+            stepsRefreshSignatures[key] = signature
+            viewModelScope.launch { loadTurnStepsInternal(session, turn.id, "") }
         }
+    }
+
+    private fun applyAgentEventToTimeline(sessionId: String, event: AgentEvent) {
+        _agentTimelineStates.update { current ->
+            val state = current[sessionId] ?: createEmptyTimelineState(timelineDefaultView())
+            val next = applyTimelineEvent(state, event, state.view)
+            if (next == state) current else current + (sessionId to next)
+        }
+    }
+
+    private fun scheduleTimelineResync(sessionId: String) {
+        if (!resyncingSessions.add(sessionId)) return
+        val session = _agentSessions.value.firstOrNull { it.id == sessionId } ?: run {
+            resyncingSessions.remove(sessionId)
+            return
+        }
+        if (session.readOnly) {
+            resyncingSessions.remove(sessionId)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                hydratedAgentSessions.remove(sessionId)
+                hydrateAgentSession(session, silent = true)
+            } finally {
+                resyncingSessions.remove(sessionId)
+            }
+        }
+    }
+
+    /** 重新拉取指定会话的时间线并重新登记展开订阅。 */
+    private suspend fun reloadSessionTimeline(session: AgentSessionRecord, view: String? = null) {
+        hydratedAgentSessions.remove(session.id)
+        _agentTimelineStates.update { current ->
+            val state = current[session.id] ?: createEmptyTimelineState(view ?: timelineDefaultView())
+            current + (session.id to state.copy(view = view ?: state.view, loaded = false))
+        }
+        hydrateAgentSession(session, viewOverride = view)
     }
 
     @Volatile
@@ -1028,14 +1104,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             val info = api.call<AgentSessionInfo>("GetAgentSession", s(entry.taskId), s(entry.sessionId))
             val record = registerAgentSession(info)
-            // 所有权变化后强制重新拉取快照和历史，避免复用之前失败或过期的空聊天状态。
+            // 所有权变化后强制重新拉取时间线，避免复用之前失败或过期的聊天状态。
             hydratedAgentSessions.remove(record.id)
             hydratingAgentSessions.remove(record.id)
             pendingAgentEvents.remove(record.id)
+            resyncingSessions.remove(record.id)
             agentSnapshotSeq.remove(record.id)
-            historyCursors.remove(record.id)
-            historyHasMore.remove(record.id)
-            historyLoading.remove(record.id)
+            _agentTimelineStates.update { it - record.id }
             hydrateAgentSession(record)
             record
         } catch (error: Exception) {
@@ -1100,7 +1175,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 val removedAgentIds = _agentSessions.value.filter { it.taskId in idSet }.map { it.id }.toSet()
                 _terminals.update { current -> current.filterNot { it.taskId in idSet } }
                 _agentSessions.update { current -> current.filterNot { it.taskId in idSet } }
-                _agentChatStates.update { states -> states - removedAgentIds }
+                _agentTimelineStates.update { states -> states - removedAgentIds }
                 _agentQueues.update { queues -> queues - removedAgentIds }
                 _localUi.update { local ->
                     val notes = local.terminalNotes.filterKeys { key -> key.substringBefore('\u0000') !in idSet }
@@ -1481,12 +1556,6 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             val info = api.call<AgentSessionInfo>("ForkAgentChat", s(session.taskId), s(session.id))
             val record = registerAgentSession(info)
-            if (prompt.isBlank()) {
-                val source = _agentChatStates.value[session.id]
-                if (source != null && _agentChatStates.value[record.id] == null) {
-                    _agentChatStates.update { it + (record.id to source.copy(items = source.items.map { item -> item.copy() })) }
-                }
-            }
             hydrateAgentSession(record)
             if (prompt.isNotBlank()) {
                 sendAgentMessage(record, listOf(AgentInputPart(type = "text", text = prompt)), prompt, emptyList())
@@ -1498,11 +1567,14 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** 清空本地时间线视图；服务端 /clear 会推送新的会话引用并触发时间线重新加载。 */
     fun clearAgentChat(session: AgentSessionRecord) {
-        _agentChatStates.update { it + (session.id to AgentChatState()) }
-        historyCursors.remove(session.id)
-        historyHasMore.remove(session.id)
-        historyLoading.remove(session.id)
+        val view = _agentTimelineStates.value[session.id]?.view ?: timelineDefaultView()
+        val fresh = createEmptyTimelineState(view).copy(
+            info = _agentTimelineStates.value[session.id]?.info ?: session.info,
+            loaded = true,
+        )
+        _agentTimelineStates.update { it + (session.id to fresh) }
         hydratedAgentSessions.add(session.id)
     }
 
@@ -1518,20 +1590,12 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 "ResumeAgentChat",
                 s(session.taskId), s(session.info.agent), s(ref), s(session.info.command.orEmpty()),
             )
-            val oldChat = _agentChatStates.value[session.id]
-            val oldCursor = historyCursors[session.id].orEmpty()
-            val oldHasMore = historyHasMore[session.id] ?: false
             _agentSessions.update { current -> current.filterNot { it.id == session.id } }
-            _agentChatStates.update { it - session.id }
+            _agentTimelineStates.update { it - session.id }
             _agentQueues.update { it - session.id }
             hydratedAgentSessions.remove(session.id)
             removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
             val record = registerAgentSession(info).copy(alias = session.alias)
-            if (oldChat != null) {
-                _agentChatStates.update { it + (record.id to oldChat) }
-                historyCursors[record.id] = oldCursor
-                historyHasMore[record.id] = oldHasMore
-            }
             hydrateAgentSession(record)
             record
         } catch (error: Exception) {
@@ -1601,98 +1665,78 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 拉取会话快照和历史，和实时事件组合成本地聊天状态。 */
-    suspend fun hydrateAgentSession(session: AgentSessionRecord) {
-        if (!hydratedAgentSessions.add(session.id)) return
-        hydratingAgentSessions.add(session.id)
+    private fun timelineDefaultView(): String {
+        val style = normalizeAgentChatDisplayStyle(_settings.value?.agentChatDisplayStyle)
+        return if (style == "compact") AGENT_TIMELINE_VIEW_COMPACT else AGENT_TIMELINE_VIEW_DETAILED
+    }
+
+    private fun timelineViewForSession(sessionId: String): String =
+        _agentTimelineStates.value[sessionId]?.view ?: timelineDefaultView()
+
+    /** 从统一时间线接口拉取快照并替换本地视图，保留展开状态并重新登记订阅。 */
+    suspend fun hydrateAgentSession(session: AgentSessionRecord, viewOverride: String? = null, silent: Boolean = false) {
+        if (viewOverride == null && !hydratedAgentSessions.add(session.id)) return
+        hydratedAgentSessions.add(session.id)
+        if (!hydratingAgentSessions.add(session.id)) return
         pendingAgentEvents.remove(session.id)
-        var snapshotSeq = 0L
-        var appliedState = false
+        val view = viewOverride ?: _agentTimelineStates.value[session.id]?.view ?: timelineDefaultView()
+        var timelineSeq = 0L
+        var applied = false
         try {
-            val snapshot = api.call<AgentSessionSnapshot>("GetAgentSessionSnapshot", s(session.taskId), s(session.id))
-            snapshotSeq = snapshot.seq
-            agentSnapshotSeq[session.id] = snapshot.seq
-            val historyItems = mutableListOf<AgentChatItem>()
-            var historyError: Exception? = null
-            if (!snapshot.info.sessionRef.isNullOrBlank()) {
-                try {
-                    val page = api.call<AgentHistoryPage>(
-                        "ReadAgentSessionHistory",
-                        s(session.taskId), s(snapshot.info.agent), s(snapshot.info.sessionRef), s(""),
-                    )
-                    historyItems += page.items.map { it.toChatItem() }
-                    historyCursors[session.id] = page.nextCursor
-                    historyHasMore[session.id] = page.hasMore
-                } catch (error: Exception) {
-                    if ((error as? RemoteException)?.status == 401) throw error
-                    historyError = error
-                }
-            }
-            if (historyError != null && snapshot.events.isEmpty()) {
-                throw historyError
-            }
-            var state = applyAgentReplay(historyItems, snapshot.events)
-            val buffered = pendingAgentEvents.remove(session.id)
-            if (buffered != null) {
-                while (true) {
-                    val event = buffered.poll() ?: break
-                    if (event.seq > 0 && event.seq <= snapshot.seq) continue
-                    state = applyAgentEvent(state, event)
-                }
-            }
-            _agentChatStates.update { it + (session.id to state) }
-            appliedState = true
-            var updatedRecord = createAgentSessionRecord(snapshot.info).copy(alias = session.alias)
-            for (event in snapshot.events) {
-                updatedRecord = applyAgentSessionEvent(updatedRecord, event)
-            }
-            updatedRecord = updatedRecord.copy(alias = session.alias, status = session.status.takeIf { it == "unread" } ?: updatedRecord.status)
-            _agentSessions.update { current -> current.map { if (it.id == session.id) updatedRecord else it } }
-            syncOpenAgentState(updatedRecord)
-            if (historyError != null) {
-                // 历史暂时不可用时保留快照回放，下次打开会话重新拉取完整历史。
-                hydratedAgentSessions.remove(session.id)
-            }
+            val page = api.getAgentTimeline(agentTimelineTarget(session), view, "", 0)
+            timelineSeq = page.seq
+            agentSnapshotSeq[session.id] = maxOf(agentSnapshotSeq[session.id] ?: 0L, page.seq)
+            applyTimelineSnapshot(session, page, view)
+            applied = true
+            val state = _agentTimelineStates.value[session.id]
+            if (state != null) registerTimelineWatch(session, state)
         } catch (error: Exception) {
             hydratedAgentSessions.remove(session.id)
             pendingAgentEvents.remove(session.id)
-            if (selectedAgentSessionId == session.id && (error as? RemoteException)?.code != "session_not_owned") {
+            if (!silent && selectedAgentSessionId == session.id && (error as? RemoteException)?.code != "session_not_owned") {
                 showError(error)
             }
         } finally {
             hydratingAgentSessions.remove(session.id)
             val remaining = pendingAgentEvents.remove(session.id)
-            if (appliedState && remaining != null) {
-                _agentChatStates.update { current ->
-                    var state = current[session.id] ?: AgentChatState()
-                    while (true) {
-                        val event = remaining.poll() ?: break
-                        if (event.seq > 0 && event.seq <= snapshotSeq) continue
-                        state = applyAgentEvent(state, event)
-                    }
-                    current + (session.id to state)
+            if (applied && remaining != null) {
+                while (true) {
+                    val event = remaining.poll() ?: break
+                    if (event.seq > 0 && event.seq <= timelineSeq) continue
+                    applyAgentEventToTimeline(session.id, event)
                 }
             }
         }
     }
 
-    private fun AgentHistoryItem.toChatItem(): AgentChatItem = AgentChatItem(
-        id = id,
-        kind = kind,
-        text = text,
-        name = name,
-        title = title,
-        status = status,
-        input = input,
-        output = output,
-        error = error,
-        exitCode = exitCode,
-        durationMs = durationMs,
-        filePath = filePath,
-        additions = additions,
-        deletions = deletions,
-        diff = diff,
-    )
+    private fun applyTimelineSnapshot(session: AgentSessionRecord, page: AgentTimelinePage, view: String) {
+        var updatedRecord: AgentSessionRecord? = null
+        _agentSessions.update { current ->
+            current.map { record ->
+                if (record.id != session.id) record
+                else applyTimelinePageToSessionRecord(record, page).also { updatedRecord = it }
+            }
+        }
+        updatedRecord?.let { syncOpenAgentState(it) }
+        _agentTimelineStates.update { current ->
+            val existing = current[session.id] ?: createEmptyTimelineState(view)
+            val next = applyTimelinePage(existing.copy(view = view), page, view)
+            current + (session.id to next)
+        }
+    }
+
+    /** 切换会话的显示视图（compact/detailed）时重新拉取对应时间线。 */
+    fun switchAgentTimelineView(session: AgentSessionRecord, view: String) {
+        val normalized = if (view == AGENT_TIMELINE_VIEW_COMPACT) AGENT_TIMELINE_VIEW_COMPACT else AGENT_TIMELINE_VIEW_DETAILED
+        val current = _agentTimelineStates.value[session.id]
+        if (current != null && current.view == normalized && current.loaded) return
+        hydratedAgentSessions.remove(session.id)
+        _agentTimelineStates.update { states ->
+            val state = states[session.id] ?: createEmptyTimelineState(normalized)
+            states + (session.id to state.copy(view = normalized, loading = true, error = null))
+        }
+        viewModelScope.launch { hydrateAgentSession(session, viewOverride = normalized, silent = true) }
+    }
 
     suspend fun listAgentSessionHistory(taskId: String): List<AgentHistorySummary>? {
         return try {
@@ -1703,35 +1747,327 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    suspend fun loadOlderAgentHistory(session: AgentSessionRecord): Boolean {
-        if (historyLoading[session.id] == true) return false
-        val cursor = historyCursors[session.id].orEmpty()
-        if (cursor.isEmpty() || historyHasMore[session.id] == false) return false
-        historyLoading[session.id] = true
+    /** 按时间线游标加载更早轮次并前置合并。 */
+    suspend fun loadOlderAgentTimeline(session: AgentSessionRecord): Boolean {
+        val state = _agentTimelineStates.value[session.id] ?: return false
+        if (state.loadingOlder || !state.hasMore || state.nextCursor.isBlank()) return false
+        _agentTimelineStates.update { current ->
+            val latest = current[session.id] ?: return@update current
+            current + (session.id to latest.copy(loadingOlder = true))
+        }
         return try {
-            val page = api.call<AgentHistoryPage>(
-                "ReadAgentSessionHistory",
-                s(session.taskId), s(session.info.agent), s(session.info.sessionRef.orEmpty()), s(cursor),
-            )
-            val older = page.items.map { it.toChatItem() }
-            _agentChatStates.update { current ->
-                val existing = current[session.id] ?: AgentChatState()
-                val existingIds = existing.items.map { it.id }.toSet()
-                val toPrepend = older.filterNot { it.id in existingIds }
-                current + (session.id to existing.copy(items = toPrepend + existing.items))
+            val page = api.getAgentTimeline(agentTimelineTarget(session), state.view, state.nextCursor, 0)
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: createEmptyTimelineState(state.view)
+                current + (session.id to applyTimelinePage(latest, page, state.view, prepend = true))
             }
-            historyCursors[session.id] = page.nextCursor
-            historyHasMore[session.id] = page.hasMore
             true
         } catch (error: Exception) {
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                current + (session.id to latest.copy(loadingOlder = false, error = errorMessage(error)))
+            }
             showError(error)
+            if ((error as? RemoteException)?.code == "invalid_cursor") {
+                viewModelScope.launch { reloadSessionTimeline(session) }
+            }
             false
-        } finally {
-            historyLoading[session.id] = false
         }
     }
 
-    fun agentHistoryHasMore(sessionId: String): Boolean = historyHasMore[sessionId] ?: false
+    /** 展开或收起精简视图某轮的总步骤；展开时总是重新拉取第一页并登记订阅。 */
+    fun toggleTurnSteps(session: AgentSessionRecord, turnId: String) {
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val expanded = turnId in state.expandedTurnSteps
+        val nextExpanded = if (expanded) state.expandedTurnSteps - turnId else state.expandedTurnSteps + turnId
+        var nextState = state.copy(
+            expandedTurnSteps = nextExpanded,
+            // 同一轮只展开一个汇总面板：打开步骤时收起文件更改。
+            expandedFileTurns = if (expanded) state.expandedFileTurns else state.expandedFileTurns - turnId,
+        )
+        if (expanded) {
+            val stepIds = state.turnSteps[turnId]?.steps?.map { it.id }.orEmpty().toSet()
+            nextState = nextState.copy(expandedSteps = nextState.expandedSteps - stepIds)
+            commitTimelineState(session, nextState)
+            return
+        }
+        val stepsState = state.turnSteps[turnId] ?: AgentTurnStepsState()
+        nextState = nextState.copy(
+            turnSteps = state.turnSteps + (turnId to stepsState.copy(loading = true, error = null)),
+        )
+        commitTimelineState(session, nextState)
+        viewModelScope.launch { loadTurnSteps(session, turnId, "") }
+    }
+
+    /** 加载或重试某轮步骤列表；cursor 非空时追加下一页。 */
+    fun loadTurnSteps(session: AgentSessionRecord, turnId: String, cursor: String = "") {
+        viewModelScope.launch { loadTurnStepsInternal(session, turnId, cursor) }
+    }
+
+    private suspend fun loadTurnStepsInternal(session: AgentSessionRecord, turnId: String, cursor: String) {
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val previous = state.turnSteps[turnId] ?: AgentTurnStepsState()
+        updateTimelineState(session, state.copy(
+            turnSteps = state.turnSteps + (turnId to previous.copy(loading = true, error = null)),
+        ))
+        try {
+            val page: AgentStepListPage = api.getAgentTurnSteps(agentTimelineTarget(session), turnId, cursor, 0)
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                val prev = latest.turnSteps[turnId] ?: AgentTurnStepsState()
+                val applied = applyStepListPage(prev, page, cursor)
+                current + (session.id to latest.copy(turnSteps = latest.turnSteps + (turnId to applied)))
+            }
+        } catch (error: Exception) {
+            if (handleDetailExpired(session, error) {
+                    val stepIds = it.turnSteps[turnId]?.steps?.map { step -> step.id }?.toSet().orEmpty()
+                    it.copy(
+                        expandedTurnSteps = it.expandedTurnSteps - turnId,
+                        expandedSteps = it.expandedSteps - stepIds,
+                        turnSteps = it.turnSteps - turnId,
+                    )
+                }
+            ) return
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                val prev = latest.turnSteps[turnId] ?: AgentTurnStepsState()
+                current + (session.id to latest.copy(
+                    turnSteps = latest.turnSteps + (turnId to prev.copy(loading = false, error = errorMessage(error))),
+                ))
+            }
+        }
+    }
+
+    /** 展开或收起单个步骤；展开时按需加载详情并登记订阅。 */
+    fun toggleStep(session: AgentSessionRecord, turnId: String, stepId: String) {
+        if (stepId.isBlank()) return
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val expanded = stepId in state.expandedSteps
+        val nextExpanded = if (expanded) state.expandedSteps - stepId else state.expandedSteps + stepId
+        var nextState = state.copy(expandedSteps = nextExpanded)
+        val detailState = state.stepDetails[stepId]
+        if (!expanded && (detailState?.detail == null || detailState.error != null)) {
+            nextState = nextState.copy(
+                stepDetails = state.stepDetails + (stepId to (detailState ?: AgentStepDetailState()).copy(loading = true, error = null)),
+            )
+        }
+        commitTimelineState(session, nextState)
+        if (!expanded) {
+            viewModelScope.launch { loadStepDetailInternal(session, stepId, turnId, "") }
+        }
+    }
+
+    private suspend fun loadStepDetailInternal(session: AgentSessionRecord, stepId: String, turnId: String, cursor: String) {
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val previous = state.stepDetails[stepId] ?: AgentStepDetailState()
+        updateTimelineState(session, state.copy(
+            stepDetails = state.stepDetails + (stepId to previous.copy(
+                loading = cursor.isBlank(),
+                loadingMore = cursor.isNotBlank(),
+                error = null,
+            )),
+        ))
+        try {
+            val page: AgentDetailPage = api.getAgentStepDetail(agentTimelineTarget(session), stepId, cursor, 0)
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                val prev = latest.stepDetails[stepId] ?: AgentStepDetailState()
+                val mergedDetail = appendStepDetailPage(prev.detail, page, cursor).let { merged ->
+                    if (merged.turnId.isBlank() && turnId.isNotBlank()) merged.copy(turnId = turnId) else merged
+                }
+                val nextDetailState = prev.copy(
+                    detail = mergedDetail,
+                    nextCursor = page.nextCursor,
+                    hasMore = page.hasMore,
+                    truncated = page.truncated,
+                    loading = false,
+                    loadingMore = false,
+                    error = null,
+                )
+                current + (session.id to latest.copy(stepDetails = latest.stepDetails + (stepId to nextDetailState)))
+            }
+        } catch (error: Exception) {
+            if (handleDetailExpired(session, error) { it.copy(
+                expandedSteps = it.expandedSteps - stepId,
+                expandedGroups = it.expandedGroups.filterTo(linkedSetOf()) { group ->
+                    val entry = findTimelineEntry(it, group)
+                    entry != null && stepId !in timelineGroupStepIds(entry)
+                },
+                stepDetails = it.stepDetails - stepId,
+            ) }) return
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                val prev = latest.stepDetails[stepId] ?: AgentStepDetailState()
+                current + (session.id to latest.copy(
+                    stepDetails = latest.stepDetails + (stepId to prev.copy(
+                        loading = false,
+                        loadingMore = false,
+                        error = errorMessage(error),
+                    )),
+                ))
+            }
+        }
+    }
+
+    /** 继续加载被截断的步骤详情。 */
+    fun loadMoreStepDetail(session: AgentSessionRecord, stepId: String) {
+        val state = _agentTimelineStates.value[session.id] ?: return
+        val detailState = state.stepDetails[stepId] ?: return
+        val cursor = detailState.nextCursor
+        if (cursor.isBlank() || detailState.loadingMore) return
+        val turnId = detailState.detail?.turnId.orEmpty()
+        viewModelScope.launch { loadStepDetailInternal(session, stepId, turnId, cursor) }
+    }
+
+    /** 重试加载步骤详情。 */
+    fun retryStepDetail(session: AgentSessionRecord, stepId: String, turnId: String) {
+        viewModelScope.launch { loadStepDetailInternal(session, stepId, turnId, "") }
+    }
+
+    /** 展开或收起详细视图中的分组条目（思考与工具组等），展开时批量加载子步骤详情。 */
+    fun toggleDetailedGroup(session: AgentSessionRecord, turnId: String, entry: AgentTimelineEntry) {
+        val groupId = entry.id
+        if (groupId.isBlank()) return
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val expanded = groupId in state.expandedGroups
+        val nextGroups = if (expanded) state.expandedGroups - groupId else state.expandedGroups + groupId
+        val stepIds = timelineGroupStepIds(entry)
+        var nextState = state.copy(expandedGroups = nextGroups)
+        if (expanded) {
+            nextState = nextState.copy(expandedSteps = nextState.expandedSteps - stepIds.toSet())
+        } else {
+            val nextSteps = nextState.expandedSteps + stepIds
+            val nextDetails = nextState.stepDetails.toMutableMap()
+            val toLoad = mutableListOf<String>()
+            for (stepId in stepIds) {
+                val currentDetail = nextDetails[stepId]
+                if (currentDetail == null || currentDetail.detail == null || currentDetail.error != null) {
+                    nextDetails[stepId] = (currentDetail ?: AgentStepDetailState()).copy(loading = true, error = null)
+                    toLoad += stepId
+                }
+            }
+            nextState = nextState.copy(expandedSteps = nextSteps, stepDetails = nextDetails)
+            commitTimelineState(session, nextState)
+            if (toLoad.isNotEmpty()) {
+                viewModelScope.launch {
+                    coroutineScope {
+                        for (stepId in toLoad) {
+                            launch { loadStepDetailInternal(session, stepId, turnId, "") }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        commitTimelineState(session, nextState)
+    }
+
+    /** 展开或收起某轮文件更改；展开时按需加载文件列表并登记订阅。 */
+    fun toggleFileChanges(session: AgentSessionRecord, turnId: String) {
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val expanded = turnId in state.expandedFileTurns
+        val nextExpanded = if (expanded) state.expandedFileTurns - turnId else state.expandedFileTurns + turnId
+        var nextState = state.copy(
+            expandedFileTurns = nextExpanded,
+            // 同一轮只展开一个汇总面板：打开文件更改时收起步骤。
+            expandedTurnSteps = if (expanded) state.expandedTurnSteps else state.expandedTurnSteps - turnId,
+        )
+        val fileState = state.fileChanges[turnId]
+        if (!expanded && (fileState == null || fileState.error != null)) {
+            nextState = nextState.copy(
+                fileChanges = state.fileChanges + (turnId to (fileState ?: AgentFileChangesState()).copy(loading = true, error = null)),
+            )
+        }
+        commitTimelineState(session, nextState)
+        if (!expanded && (fileState == null || fileState.error != null)) {
+            viewModelScope.launch { loadTurnFileChangesInternal(session, turnId) }
+        }
+    }
+
+    /** 加载或重试某轮文件更改列表。 */
+    fun loadTurnFileChanges(session: AgentSessionRecord, turnId: String) {
+        viewModelScope.launch { loadTurnFileChangesInternal(session, turnId) }
+    }
+
+    private suspend fun loadTurnFileChangesInternal(session: AgentSessionRecord, turnId: String) {
+        val state = _agentTimelineStates.value[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+        val previous = state.fileChanges[turnId] ?: AgentFileChangesState()
+        updateTimelineState(session, state.copy(
+            fileChanges = state.fileChanges + (turnId to previous.copy(loading = true, error = null)),
+        ))
+        try {
+            val page = api.getAgentTurnFileChanges(agentTimelineTarget(session), turnId)
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                val turns = latest.turns.map { turn ->
+                    if (turn.id == turnId) turn.copy(fileChanges = page.summary) else turn
+                }
+                current + (session.id to latest.copy(
+                    turns = turns,
+                    fileChanges = latest.fileChanges + (turnId to AgentFileChangesState(
+                        files = page.files,
+                        loading = false,
+                        error = null,
+                    )),
+                ))
+            }
+        } catch (error: Exception) {
+            if (handleDetailExpired(session, error) { it.copy(
+                expandedFileTurns = it.expandedFileTurns - turnId,
+                fileChanges = it.fileChanges - turnId,
+            ) }) return
+            _agentTimelineStates.update { current ->
+                val latest = current[session.id] ?: return@update current
+                val prev = latest.fileChanges[turnId] ?: AgentFileChangesState()
+                current + (session.id to latest.copy(
+                    fileChanges = latest.fileChanges + (turnId to prev.copy(loading = false, error = errorMessage(error))),
+                ))
+            }
+        }
+    }
+
+    private fun updateTimelineState(session: AgentSessionRecord, next: AgentTimelineState) {
+        _agentTimelineStates.update { it + (session.id to next) }
+    }
+
+    private fun commitTimelineState(session: AgentSessionRecord, next: AgentTimelineState) {
+        updateTimelineState(session, next)
+        registerTimelineWatch(session, next)
+    }
+
+    /** 向服务端登记当前展开的轮次、步骤和文件更改，收起时同步取消。 */
+    private fun registerTimelineWatch(session: AgentSessionRecord, state: AgentTimelineState) {
+        if (session.readOnly) return
+        val watch = collectTimelineWatch(state)
+        viewModelScope.launch {
+            runCatching { api.setAgentDetailWatch(session.taskId, session.id, watch) }
+        }
+    }
+
+    private fun findTimelineEntry(state: AgentTimelineState, entryId: String): AgentTimelineEntry? {
+        for (turn in state.turns) {
+            val entry = turn.entries.firstOrNull { it.id == entryId }
+            if (entry != null) return entry
+        }
+        return null
+    }
+
+    /** 详情失效时收起对应展开并刷新时间线；普通错误返回 false 由调用方展示重试。 */
+    private fun handleDetailExpired(
+        session: AgentSessionRecord,
+        error: Exception,
+        collapse: (AgentTimelineState) -> AgentTimelineState,
+    ): Boolean {
+        val code = (error as? RemoteException)?.code
+        if (code != "detail_expired" && code != "turn_not_found" && code != "step_not_found") return false
+        _agentTimelineStates.update { current ->
+            val state = current[session.id] ?: return@update current
+            current + (session.id to collapse(state))
+        }
+        _agentTimelineStates.value[session.id]?.let { registerTimelineWatch(session, it) }
+        viewModelScope.launch { reloadSessionTimeline(session) }
+        return true
+    }
 
     suspend fun sendAgentMessage(
         session: AgentSessionRecord,
@@ -1740,9 +2076,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         attachments: List<com.taskai.remote.model.AgentAttachment> = emptyList(),
     ): Boolean {
         val messageId = newMessageId()
-        _agentChatStates.update { current ->
-            val state = current[session.id] ?: AgentChatState()
-            current + (session.id to appendUserMessage(state, messageId, text, attachments))
+        _agentTimelineStates.update { current ->
+            val state = current[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+            current + (session.id to appendOptimisticUserMessage(state, messageId, text, attachments))
         }
         return try {
             api.callVoid("SendAgentMessage", s(session.taskId), s(session.id), encodeParts(withMessageId(parts, messageId)))
@@ -1758,10 +2094,11 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             api.callVoid("SteerAgentMessage", s(session.taskId), s(session.id), encodeParts(withMessageId(queued.parts, messageId)))
             removeQueuedMessage(session.id, queued.id)
-            _agentChatStates.update { current ->
-                val state = current[session.id] ?: AgentChatState()
-                if (state.items.any { it.id == messageId && it.kind == "user" }) current
-                else current + (session.id to appendUserMessage(state, messageId, queued.text.ifBlank { "（附件）" }, queued.attachments))
+            _agentTimelineStates.update { current ->
+                val state = current[session.id] ?: createEmptyTimelineState(timelineDefaultView())
+                val already = state.turns.any { turn -> turn.entries.any { it.id == messageId && it.kind == "user" } }
+                if (already) current
+                else current + (session.id to appendOptimisticUserMessage(state, messageId, queued.text.ifBlank { "（附件）" }, queued.attachments))
             }
             true
         } catch (error: Exception) {
@@ -1859,9 +2196,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun respondAgentApproval(session: AgentSessionRecord, requestId: String, decision: String) {
-        _agentChatStates.update { current ->
-            val state = current[session.id]
-            current + (session.id to resolveAgentApproval(state, requestId, decision))
+        _agentTimelineStates.update { current ->
+            val state = current[session.id] ?: return@update current
+            current + (session.id to resolveTimelineApproval(state, requestId, decision))
         }
         _agentSessions.update { current ->
             current.map { if (it.id == session.id && it.status == "question") it.copy(status = if (it.state == "working") "working" else "idle") else it }
@@ -1876,9 +2213,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun answerAgentQuestion(session: AgentSessionRecord, requestId: String, answers: List<AgentQuestionAnswer>) {
-        _agentChatStates.update { current ->
-            val state = current[session.id]
-            current + (session.id to resolveAgentQuestion(state, requestId))
+        _agentTimelineStates.update { current ->
+            val state = current[session.id] ?: return@update current
+            current + (session.id to resolveTimelineQuestion(state, requestId))
         }
         viewModelScope.launch {
             try {
@@ -1911,6 +2248,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             try {
                 api.setAgentPermissionMode(session.taskId, session.id, mode)
+                if (agentSupports(session.info.agent) { it.modeNextTurn }) {
+                    showMessage("权限模式切换从下一个回合开始生效")
+                }
             } catch (error: Exception) {
                 // 请求被拒绝时恢复原模式，避免选择器停留在未生效的模式。
                 _agentSessions.update { current ->
@@ -1945,9 +2285,12 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeAgentChat(session: AgentSessionRecord) {
         _agentSessions.update { current -> current.filterNot { it.id == session.id } }
-        _agentChatStates.update { it - session.id }
+        _agentTimelineStates.update { it - session.id }
         _agentQueues.update { it - session.id }
         hydratedAgentSessions.remove(session.id)
+        hydratingAgentSessions.remove(session.id)
+        pendingAgentEvents.remove(session.id)
+        agentSnapshotSeq.remove(session.id)
         removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
         viewModelScope.launch {
             try {
@@ -2001,8 +2344,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     ): Boolean {
         return try {
             api.respondAgentChatElicitation(session.taskId, session.id, requestId, action, content)
-            _agentChatStates.update { current ->
-                current + (session.id to resolveAgentElicitation(current[session.id], requestId, action))
+            _agentTimelineStates.update { current ->
+                val state = current[session.id] ?: return@update current
+                current + (session.id to resolveTimelineElicitation(state, requestId, action))
             }
             _agentSessions.update { current ->
                 current.map {
@@ -2047,9 +2391,12 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun detachAgentSession(session: AgentSessionRecord) {
         _agentSessions.update { current -> current.filterNot { it.id == session.id } }
-        _agentChatStates.update { it - session.id }
+        _agentTimelineStates.update { it - session.id }
         _agentQueues.update { it - session.id }
         hydratedAgentSessions.remove(session.id)
+        hydratingAgentSessions.remove(session.id)
+        pendingAgentEvents.remove(session.id)
+        agentSnapshotSeq.remove(session.id)
         removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
     }
 
@@ -2308,22 +2655,37 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     suspend fun truncateAgentChat(session: AgentSessionRecord, messageId: String): Boolean {
         return try {
-            val page = api.call<AgentHistoryPage>("TruncateAgentChat", s(session.taskId), s(session.id), s(messageId))
-            _agentChatStates.update { current ->
-                current + (session.id to AgentChatState(items = page.items.map { it.toChatItem() }))
-            }
-            historyCursors[session.id] = page.nextCursor
-            historyHasMore[session.id] = page.hasMore
+            val page = api.truncateAgentChat(session.taskId, session.id, messageId)
+            val view = _agentTimelineStates.value[session.id]?.view ?: timelineDefaultView()
+            var updatedRecord: AgentSessionRecord? = null
             _agentSessions.update { current ->
                 current.map { item ->
-                    if (item.id == session.id) {
-                        val state = if (item.state == "working" || item.state == "starting") "idle" else item.state
-                        val status = if (item.status == "question" || item.status == "working") "idle" else item.status
-                        item.copy(info = item.info.copy(state = state), status = status)
-                    } else item
+                    if (item.id != session.id) item else {
+                        val fromPage = applyTimelinePageToSessionRecord(item, page)
+                        val state = if (fromPage.state == "working" || fromPage.state == "starting") "idle" else fromPage.state
+                        val status = if (fromPage.status == "question" || fromPage.status == "working") "idle" else fromPage.status
+                        fromPage.copy(info = fromPage.info.copy(state = state), status = status).also { updatedRecord = it }
+                    }
                 }
             }
+            updatedRecord?.let { syncOpenAgentState(it) }
+            _agentTimelineStates.update { current ->
+                val existing = current[session.id] ?: createEmptyTimelineState(view)
+                val reset = applyTimelinePage(existing.copy(view = view), page, view).copy(
+                    expandedTurnSteps = emptySet(),
+                    expandedSteps = emptySet(),
+                    expandedGroups = emptySet(),
+                    expandedFileTurns = emptySet(),
+                    turnSteps = emptyMap(),
+                    stepDetails = emptyMap(),
+                    fileChanges = emptyMap(),
+                )
+                current + (session.id to reset)
+            }
             _agentQueues.update { it + (session.id to emptyList()) }
+            if (page.view.isNotBlank() && page.view != view) {
+                viewModelScope.launch { reloadSessionTimeline(session, view) }
+            }
             true
         } catch (error: Exception) {
             showError(error)
@@ -2437,13 +2799,8 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 JsonPrimitive(cancelled),
             )
             _privilegeRequests.update { current -> current.filterNot { it.requestId == requestId } }
-            val resolved = PrivilegeResolvedData(requestId = requestId, cancelled = cancelled)
-            val event = AgentEvent(
-                type = "privilege.resolved",
-                data = AppJson.encodeToJsonElement(PrivilegeResolvedData.serializer(), resolved),
-            )
-            _agentChatStates.update { current ->
-                current.mapValues { (_, state) -> applyAgentEvent(state, event) }
+            _agentTimelineStates.update { current ->
+                current.mapValues { (_, state) -> resolvePrivilegeEntry(state, requestId) }
             }
             true
         } catch (error: Exception) {
