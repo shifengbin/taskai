@@ -1910,7 +1910,7 @@ describe('App confirmation flows', () => {
     expect(bindings.SaveSettings).not.toHaveBeenCalled()
   })
 
-  it('选择视频背景后预览并应用到右侧内容区', async () => {
+  it('选择视频背景后显示静态占位并应用到右侧内容区', async () => {
     const user = userEvent.setup()
     saveAgentOpenState({
       sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-video', title: '视频背景测试'}],
@@ -1930,9 +1930,9 @@ describe('App confirmation flows', () => {
     expect(await screen.findByText('视频背景历史')).toBeInTheDocument()
     await user.click(screen.getByRole('button', {name: '设置'}))
     await user.click(await screen.findByRole('button', {name: '选择背景'}))
-    const preview = await screen.findByTestId('agent-chat-background-preview')
-    expect(preview.tagName).toBe('VIDEO')
-    expect(preview).toHaveAttribute('src', `http://127.0.0.1:39000/agent-chat-background/${name}`)
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByTestId('agent-chat-background-video-placeholder')).toHaveTextContent('视频背景将在右侧内容区循环播放')
+    expect(dialog.querySelector('video')).toBeNull()
     await user.click(screen.getByRole('button', {name: '保存'}))
 
     await waitFor(() => expect(bindings.SaveSettings).toHaveBeenCalledWith(expect.objectContaining({agentChatBackground: name})))
@@ -2017,8 +2017,7 @@ describe('App confirmation flows', () => {
     }
   })
 
-  it('减少动态效果时视频背景预览不自动播放', async () => {
-    const user = userEvent.setup()
+  it('减少动态效果时右侧内容区不渲染背景视频', async () => {
     const original = window.matchMedia
     window.matchMedia = vi.fn().mockReturnValue({
       matches: true,
@@ -2026,13 +2025,11 @@ describe('App confirmation flows', () => {
       removeEventListener: vi.fn(),
     }) as unknown as typeof window.matchMedia
     try {
-      bindings.SelectAgentChatBackground.mockResolvedValue('agent-chat-background-0123456789abcdef.webm')
+      mockBackgroundAgentSessions('agent-chat-background-0123456789abcdef.mp4')
       render(<App/>)
-      await user.click(await screen.findByRole('button', {name: '设置'}))
-      await user.click(await screen.findByRole('button', {name: '选择背景'}))
-      const preview = await screen.findByTestId('agent-chat-background-preview')
-      expect(preview.tagName).toBe('VIDEO')
-      expect((preview as HTMLVideoElement).autoplay).toBe(false)
+      expect(await screen.findByText('会话一历史')).toBeInTheDocument()
+      const layer = screen.getByTestId('content-pane-background')
+      expect(layer.querySelector('video')).toBeNull()
     } finally {
       window.matchMedia = original
     }

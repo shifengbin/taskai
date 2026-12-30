@@ -100,7 +100,6 @@ import {
 } from './agent-timeline'
 import {setAgentCatalogCache} from './agent-capabilities'
 import {loadAllAgentHistories, removeAgentHistory, removeTaskAgentHistories, saveAgentHistory, type AgentHistoryRecord} from './agent-history'
-import {usePrefersReducedMotion} from './motion'
 import {loadAgentOpenState, saveAgentOpenState, type AgentOpenState} from './agent-session-state'
 import {agentKindForCommand, isDetectedAgentTaskMenuItemID, moveTaskMenuItemTo} from './task-menu'
 import {UpdateControl} from './components/UpdateControl'
@@ -1073,7 +1072,6 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   useEffect(() => api.onReconnected(() => reconnectedHandlerRef.current()), [])
 
   const colorScheme: ColorScheme = settings?.colorScheme === 'dark' ? 'dark' : 'light'
-  const reducedMotion = usePrefersReducedMotion()
   const agentBackgroundKind = agentChatBackgroundKind(settings?.agentChatBackground)
   const agentBackgroundURL = agentChatBackgroundURL(settings?.agentChatBackground)
   const agentBackgroundVideoURL = agentChatBackgroundURL(settings?.agentChatBackground, agentChatBackgroundBaseURL)
@@ -3852,21 +3850,18 @@ const closeTerminal = async (terminal: TerminalRecord) => {
                     <option value="dark">暗色</option>
                   </select>
                 </Field>
-                <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景。">
+                <Field label="右侧内容区背景" hint="支持图片和视频，背景会铺满整个右侧内容区域（终端主体保留自身背景），并叠加主题色遮罩保证文字可读；不限制文件大小。视频静音循环播放，系统开启减少动态效果时停用，切换会话或视图不会重新加载背景；设置页中的视频不自动播放预览，保存后在右侧内容区循环播放。">
                   <div className="grid gap-2">
                     {settingsDraft?.agentChatBackground?.trim() ? (
                       <div className="relative h-28 overflow-hidden rounded-snap border-2 border-snap-outline">
                         {agentChatBackgroundKind(settingsDraft.agentChatBackground) === 'video' ? (
-                          <video
-                            data-testid="agent-chat-background-preview"
-                            src={agentChatBackgroundURL(settingsDraft.agentChatBackground, agentChatBackgroundBaseURL)}
-                            className="h-full w-full object-cover"
-                            autoPlay={!reducedMotion}
-                            loop
-                            muted
-                            playsInline
-                            onError={() => setAgentChatBackgroundPreviewError('背景视频无法播放，可能是系统缺少对应编解码器。')}
-                          />
+                          // 设置页不渲染自动播放的视频元素：WebKitGTK 在视频预加载期间被滚出视口挂起时会与 GStreamer 死锁（WebKit bug 330831）。
+                          <div
+                            data-testid="agent-chat-background-video-placeholder"
+                            className="grid h-full place-items-center px-4 text-center text-sm text-snap-muted"
+                          >
+                            视频背景将在右侧内容区循环播放
+                          </div>
                         ) : (
                           <img
                             data-testid="agent-chat-background-preview"
