@@ -468,10 +468,12 @@
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-add {
   color: var(--compact-success-text);
+  -webkit-text-fill-color: var(--compact-success-text);
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-del {
   color: var(--compact-danger-text);
+  -webkit-text-fill-color: var(--compact-danger-text);
 }
 
 .taskai-agent-chat[data-display-style="compact"] .agent-compact-steps-duration {

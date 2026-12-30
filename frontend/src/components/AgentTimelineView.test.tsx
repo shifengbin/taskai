@@ -176,6 +176,7 @@ describe('AgentChatView unified timeline rendering', () => {
     expect(screen.queryByTestId('agent-timeline-steps-panel-turn-1')).not.toBeInTheDocument()
     await waitFor(() => expect(screen.getByTestId('agent-timeline-file-/repo/auth.ts')).toHaveTextContent('/repo/auth.ts'))
     expect(screen.getByTestId('agent-timeline-file-/repo/auth.ts')).toHaveTextContent('+12')
+    expect(screen.getByTestId('agent-timeline-file-/repo/auth.ts').className).not.toContain('justify-between')
     expect(screen.getByTestId('agent-timeline-file-/repo/auth.ts').querySelector('.agent-compact-steps-add')).toHaveTextContent('+12')
   })
 

@@ -68,7 +68,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
@@ -1266,21 +1269,20 @@ private fun CompactFilesPanel(
             CompactInlineError(message, palette, onRetry)
         }
         files.forEach { file ->
-            Row(
+            // 文件路径与增删行数放在同一段文本里，行数紧跟路径显示并随路径一起换行。
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = palette.textPrimary)) {
+                        append(file.path)
+                    }
+                    append("  ")
+                    withStyle(SpanStyle(color = palette.successText)) { append("+${file.additions}") }
+                    append(" ")
+                    withStyle(SpanStyle(color = palette.dangerText)) { append("-${file.deletions}") }
+                },
+                fontSize = 12.sp,
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    file.path,
-                    color = palette.textPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text("+${file.additions}", color = palette.successText, fontSize = 12.sp)
-                Text("-${file.deletions}", color = palette.dangerText, fontSize = 12.sp)
-            }
+            )
         }
     }
 }

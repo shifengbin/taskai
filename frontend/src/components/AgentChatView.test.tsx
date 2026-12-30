@@ -698,6 +698,8 @@ describe('AgentChatView', () => {
     expect(screen.getByTestId('agent-timeline-files-r1')).toHaveTextContent('文件更改：1 个文件 · +2 -1')
     expect(screen.getByTestId('agent-compact-step-changes').querySelector('.agent-compact-steps-add')).toHaveTextContent('+2')
     expect(screen.getByTestId('agent-compact-step-changes').querySelector('.agent-compact-steps-del')).toHaveTextContent('-1')
+    expect(compactStyles).toContain('-webkit-text-fill-color: var(--compact-success-text);')
+    expect(compactStyles).toContain('-webkit-text-fill-color: var(--compact-danger-text);')
     expect(screen.queryByText('先检查目录结构')).not.toBeInTheDocument()
     expect(screen.queryByTestId('agent-timeline-steps-panel-r1')).not.toBeInTheDocument()
 

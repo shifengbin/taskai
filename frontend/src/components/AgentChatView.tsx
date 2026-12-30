@@ -1204,9 +1204,12 @@ function AgentChatViewImpl({
           </div>
         )}
         {files.map((file) => (
-          <div key={file.path} className="flex min-w-0 items-center justify-between gap-2 px-3 py-1 text-xs" data-testid={`agent-timeline-file-${file.path}`}>
-            <span className="min-w-0 break-all font-mono text-snap-ink">{file.path}</span>
-            <span className="shrink-0 tabular-nums"><span className="agent-compact-steps-add">+{file.additions}</span> <span className="agent-compact-steps-del">-{file.deletions}</span></span>
+          <div key={file.path} className="min-w-0 break-all px-3 py-1 text-xs leading-5" data-testid={`agent-timeline-file-${file.path}`}>
+            <span className="font-mono text-snap-ink">{file.path}</span>
+            <span className="ml-2 inline-flex items-baseline gap-1 tabular-nums">
+              <span className="agent-compact-steps-add">+{file.additions}</span>
+              <span className="agent-compact-steps-del">-{file.deletions}</span>
+            </span>
           </div>
         ))}
       </div>
