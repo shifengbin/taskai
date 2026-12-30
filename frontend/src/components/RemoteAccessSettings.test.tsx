@@ -64,7 +64,8 @@ describe('RemoteAccessSettings', () => {
 
   it('修改密码不需要当前密码，绑定和删除 TOTP 调用后端并刷新状态', async () => {
     const user = userEvent.setup()
-    render(<RemoteAccessSettings enabled port={18766} publicOrigin={baseState.publicOrigin} onChange={vi.fn()}/>)
+    const onChange = vi.fn()
+    render(<RemoteAccessSettings enabled port={18766} publicOrigin={baseState.publicOrigin} onChange={onChange}/>)
     await screen.findByText('Android 手机')
     expect(screen.queryByLabelText('当前密码')).not.toBeInTheDocument()
     await user.type(screen.getByLabelText('新密码'), 'new-password')
@@ -83,6 +84,8 @@ describe('RemoteAccessSettings', () => {
     expect(screen.getByText('删除 TOTP 绑定', {selector: 'h2'})).toBeInTheDocument()
     await user.click(screen.getByRole('button', {name: '确认删除'}))
     await waitFor(() => expect(apiMock.deleteRemoteAccessTOTPBinding).toHaveBeenCalled())
+    expect(onChange).toHaveBeenCalledWith({remoteAccessEnabled: false})
+    expect(await screen.findByText('TOTP 绑定已删除，远程访问已关闭')).toBeInTheDocument()
   })
 
   it('对外访问地址支持通配符时禁用直接测试连接', async () => {

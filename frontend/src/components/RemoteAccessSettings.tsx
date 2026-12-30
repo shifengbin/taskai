@@ -114,6 +114,7 @@ export function RemoteAccessSettings({enabled, port, publicOrigin, onChange}: Re
     setTotpDeleting(true)
     try {
       await api.deleteRemoteAccessTOTPBinding()
+      onChange({remoteAccessEnabled: false})
       setDeleteDialogOpen(false)
       setBinding(undefined)
       setTotpCode('')
