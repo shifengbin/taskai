@@ -32,17 +32,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.taskai.remote.state.TaskAIViewModel
+import com.taskai.remote.totp.TOTP_DIGITS
 
-/** 原生 TaskAI 登录页：密码、TOTP 和记住密码。 */
+/** 原生 TaskAI 登录页：密码、自动或手动 TOTP、记住密码和本机 TOTP 绑定入口。 */
 @Composable
 fun LoginScreen(viewModel: TaskAIViewModel, onBackToEntry: () -> Unit) {
     val busy by viewModel.loginBusy.collectAsStateWithLifecycle()
     val error by viewModel.loginError.collectAsStateWithLifecycle()
     val serverUrl by viewModel.serverUrl.collectAsStateWithLifecycle()
+    val totpBinding by viewModel.totpBinding.collectAsStateWithLifecycle()
     val savedPassword = remember { viewModel.savedAdminPassword() }
     var password by remember { mutableStateOf(savedPassword) }
     var totp by remember { mutableStateOf("") }
+    var manualTOTP by remember { mutableStateOf(false) }
     var rememberPassword by remember { mutableStateOf(savedPassword.isNotEmpty()) }
+    var showTotpBindDialog by remember { mutableStateOf(false) }
+    val autoTOTP = totpBinding != null && !manualTOTP
+    val showTOTPHint = error.isNotBlank() && totpBinding != null &&
+        (error.contains("验证码") || error.contains("账号") || error.contains("登录已失效"))
+
+    if (showTotpBindDialog) {
+        TotpBindDialog(viewModel) { showTotpBindDialog = false }
+    }
 
     Column(
         modifier = Modifier
@@ -52,7 +63,10 @@ fun LoginScreen(viewModel: TaskAIViewModel, onBackToEntry: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("登录 TaskAI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text("输入管理员密码和手机验证器中的 6 位验证码。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            if (autoTOTP) "输入管理员密码，应用会自动生成 TOTP 验证码。" else "输入管理员密码和手机验证器中的 6 位验证码。",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Text(serverUrl, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(
             value = password,
@@ -68,20 +82,54 @@ fun LoginScreen(viewModel: TaskAIViewModel, onBackToEntry: () -> Unit) {
             Checkbox(checked = rememberPassword, enabled = !busy, onCheckedChange = { rememberPassword = it })
             Text("记住密码")
         }
-        OutlinedTextField(
-            value = totp,
-            onValueChange = { value -> totp = value.filter { it.isDigit() }.take(6) },
-            label = { Text("TOTP 验证码") },
-            singleLine = true,
-            enabled = !busy,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-            textStyle = MaterialTheme.typography.titleMedium.copy(textAlign = TextAlign.Center),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        if (autoTOTP) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "已绑定本机 TOTP，自动生成验证码",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextButton(onClick = { manualTOTP = true }, enabled = !busy) {
+                    Text("改用验证码手输")
+                }
+            }
+        } else {
+            OutlinedTextField(
+                value = totp,
+                onValueChange = { value -> totp = value.filter { it.isDigit() }.take(TOTP_DIGITS) },
+                label = { Text("TOTP 验证码") },
+                singleLine = true,
+                enabled = !busy,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                textStyle = MaterialTheme.typography.titleMedium.copy(textAlign = TextAlign.Center),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (totpBinding != null) {
+                TextButton(onClick = { manualTOTP = false }, enabled = !busy) {
+                    Text("改回自动生成")
+                }
+            }
+        }
+        if (totpBinding != null) {
+            TextButton(onClick = { showTotpBindDialog = true }, enabled = !busy) {
+                Text("管理本机 TOTP 绑定")
+            }
+        } else {
+            TextButton(onClick = { showTotpBindDialog = true }, enabled = !busy) {
+                Text("绑定本机 TOTP（扫码 / 粘贴密钥）")
+            }
+        }
         ErrorBanner(error)
+        if (showTOTPHint) {
+            Text(
+                "如果 PC 重新绑定过 TOTP，请点击“管理本机 TOTP 绑定”重新绑定；若仍提示验证码错误，请检查手机时间，或等待 30 秒后再试。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Button(
-            onClick = { viewModel.login(password, totp, rememberPassword) },
-            enabled = !busy && password.isNotEmpty() && totp.length == 6,
+            onClick = { viewModel.login(password, if (autoTOTP) "" else totp, rememberPassword) },
+            enabled = !busy && password.isNotEmpty() && (autoTOTP || totp.length == TOTP_DIGITS),
             modifier = Modifier.fillMaxWidth(),
         ) {
             if (busy) {

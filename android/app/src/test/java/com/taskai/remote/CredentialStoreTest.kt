@@ -80,7 +80,72 @@ class CredentialStoreTest {
         val store = store(storage, FailingCipher())
         assertFalse(store.saveAdminPassword("admin-pass"))
         assertFalse(store.saveCpolarCredentials("user@example.com", "cpolar-pass"))
+        assertFalse(store.saveTOTPBinding("https://taskai.example.com", "JBSWY3DPEHPK3PXP", 100L))
         assertTrue(storage.values.isEmpty())
+    }
+
+    @Test
+    fun savesLoadsAndClearsTOTPBinding() {
+        val storage = MemoryStorage()
+        val store = store(storage)
+        assertTrue(store.saveTOTPBinding("https://taskai.example.com:443", " JBSWY3DPEHPK3PXP ", 100L))
+        val binding = store.loadTOTPBinding("https://taskai.example.com")
+        assertEquals(
+            StoredTOTPBinding(
+                secret = "JBSWY3DPEHPK3PXP",
+                serverOrigin = "https://taskai.example.com",
+                confirmStep = 100L,
+            ),
+            binding,
+        )
+        assertTrue(storage.values.values.none { it.contains("JBSWY3DPEHPK3PXP") })
+        assertTrue(storage.values.values.none { it.contains("taskai.example.com") })
+        store.clearTOTPBinding()
+        assertNull(store.loadTOTPBinding("https://taskai.example.com"))
+        assertTrue(storage.values.isEmpty())
+    }
+
+    @Test
+    fun totpBindingWithDifferentServerTreatedAsUnbound() {
+        val storage = MemoryStorage()
+        val store = store(storage)
+        assertTrue(store.saveTOTPBinding("https://taskai.example.com", "JBSWY3DPEHPK3PXP", 100L))
+        assertNull(store.loadTOTPBinding("https://other.example.com"))
+        assertTrue(storage.values.isNotEmpty())
+        assertEquals("JBSWY3DPEHPK3PXP", store.loadTOTPBinding("https://taskai.example.com")?.secret)
+    }
+
+    @Test
+    fun invalidTOTPCiphertextClearsStoredRecord() {
+        val storage = MemoryStorage()
+        val store = store(storage)
+        assertTrue(store.saveTOTPBinding("https://taskai.example.com", "JBSWY3DPEHPK3PXP", 100L))
+        storage.values.replaceAll { _, value -> "broken" }
+        assertNull(store.loadTOTPBinding("https://taskai.example.com"))
+        assertTrue(storage.values.isEmpty())
+    }
+
+    @Test
+    fun rejectsBlankTOTPBindingInputs() {
+        val storage = MemoryStorage()
+        val store = store(storage)
+        assertFalse(store.saveTOTPBinding("", "JBSWY3DPEHPK3PXP", 100L))
+        assertFalse(store.saveTOTPBinding("not-an-origin", "JBSWY3DPEHPK3PXP", 100L))
+        assertFalse(store.saveTOTPBinding("https://taskai.example.com", " ", 100L))
+        assertTrue(storage.values.isEmpty())
+    }
+
+    @Test
+    fun updatesTOTPBindingUsedStepForMatchingOrigin() {
+        val storage = MemoryStorage()
+        val store = store(storage)
+        assertFalse(store.updateTOTPBindingUsedStep("https://taskai.example.com", 200L))
+        assertTrue(store.saveTOTPBinding("https://taskai.example.com", "JBSWY3DPEHPK3PXP", 100L))
+        assertFalse(store.updateTOTPBindingUsedStep("https://other.example.com", 200L))
+        assertEquals(100L, store.loadTOTPBinding("https://taskai.example.com")?.confirmStep)
+        assertTrue(store.updateTOTPBindingUsedStep("https://taskai.example.com:443", 200L))
+        assertEquals(200L, store.loadTOTPBinding("https://taskai.example.com")?.confirmStep)
+        assertTrue(storage.values.values.none { it.contains("JBSWY3DPEHPK3PXP") && it.contains("taskai.example.com") })
     }
 
     @Test
@@ -124,5 +189,14 @@ class CredentialStoreTest {
         assertFalse(shouldAutoLoginCpolar(hasRestoredSession = true, hasCredentials = true, attempted = false))
         assertFalse(shouldAutoLoginCpolar(hasRestoredSession = false, hasCredentials = false, attempted = false))
         assertFalse(shouldAutoLoginCpolar(hasRestoredSession = false, hasCredentials = true, attempted = true))
+    }
+
+    @Test
+    fun autoLoginTaskAIRequiresSavedPasswordBoundTOTPAndNoAttempt() {
+        assertTrue(shouldAutoLoginTaskAI(hasSavedPassword = true, hasBoundTOTP = true, attempted = false))
+        assertFalse(shouldAutoLoginTaskAI(hasSavedPassword = false, hasBoundTOTP = true, attempted = false))
+        assertFalse(shouldAutoLoginTaskAI(hasSavedPassword = true, hasBoundTOTP = false, attempted = false))
+        assertFalse(shouldAutoLoginTaskAI(hasSavedPassword = true, hasBoundTOTP = true, attempted = true))
+        assertFalse(shouldAutoLoginTaskAI(hasSavedPassword = true, hasBoundTOTP = true, attempted = false, suppressed = true))
     }
 }

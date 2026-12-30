@@ -18,6 +18,8 @@ import androidx.lifecycle.viewModelScope
 import com.taskai.remote.AndroidKeystoreCipher
 import com.taskai.remote.CredentialStore
 import com.taskai.remote.SharedPreferencesCredentialStorage
+import com.taskai.remote.StoredTOTPBinding
+import com.taskai.remote.shouldAutoLoginTaskAI
 import com.taskai.remote.model.AgentCatalog
 import com.taskai.remote.model.AgentDetailPage
 import com.taskai.remote.model.AgentEvent
@@ -80,6 +82,10 @@ import com.taskai.remote.net.RemoteApiClient
 import com.taskai.remote.net.RemoteEventSocket
 import com.taskai.remote.net.RemoteException
 import com.taskai.remote.net.SessionStore
+import com.taskai.remote.totp.decodeTotpSecret
+import com.taskai.remote.totp.loginTOTPStep
+import com.taskai.remote.totp.totpCodeAtStep
+import com.taskai.remote.totp.totpStepAt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -124,6 +130,8 @@ private sealed interface TerminalOp {
     data class Resize(val taskId: String, val terminalId: String, val columns: Int, val rows: Int) : TerminalOp
 }
 
+private data class LoginTOTPResult(val code: String, val step: Long? = null)
+
 /** 应用级状态容器：远程接口、事件连接、共享数据与本端界面状态。 */
 class TaskAIViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("taskai", 0)
@@ -146,6 +154,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _loginError = MutableStateFlow("")
     val loginError: StateFlow<String> = _loginError
+
+    private val _totpBinding = MutableStateFlow<StoredTOTPBinding?>(null)
+    val totpBinding: StateFlow<StoredTOTPBinding?> = _totpBinding
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<String> = _connectionState
@@ -274,10 +285,16 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     private var lastTaskRefreshAt = 0L
+    private var autoLoginAttempted = false
+    private var suppressAutoLogin = false
+    private var totpBindingDialogOpen = false
+    private var pendingAuthFailure = false
+    private var logoutInProgress = false
 
     init {
         api.onAuthFailure = { onAuthFailure() }
         launchTerminalOpProcessor()
+        refreshTOTPBinding()
         checkSession()
     }
 
@@ -311,6 +328,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         }
         prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
         _serverUrl.value = normalized
+        autoLoginAttempted = false
+        suppressAutoLogin = false
+        refreshTOTPBinding()
         resetRemoteState()
         checkSession()
     }
@@ -319,6 +339,9 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         eventSocket.disconnect()
         prefs.edit().remove(KEY_SERVER_URL).apply()
         _serverUrl.value = ""
+        autoLoginAttempted = false
+        suppressAutoLogin = false
+        refreshTOTPBinding()
         resetRemoteState()
         _sessionGate.value = SessionGate.CHECKING
         _loginError.value = ""
@@ -327,6 +350,37 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     fun savedAdminPassword(): String = credentialStore.loadAdminPassword().orEmpty()
 
     fun hasSavedCpolarCredentials(): Boolean = credentialStore.loadCpolarCredentials() != null
+
+    /** 刷新当前服务器对应的本机 TOTP 绑定状态。 */
+    private fun refreshTOTPBinding() {
+        _totpBinding.value = credentialStore.loadTOTPBinding(_serverUrl.value)
+    }
+
+    /** 保存本机 TOTP 绑定并刷新状态；未配置服务器或加密失败时返回 false。 */
+    fun saveTOTPBinding(secret: String, confirmStep: Long): Boolean {
+        val saved = credentialStore.saveTOTPBinding(_serverUrl.value, secret, confirmStep)
+        if (saved) {
+            autoLoginAttempted = false
+            refreshTOTPBinding()
+        }
+        return saved
+    }
+
+    /** 移除本机 TOTP 绑定并刷新状态。 */
+    fun removeTOTPBinding() {
+        credentialStore.clearTOTPBinding()
+        refreshTOTPBinding()
+    }
+
+    /** 记录本机 TOTP 绑定对话框是否打开；重新绑定会注销当前会话，关闭对话框时再补处理期间收到的 401。 */
+    @Synchronized
+    fun setTotpBindingDialogOpen(open: Boolean) {
+        totpBindingDialogOpen = open
+        if (!open && pendingAuthFailure) {
+            pendingAuthFailure = false
+            checkSession()
+        }
+    }
 
     private fun resetRemoteState() {
         _tasks.value = emptyList()
@@ -373,10 +427,11 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
             _loginError.value = ""
             try {
                 if (api.authStatus()) {
+                    autoLoginAttempted = false
                     _sessionGate.value = SessionGate.AUTHENTICATED
                     connectEvents()
                     loadInitialData()
-                } else {
+                } else if (!maybeAutoLogin()) {
                     _sessionGate.value = SessionGate.UNAUTHENTICATED
                 }
             } catch (error: Exception) {
@@ -387,9 +442,15 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun login(password: String, totp: String, rememberPassword: Boolean) {
+        autoLoginAttempted = false
+        submitLogin(password, totp, rememberPassword, autoAttempt = false)
+    }
+
+    /** 提交登录；验证码为空时使用当前服务器的本机 TOTP 绑定现算验证码。 */
+    private fun submitLogin(password: String, totpInput: String, rememberPassword: Boolean, autoAttempt: Boolean) {
         if (_loginBusy.value) return
+        _loginBusy.value = true
         viewModelScope.launch {
-            _loginBusy.value = true
             _loginError.value = ""
             try {
                 val deviceName = listOf(Build.MANUFACTURER, Build.MODEL)
@@ -397,47 +458,111 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     .filter { it.isNotEmpty() }
                     .joinToString(" ")
                     .ifEmpty { "Android 手机" }
-                api.login(password, totp, deviceName)
+                val totp = resolveLoginTOTPCode(totpInput)
+                api.login(password, totp.code, deviceName)
+                if (totp.step != null) {
+                    credentialStore.updateTOTPBindingUsedStep(_serverUrl.value, totp.step)
+                    refreshTOTPBinding()
+                }
                 if (rememberPassword) {
                     credentialStore.saveAdminPassword(password)
                 } else {
                     credentialStore.clearAdminPassword()
                 }
+                autoLoginAttempted = false
+                suppressAutoLogin = false
                 _sessionGate.value = SessionGate.AUTHENTICATED
                 connectEvents()
                 loadInitialData()
             } catch (error: Exception) {
                 _loginError.value = errorMessage(error)
+                if (autoAttempt || _sessionGate.value == SessionGate.CHECKING) {
+                    _sessionGate.value = SessionGate.UNAUTHENTICATED
+                }
             } finally {
                 _loginBusy.value = false
             }
         }
     }
 
+    /** 手动输入优先；否则按当前时间步现算验证码，并避开 PC 确认绑定或上次登录已消耗的时间步。 */
+    private fun resolveLoginTOTPCode(totpInput: String): LoginTOTPResult {
+        val manual = totpInput.trim()
+        if (manual.isNotEmpty()) return LoginTOTPResult(manual)
+        val binding = credentialStore.loadTOTPBinding(_serverUrl.value)
+            ?: throw IllegalStateException("请先绑定本机 TOTP 或输入验证码")
+        val secret = decodeTotpSecret(binding.secret)
+            ?: throw IllegalStateException("本机 TOTP 密钥无效，请重新绑定")
+        val nowStep = totpStepAt(System.currentTimeMillis() / 1000L)
+        val step = loginTOTPStep(nowStep, binding.confirmStep)
+        return LoginTOTPResult(totpCodeAtStep(secret, step), step)
+    }
+
+    /** 满足“已保存密码 + 已绑定本机 TOTP + 本轮未尝试 + 未被退出登录抑制”时自动登录一次。 */
+    @Synchronized
+    private fun maybeAutoLogin(): Boolean {
+        if (_loginBusy.value || logoutInProgress) return false
+        refreshTOTPBinding()
+        val password = credentialStore.loadAdminPassword().orEmpty()
+        val eligible = shouldAutoLoginTaskAI(
+            hasSavedPassword = password.isNotEmpty(),
+            hasBoundTOTP = _totpBinding.value != null,
+            attempted = autoLoginAttempted,
+            suppressed = suppressAutoLogin,
+        )
+        if (!eligible) return false
+        autoLoginAttempted = true
+        submitLogin(password, totpInput = "", rememberPassword = true, autoAttempt = true)
+        return true
+    }
+
     fun logout() {
+        if (logoutInProgress) return
+        logoutInProgress = true
+        val previousSuppress = suppressAutoLogin
+        val previousAttempted = autoLoginAttempted
+        suppressAutoLogin = true
+        autoLoginAttempted = true
         viewModelScope.launch {
             try {
                 api.logout()
             } catch (error: Exception) {
+                logoutInProgress = false
+                suppressAutoLogin = previousSuppress
+                autoLoginAttempted = previousAttempted
                 showError(error)
                 return@launch
             }
             credentialStore.clearAdminPassword()
+            suppressAutoLogin = true
+            autoLoginAttempted = true
             sessionStore.clear()
             eventSocket.disconnect()
             resetRemoteState()
             _sessionGate.value = SessionGate.UNAUTHENTICATED
+            logoutInProgress = false
             showMessage("已退出登录")
         }
     }
 
+    @Synchronized
     private fun onAuthFailure() {
+        if (_loginBusy.value || logoutInProgress) return
+        if (totpBindingDialogOpen) {
+            pendingAuthFailure = true
+            sessionStore.clear()
+            eventSocket.disconnect()
+            return
+        }
         sessionStore.clear()
         eventSocket.disconnect()
-        _sessionGate.value = SessionGate.UNAUTHENTICATED
-        _loginError.value = "登录已失效，请重新登录"
         resetRemoteState()
-        showError(RemoteException(401, "unauthorized", "登录已失效，请重新登录"))
+        _sessionGate.value = SessionGate.CHECKING
+        if (!maybeAutoLogin()) {
+            _sessionGate.value = SessionGate.UNAUTHENTICATED
+            _loginError.value = "登录已失效，请重新登录"
+            showError(RemoteException(401, "unauthorized", "登录已失效，请重新登录"))
+        }
     }
 
     private fun connectEvents() {

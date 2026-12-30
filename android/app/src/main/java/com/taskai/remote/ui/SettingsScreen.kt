@@ -119,6 +119,7 @@ fun SettingsScreen(viewModel: TaskAIViewModel, onBack: () -> Unit) {
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
     val localUi by viewModel.localUi.collectAsStateWithLifecycle()
     val agentCatalog by viewModel.agentCatalog.collectAsStateWithLifecycle()
+    val totpBinding by viewModel.totpBinding.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf<SettingsRecord?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -130,6 +131,11 @@ fun SettingsScreen(viewModel: TaskAIViewModel, onBack: () -> Unit) {
     var templateEditorTarget by remember { mutableStateOf<TaskTemplate?>(null) }
     var statusHelpOpen by remember { mutableStateOf(false) }
     var themeExpanded by remember { mutableStateOf(false) }
+    var showTotpBindDialog by remember { mutableStateOf(false) }
+
+    if (showTotpBindDialog) {
+        TotpBindDialog(viewModel) { showTotpBindDialog = false }
+    }
 
     LaunchedEffect(agentCatalog) {
         if (agentCatalog == null) viewModel.loadAgentCatalog(silent = true)
@@ -208,6 +214,18 @@ fun SettingsScreen(viewModel: TaskAIViewModel, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             LocalBackgroundSection(viewModel, localUi.localBackgroundImagePath, localUi.localBackgroundVideoPath)
+
+            SectionCard(title = "本机 TOTP 绑定") {
+                Text(
+                    if (totpBinding != null) "已绑定本机 TOTP，登录时自动生成验证码。" else "未绑定本机 TOTP，登录时需要手动输入验证码。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { showTotpBindDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (totpBinding != null) "管理本机 TOTP 绑定" else "绑定本机 TOTP")
+                }
+            }
 
             SectionCard(title = "工作区与外观") {
                 OutlinedTextField(
