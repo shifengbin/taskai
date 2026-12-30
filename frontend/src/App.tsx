@@ -296,6 +296,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   const [transferError, setTransferError] = useState('')
   const terminalSnapshotSeqRef = useRef(new Map<string, number>())
   const agentSnapshotSeqRef = useRef(new Map<string, number>())
+  const timelinePageRequestSeqRef = useRef(new Map<string, number>())
   const timelineStepsRequestSeqRef = useRef(new Map<string, number>())
   const agentChatDisplayStyleRef = useRef<AgentTimelineView>('detailed')
   const appliedTimelineStyleRef = useRef<AgentTimelineView | null>(null)
@@ -451,6 +452,10 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
           terminalRestoreStartedRef.current = true
           void restoreSavedTerminals(Array.isArray(loadedSessionCatalog) ? loadedSessionCatalog : []).finally(() => setTerminalRestoreComplete(true))
         }
+		const loadedDisplayStyle = resolvedAgentChatDisplayStyle(loadedSettings.agentChatDisplayStyle)
+		// 在恢复会话前同步最新的显示样式，避免用默认 detailed 加载时间线导致精简样式渲染出错误卡片。
+		agentChatDisplayStyleRef.current = loadedDisplayStyle
+		appliedTimelineStyleRef.current = loadedDisplayStyle
 		const loadedTerminalTheme = normalizeTerminalTheme(loadedSettings.terminalTheme)
 		setSettings({...loadedSettings, terminalTheme: loadedTerminalTheme, terminalNoteTemplate: loadedSettings.terminalNoteTemplate ?? defaultTerminalNoteTemplate})
 		terminalFontFamily.current = loadedSettings.terminalFontFamily ?? ''
@@ -465,7 +470,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 		setAgentHistories(loadAllAgentHistories())
         if (!agentRestoreStartedRef.current) {
           agentRestoreStartedRef.current = true
-          void restoreOpenAgentSessions(loadedTasks)
+          void restoreOpenAgentSessions(loadedTasks, loadedDisplayStyle)
         }
         const width = clampTaskTreeWidth(loadedSettings.taskTreeWidth)
         currentTreeWidth.current = width
@@ -629,14 +634,21 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
 
   const loadSessionTimeline = async (session: AgentSessionRecord, options: {view?: AgentTimelineView; cursor?: string; prepend?: boolean; silent?: boolean} = {}): Promise<AgentTimelinePage> => {
     const view = options.view ?? timelineViewFor(session.id)
+    const requestSeq = (timelinePageRequestSeqRef.current.get(session.id) ?? 0) + 1
+    timelinePageRequestSeqRef.current.set(session.id, requestSeq)
     try {
       const page = await api.getAgentTimeline(timelineTargetFor(session), view, options.cursor ?? '', 0)
-      applyTimelinePage(session.id, page, page.view ?? view, Boolean(options.prepend))
+      // 忽略过期响应，避免旧样式的详细时间线覆盖后发起的精简时间线。
+      if (timelinePageRequestSeqRef.current.get(session.id) === requestSeq) {
+        applyTimelinePage(session.id, page, page.view ?? view, Boolean(options.prepend))
+      }
       return page
     } catch (error) {
-      setAgentHistoryPages((current) => current[session.id] ? {...current, [session.id]: {...current[session.id], loading: false}} : current)
-      if (!options.silent) {
-        showError(error, setMessage)
+      if (timelinePageRequestSeqRef.current.get(session.id) === requestSeq) {
+        setAgentHistoryPages((current) => current[session.id] ? {...current, [session.id]: {...current[session.id], loading: false}} : current)
+        if (!options.silent) {
+          showError(error, setMessage)
+        }
       }
       throw error
     }
@@ -2383,7 +2395,7 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
   }
 
   /** 启动时恢复退出前打开的聊天会话，恢复后可以继续对话。 */
-  async function restoreOpenAgentSessions(loadedTasks: TaskRecord[]) {
+  async function restoreOpenAgentSessions(loadedTasks: TaskRecord[], view: AgentTimelineView) {
     try {
       const state = loadAgentOpenState()
       if (state.sessions.length === 0) {
@@ -2409,7 +2421,6 @@ export default function App({directoryPicker = nativeDirectoryPicker}: {director
           continue
         }
         try {
-          const view = agentChatDisplayStyleRef.current
           const page = await api.getAgentTimeline({taskId: saved.taskId, agent: saved.agent, sessionRef: saved.sessionRef}, view, '', 0)
           const info = await api.resumeAgentChat(saved.taskId, saved.agent, saved.sessionRef, saved.command)
           const record: AgentSessionRecord = {...createAgentSessionRecord(info), alias: saved.alias}

@@ -1217,7 +1217,7 @@ function AgentChatViewImpl({
 
     return (
       <div key={turn.id} className="grid min-w-0 gap-3" data-testid={`agent-timeline-turn-${turn.id}`}>
-        {entries.map((entry) => renderChatItem(timelineEntryToChatItem(entry, turn.id, chat.stepDetails), `turn-${turn.id}-${entry.kind}-${entry.id}`))}
+        {entries.filter((entry) => entry.kind !== 'thinking-tools' && entry.kind !== 'tool-group').map((entry) => renderChatItem(timelineEntryToChatItem(entry, turn.id, chat.stepDetails), `turn-${turn.id}-${entry.kind}-${entry.id}`))}
         {(showSteps || hasFiles) && (
           running ? (
             <div data-testid={legacyActivityTestId} data-live="">

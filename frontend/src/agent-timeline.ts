@@ -385,7 +385,9 @@ function mapEntryKind(kind: string): AgentChatItem['kind'] {
     case 'privilege': return 'privilege'
     case 'compaction': return 'compaction'
     case 'notice': return 'notice'
-    default: return 'error'
+    case 'error': return 'error'
+    // 未知条目类型不映射为错误卡片，避免显示空白的“重试上一条消息”。
+    default: return 'notice'
   }
 }
 

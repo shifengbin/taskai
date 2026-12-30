@@ -431,6 +431,36 @@ describe('App confirmation flows', () => {
     expect(bindings.ResumeAgentChat).toHaveBeenCalledWith('task-1', 'claude', 'ref-1', '')
   })
 
+  it('启动恢复会话时按设置的精简样式加载时间线', async () => {
+    bindings.GetSettings.mockResolvedValue({
+      agentChatDisplayStyle: 'compact',
+      workspaceRoot: '/tmp/workspaces', taskTreeWidth: 360, colorScheme: 'light', shellPath: '/bin/sh', taskMenuItems: fixedTaskMenuItems,
+    })
+    saveAgentHistory({
+      taskId: 'task-1', agent: 'claude', sessionRef: 'ref-compact', title: '精简对话', mode: 'bypass', updatedAt: 1,
+    })
+    saveAgentOpenState({
+      sessions: [{taskId: 'task-1', agent: 'claude', sessionRef: 'ref-compact', title: '精简对话'}],
+      selected: {taskId: 'task-1', agent: 'claude', sessionRef: 'ref-compact'},
+    })
+    bindings.ReadAgentSessionHistory.mockResolvedValue({
+      items: [{id: 'u1', kind: 'user', text: '精简恢复消息'}], nextCursor: '', hasMore: false,
+    })
+    bindings.ResumeAgentChat.mockResolvedValue({
+      id: 'restored-compact', taskId: 'task-1', agent: 'claude', state: 'idle', mode: 'bypass', sessionRef: 'ref-compact',
+    })
+
+    render(<App/>)
+
+    expect(await screen.findByText('精简恢复消息')).toBeInTheDocument()
+    expect(bindings.GetAgentTimeline).toHaveBeenCalledWith(
+      expect.objectContaining({taskId: 'task-1', sessionRef: 'ref-compact'}),
+      'compact',
+      '',
+      0,
+    )
+  })
+
   it('启动恢复会话时使用后端原生标题覆盖旧的第一条消息标题', async () => {
     saveAgentHistory({
       taskId: 'task-1', agent: 'claude', sessionRef: 'ref-title', title: '旧的第一条消息占位', mode: 'bypass', updatedAt: 1,

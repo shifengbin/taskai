@@ -180,6 +180,24 @@ describe('AgentChatView unified timeline rendering', () => {
     expect(screen.getByTestId('agent-timeline-file-/repo/auth.ts').querySelector('.agent-compact-steps-add')).toHaveTextContent('+12')
   })
 
+  it('does not render detailed grouped entries as empty error cards in compact style', () => {
+    const detailed = createAgentChatStateFromTimeline({
+      view: 'detailed', seq: 1,
+      turns: [{
+        id: 'turn-1', status: 'completed',
+        entries: [
+          {id: 'u1', kind: 'user', text: '问题'},
+          {id: 'g1', kind: 'thinking-tools', preview: '思考', stepIds: ['r1'], children: []},
+          {id: 'g2', kind: 'tool-group', children: []},
+          {id: 'x1', kind: 'mystery-kind', text: '未知条目'},
+        ],
+      }],
+    }, 'compact')
+    render(<AgentChatView {...baseProps} session={session()} chat={detailed} displayStyle="compact"/>)
+    expect(screen.getByText('问题')).toBeInTheDocument()
+    expect(screen.queryByText('重试上一条消息')).not.toBeInTheDocument()
+  })
+
   it('renders backend grouped detailed entries and fetches step details on expand', async () => {
     const onWatch = vi.fn()
     const onLoadDetail = vi.fn()
