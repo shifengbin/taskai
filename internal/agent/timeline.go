@@ -316,6 +316,9 @@ type timelineRawItem struct {
 }
 
 type rawTimelineTurn struct {
+	codexTurnID   string
+	codexSkill    bool
+
 	ID           string
 	Status       string
 	StartedAt    int64
@@ -880,6 +883,9 @@ func (t *Timeline) applyUserMessage(data UserMessageData, now int64) []Event {
 			t.addTurn(turn)
 			t.active = turn
 		}
+	}
+	if t.agent == AgentCodex && data.NativeRef != "" {
+		turn.codexTurnID = data.NativeRef
 	}
 	// 已有运行中轮次（例如启动通知或 turn/started 已创建）保持原轮次 ID，客户端按用户消息 ID 合并去重。
 	item := &timelineRawItem{
@@ -2215,8 +2221,12 @@ func buildRawTurnFromHistoryItems(items []HistoryItem) []*rawTimelineTurn {
 	turnIndex := 0
 	for _, item := range items {
 		if item.Kind == "user" {
-			startTurn(nonEmpty(item.ID, fmt.Sprintf("turn-%d", turnIndex)), item.Timestamp)
-			turnIndex++
+			if current == nil || item.codexTurnID == "" || item.codexTurnID != current.codexTurnID {
+				startTurn(nonEmpty(item.ID, fmt.Sprintf("turn-%d", turnIndex)), item.Timestamp)
+				current.codexTurnID = item.codexTurnID
+				current.codexSkill = item.codexSkill
+				turnIndex++
+			}
 			raw := projectHistoryItemToRaw(item, current.ID)
 			current.Items = append(current.Items, raw)
 			current.StartedAt = minPositive(current.StartedAt, item.Timestamp)
@@ -2535,4 +2545,3 @@ func agentErrorText(agentKind, message string) string {
 	}
 	return message
 }
-

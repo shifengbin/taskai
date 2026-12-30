@@ -31,6 +31,9 @@ type ExternalSessionSummary struct {
 
 // HistoryItem 是历史记录解析后交给聊天窗口的条目，字段与前端 AgentChatItem 对齐。
 type HistoryItem struct {
+	codexTurnID string
+	codexSkill  bool
+
 	ID         string `json:"id"`
 	Kind       string `json:"kind"`
 	Text       string `json:"text,omitempty"`

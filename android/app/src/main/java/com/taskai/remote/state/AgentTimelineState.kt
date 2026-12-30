@@ -1,5 +1,8 @@
 package com.taskai.remote.state
 
+import com.taskai.remote.net.RemoteException
+import kotlinx.coroutines.delay
+
 import com.taskai.remote.model.AgentAttachment
 import com.taskai.remote.model.AgentCommandsUpdatedData
 import com.taskai.remote.model.AgentCompactionData
@@ -812,4 +815,43 @@ fun applyAgentSessionEventToSessions(
         updated
     }
     return if (changed) next else sessions
+}
+
+/** 每次读取只对临时网络或服务端故障自动重试一次。 */
+internal suspend fun <Result> readTimelinePage(fetch: suspend () -> Result): Result {
+    try {
+        return fetch()
+    } catch (error: RemoteException) {
+        if (error.code != "network_error" && error.status !in 500..599 && error.status != 408) throw error
+        delay(350)
+        return fetch()
+    }
+}
+
+/** 读取失败保留现有内容，手动重试前结束加载提示。 */
+internal fun AgentTimelineState.loadFailed(reason: String): AgentTimelineState =
+    copy(loading = false, error = reason.ifBlank { "聊天记录加载失败" })
+
+/** 一次读取独立保存到达的事件，旧请求不能消费新请求的数据。 */
+internal class TimelineLoad(val view: String) {
+    val events = mutableListOf<AgentEvent>()
+
+    /** 快照过期或事件断号时重新拉取。 */
+    fun after(seq: Long, previous: Long): List<AgentEvent> {
+        var last = seq
+        if (seq < previous) throw RemoteException(503, "timeline_stale", "聊天记录已更新，请重新加载")
+        return events.filter { event ->
+            if (event.seq == 0L) return@filter true
+            if (event.seq <= last) return@filter false
+            if (event.seq > last + 1) throw RemoteException(503, "timeline_gap", "消息不连续，请重新加载")
+            last = event.seq
+            true
+        }
+    }
+}
+
+/** 同一次接管只允许一个同视图请求，切换视图时失效旧请求。 */
+internal fun MutableMap<String, TimelineLoad>.beginTimelineLoad(id: String, view: String): TimelineLoad? {
+    if (this[id]?.view == view) return null
+    return TimelineLoad(view).also { this[id] = it }
 }

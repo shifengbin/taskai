@@ -707,6 +707,7 @@ fun AgentChatScreen(
                         GoalBanner(goal, compactPalette = if (compactStyle) compactPalette else null)
                     }
                 }
+                TimelineLoadStatus(chat) { viewModel.retryTimeline(session, desiredTimelineView) }
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val loadOlderTimeline: () -> Unit = {
                         if (!chat.loadingOlder) {
@@ -714,7 +715,7 @@ fun AgentChatScreen(
                         }
                     }
                     if (compactStyle) {
-                        if (chat.turns.isEmpty() && !chat.loading) {
+                        if (chat.turns.isEmpty() && !chat.loading && chat.error == null) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(
                                     "输入消息开始与 ${agentDisplayName(session.info.agent)} 对话",
@@ -773,7 +774,7 @@ fun AgentChatScreen(
                                 }
                             }
                         }
-                    } else if (chat.turns.isEmpty() && !chat.loading) {
+                    } else if (chat.turns.isEmpty() && !chat.loading && chat.error == null) {
                         EmptyHint(if (session.state == "starting") "正在启动代理会话…" else "还没有聊天记录")
                     } else {
                         LazyColumn(
@@ -3136,4 +3137,18 @@ private fun queryDisplayName(context: android.content.Context, uri: Uri): String
         }
     }
     return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "附件"
+}
+
+/** 两种聊天样式共用的时间线加载和重试入口。 */
+@Composable
+internal fun TimelineLoadStatus(chat: AgentTimelineState, retry: () -> Unit) {
+    if (!chat.loading && chat.error == null) return
+    Column(Modifier.fillMaxWidth().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (chat.loading) {
+            Text("正在加载聊天记录…")
+        } else {
+            Text("聊天记录加载失败：${chat.error}")
+            TextButton(onClick = retry) { Text("重新加载") }
+        }
+    }
 }

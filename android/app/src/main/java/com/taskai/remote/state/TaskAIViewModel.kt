@@ -250,8 +250,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     private val reportedTitles = ConcurrentHashMap<String, String>()
     private val agentSnapshotSeq = ConcurrentHashMap<String, Long>()
     private val hydratedAgentSessions = ConcurrentHashMap.newKeySet<String>()
-    private val hydratingAgentSessions = ConcurrentHashMap.newKeySet<String>()
-    private val pendingAgentEvents = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedQueue<AgentEvent>>()
+    private val timelineLoads = mutableMapOf<String, TimelineLoad>()
     private val resyncingSessions = ConcurrentHashMap.newKeySet<String>()
     private var firstConnectionHandled = false
     private val sessionCatalogSequence = AtomicLong()
@@ -404,8 +403,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         reportedTitles.clear()
         agentSnapshotSeq.clear()
         hydratedAgentSessions.clear()
-        hydratingAgentSessions.clear()
-        pendingAgentEvents.clear()
+        timelineLoads.clear()
         resyncingSessions.clear()
         autoSteeringSessions.clear()
         lastVisualReportAt.clear()
@@ -734,8 +732,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     /** 清理单条代理会话在 Android 本端的缓存、聊天状态和本地打开记录。 */
     private fun forgetAgentSessionRuntime(session: AgentSessionRecord, clearRecord: Boolean) {
         hydratedAgentSessions.remove(session.id)
-        hydratingAgentSessions.remove(session.id)
-        pendingAgentEvents.remove(session.id)
+        timelineLoads.remove(session.id)
         resyncingSessions.remove(session.id)
         agentSnapshotSeq.remove(session.id)
         if (clearRecord) {
@@ -919,7 +916,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 _terminals.update { applyRealtimeStatusToTerminals(it, status) }
             }
             "task-terminal:event" -> decodeEvent<TerminalEvent>(data)?.let { handleTerminalEvent(it) }
-            "task-agent:event" -> decodeEvent<AgentEvent>(data)?.let { handleAgentEvent(it) }
+            "task-agent:event" -> decodeEvent<AgentEvent>(data)?.let { viewModelScope.launch { handleAgentEvent(it) } }
             "task-privilege:requested" -> decodeEvent<PrivilegeRequestData>(data)?.let { request ->
                 if (request.requestId.isNotBlank()) {
                     _privilegeRequests.update { current ->
@@ -947,7 +944,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }
-            "session-transferred:event" -> decodeEvent<SessionTransferredEvent>(data)?.let { handleSessionTransferred(it) }
+            "session-transferred:event" -> decodeEvent<SessionTransferredEvent>(data)?.let { viewModelScope.launch { handleSessionTransferred(it) } }
             "task-script:error" -> data?.let { showErrorText(it.toString().trim('"')) }
         }
     }
@@ -990,8 +987,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 forgetAgentSessionRuntime(transferredAgent, clearRecord = true)
             } else {
                 hydratedAgentSessions.remove(event.sessionId)
-                hydratingAgentSessions.remove(event.sessionId)
-                pendingAgentEvents.remove(event.sessionId)
+                timelineLoads.remove(event.sessionId)
                 resyncingSessions.remove(event.sessionId)
                 agentSnapshotSeq.remove(event.sessionId)
                 _agentSessions.update { current -> current.filterNot { it.id == event.sessionId } }
@@ -1089,13 +1085,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
                 viewModelScope.launch { syncOpenAgentState(session) }
                 val newRef = decodeEvent<AgentSessionReadyData>(event.data)?.sessionRef?.trim().orEmpty()
                 val oldRef = previousSession?.info?.sessionRef.orEmpty()
-                if (newRef.isNotEmpty() && newRef != oldRef && sessionId !in hydratingAgentSessions) {
+                if (newRef.isNotEmpty() && newRef != oldRef && sessionId !in timelineLoads) {
                     viewModelScope.launch { reloadSessionTimeline(session) }
                 }
             }
         }
-        if (sessionId in hydratingAgentSessions) {
-            pendingAgentEvents.getOrPut(sessionId) { java.util.concurrent.ConcurrentLinkedQueue() }.add(event)
+        timelineLoads[sessionId]?.let { load ->
+            load.events.add(event)
             return
         }
         applyAgentEventToTimeline(sessionId, event)
@@ -1229,14 +1225,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         return try {
             val info = api.call<AgentSessionInfo>("GetAgentSession", s(entry.taskId), s(entry.sessionId))
             val record = registerAgentSession(info)
-            // 所有权变化后强制重新拉取时间线，避免复用之前失败或过期的聊天状态。
-            hydratedAgentSessions.remove(record.id)
-            hydratingAgentSessions.remove(record.id)
-            pendingAgentEvents.remove(record.id)
-            resyncingSessions.remove(record.id)
-            agentSnapshotSeq.remove(record.id)
-            _agentTimelineStates.update { it - record.id }
-            hydrateAgentSession(record)
+            retryTimeline(record, timelineDefaultView())
             record
         } catch (error: Exception) {
             showError(error)
@@ -1800,37 +1789,44 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
 
     /** 从统一时间线接口拉取快照并替换本地视图，保留展开状态并重新登记订阅。 */
     suspend fun hydrateAgentSession(session: AgentSessionRecord, viewOverride: String? = null, silent: Boolean = false) {
-        if (viewOverride == null && !hydratedAgentSessions.add(session.id)) return
-        hydratedAgentSessions.add(session.id)
-        if (!hydratingAgentSessions.add(session.id)) return
-        pendingAgentEvents.remove(session.id)
-        val view = viewOverride ?: _agentTimelineStates.value[session.id]?.view ?: timelineDefaultView()
-        var timelineSeq = 0L
-        var applied = false
+        val id = session.id
+        val existing = _agentTimelineStates.value[id]
+        val view = viewOverride ?: existing?.view ?: timelineDefaultView()
+        if (viewOverride == null && id in hydratedAgentSessions) return
+        val load = timelineLoads.beginTimelineLoad(id, view) ?: return
+        _agentTimelineStates.update { states ->
+            val state = states[id] ?: createEmptyTimelineState(view)
+            states + (id to state.copy(view = view, loading = true, error = null))
+        }
         try {
-            val page = api.getAgentTimeline(agentTimelineTarget(session), view, "", 0)
-            timelineSeq = page.seq
-            agentSnapshotSeq[session.id] = maxOf(agentSnapshotSeq[session.id] ?: 0L, page.seq)
+            val (page, pending) = readTimelinePage {
+                if (timelineLoads[id] !== load) throw kotlinx.coroutines.CancellationException()
+                val result = api.getAgentTimeline(agentTimelineTarget(session), view, "", 0)
+                result to load.after(result.seq, existing?.seq ?: 0L)
+            }
+            if (timelineLoads[id] !== load) return
+            agentSnapshotSeq[id] = maxOf(agentSnapshotSeq[id] ?: 0L, page.seq)
             applyTimelineSnapshot(session, page, view)
-            applied = true
-            val state = _agentTimelineStates.value[session.id]
-            if (state != null) registerTimelineWatch(session, state)
+            pending.forEach { applyAgentEventToTimeline(id, it) }
+            hydratedAgentSessions.add(id)
+            _agentTimelineStates.value[id]?.let { registerTimelineWatch(session, it) }
         } catch (error: Exception) {
-            hydratedAgentSessions.remove(session.id)
-            pendingAgentEvents.remove(session.id)
-            if (!silent && selectedAgentSessionId == session.id && (error as? RemoteException)?.code != "session_not_owned") {
+            if (timelineLoads[id] !== load) return
+            hydratedAgentSessions.remove(id)
+            if ((error as? RemoteException)?.code in setOf("session_not_owned", "session_not_found", "agent_session_not_found", "session_ended")) {
+                forgetAgentSessionRuntime(session, clearRecord = true)
                 showError(error)
+                refreshSessionCatalog()
+                return
             }
+            _agentTimelineStates.update { states ->
+                val state = states[id] ?: return@update states
+                states + (id to state.loadFailed(errorMessage(error)))
+            }
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            if (!silent && selectedAgentSessionId == id) showError(error)
         } finally {
-            hydratingAgentSessions.remove(session.id)
-            val remaining = pendingAgentEvents.remove(session.id)
-            if (applied && remaining != null) {
-                while (true) {
-                    val event = remaining.poll() ?: break
-                    if (event.seq > 0 && event.seq <= timelineSeq) continue
-                    applyAgentEventToTimeline(session.id, event)
-                }
-            }
+            timelineLoads.remove(id, load)
         }
     }
 
@@ -1854,13 +1850,13 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
     fun switchAgentTimelineView(session: AgentSessionRecord, view: String) {
         val normalized = if (view == AGENT_TIMELINE_VIEW_COMPACT) AGENT_TIMELINE_VIEW_COMPACT else AGENT_TIMELINE_VIEW_DETAILED
         val current = _agentTimelineStates.value[session.id]
-        if (current != null && current.view == normalized && current.loaded) return
-        hydratedAgentSessions.remove(session.id)
-        _agentTimelineStates.update { states ->
-            val state = states[session.id] ?: createEmptyTimelineState(normalized)
-            states + (session.id to state.copy(view = normalized, loading = true, error = null))
-        }
-        viewModelScope.launch { hydrateAgentSession(session, viewOverride = normalized, silent = true) }
+        if (current?.view == normalized && (current.loaded || current.error != null)) return
+        retryTimeline(session, normalized)
+    }
+
+    /** 手动重试只重读当前会话。 */
+    fun retryTimeline(session: AgentSessionRecord, view: String) {
+        viewModelScope.launch { hydrateAgentSession(session, viewOverride = view, silent = true) }
     }
 
     suspend fun listAgentSessionHistory(taskId: String): List<AgentHistorySummary>? {
@@ -2413,8 +2409,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         _agentTimelineStates.update { it - session.id }
         _agentQueues.update { it - session.id }
         hydratedAgentSessions.remove(session.id)
-        hydratingAgentSessions.remove(session.id)
-        pendingAgentEvents.remove(session.id)
+        timelineLoads.remove(session.id)
         agentSnapshotSeq.remove(session.id)
         removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
         viewModelScope.launch {
@@ -2519,8 +2514,7 @@ class TaskAIViewModel(application: Application) : AndroidViewModel(application) 
         _agentTimelineStates.update { it - session.id }
         _agentQueues.update { it - session.id }
         hydratedAgentSessions.remove(session.id)
-        hydratingAgentSessions.remove(session.id)
-        pendingAgentEvents.remove(session.id)
+        timelineLoads.remove(session.id)
         agentSnapshotSeq.remove(session.id)
         removeOpenSession("agent", session.taskId, session.id, session.info.sessionRef, session.info.agent)
     }

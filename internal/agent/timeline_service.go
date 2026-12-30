@@ -39,7 +39,16 @@ func (manager *Manager) getTimeline(target TimelineTarget, view, cursor string, 
 			return TimelinePage{}, newTimelineError("agent_session_not_found", "代理会话不存在或已结束")
 		}
 		info := session.Info()
-		historyTurns, historyPlan, _ := manager.historyTurnsForSession(session, info)
+		historyTurns, historyPlan, historyErr := manager.historyTurnsForSession(session, info)
+		if historyErr != nil && info.Agent == AgentCodex {
+			var cause *TimelineError
+			session.mu.Lock()
+			restored := session.resumeRef != "" || session.forkRef != ""
+			session.mu.Unlock()
+			if restored || !errors.As(historyErr, &cause) || cause.Code != "session_history_not_found" {
+				return TimelinePage{}, newTimelineError("session_history_unavailable", "暂时无法读取 Codex 历史，请重新加载")
+			}
+		}
 		page := TimelinePage{View: view, Info: &info}
 		var pageErr error
 		session.timeline.WithTurns(func(liveTurns []*rawTimelineTurn, seq uint64, state TimelineSessionState) {
@@ -357,116 +366,183 @@ func timelineHistoryError(err error) error {
 
 const timelineTurnMatchWindowMS = int64(10 * time.Minute / time.Millisecond)
 
-// mergeTimelineTurns 合并原生历史轮次与实时轮次；同一用户消息按轮次 ID、原生消息引用或用户消息内容对齐，实时轮次优先。
-func mergeTimelineTurns(historyTurns, liveTurns []*rawTimelineTurn) []*rawTimelineTurn {
-	merged := append([]*rawTimelineTurn(nil), historyTurns...)
-	claimed := make([]bool, len(merged))
-	indexByID := make(map[string]int, len(merged))
-	indexByUserID := make(map[string]int, len(merged))
-	indexTurn := func(index int, turn *rawTimelineTurn) {
+// mergeTimelineTurns 先按原生轮次和消息标识对齐，再把独立实时轮次插入历史间隙。
+func mergeTimelineTurns(history, live []*rawTimelineTurn) []*rawTimelineTurn {
+	if len(history) == 0 {
+		return live
+	}
+	if len(live) == 0 {
+		return history
+	}
+	merged := append([]*rawTimelineTurn(nil), history...)
+	byTurn := make(map[string]int, len(history))
+	byID := make(map[string]int, len(history))
+	byMessage := make(map[string]int, len(history))
+	for index, turn := range history {
 		if turn == nil {
-			return
+			continue
+		}
+		if turn.codexTurnID != "" {
+			byTurn[turn.codexTurnID] = index
 		}
 		if turn.ID != "" {
-			indexByID[turn.ID] = index
+			byID[turn.ID] = index
 		}
 		for _, item := range turn.Items {
 			if item != nil && item.Kind == "user" && item.ID != "" {
-				indexByUserID[item.ID] = index
+				byMessage[item.ID] = index
 			}
 		}
 	}
-	for index, turn := range merged {
-		indexTurn(index, turn)
-	}
-	searchFrom := 0
-	for _, liveTurn := range liveTurns {
-		if liveTurn == nil {
+	claimed := make([]bool, len(history))
+	matches := make([]int, len(live))
+	for index, turn := range live {
+		matches[index] = -1
+		if turn == nil {
 			continue
 		}
-		match := -1
-		if liveTurn.ID != "" {
-			if index, found := indexByID[liveTurn.ID]; found && !claimed[index] {
-				match = index
-			}
+		match, found := byTurn[turn.codexTurnID]
+		if !found {
+			match, found = byID[turn.ID]
 		}
-		// 实时轮次使用客户端消息 ID，原生历史使用写入日志的消息 UUID；通过 NativeRef 对齐同一用户消息。
-		if match < 0 {
-			for _, item := range liveTurn.Items {
-				if item == nil || item.Kind != "user" {
+		if !found {
+			for _, item := range turn.Items {
+				if item == nil || item.Kind != "user" || item.NativeRef == "" {
 					continue
 				}
-				ref := strings.TrimSpace(item.NativeRef)
-				if ref == "" {
-					continue
+				match, found = byTurn[item.NativeRef]
+				if !found && turn.codexTurnID == "" {
+					match, found = byMessage[item.NativeRef]
 				}
-				if index, found := indexByUserID[ref]; found && !claimed[index] {
-					match = index
+				if found {
 					break
 				}
 			}
 		}
-		// Codex 等代理的原生用户消息标识与实时定位不一致，按相同用户内容与相近时间回退匹配。
-		if match < 0 {
-			match = matchTimelineTurnByUser(merged, claimed, liveTurn, searchFrom)
-		}
-		if match >= 0 {
-			merged[match] = liveTurn
+		if found && !claimed[match] && compatibleTurns(history[match], turn) {
 			claimed[match] = true
-			indexTurn(match, liveTurn)
-			searchFrom = match + 1
+			matches[index] = match
+		}
+	}
+	next := len(history)
+	for index := len(live) - 1; index >= 0; index-- {
+		turn := live[index]
+		if turn == nil {
 			continue
 		}
-		index := len(merged)
-		merged = append(merged, liveTurn)
-		claimed = append(claimed, true)
-		indexTurn(index, liveTurn)
+		match := matches[index]
+		if match < 0 {
+			match = matchTimelineTurnByUser(history[:next], claimed, turn)
+			matches[index] = match
+		}
+		if match >= 0 {
+			claimed[match] = true
+			merged[match] = withHistoryReplies(history[match], turn)
+			next = match
+		}
 	}
-	return merged
+	result := make([]*rawTimelineTurn, 0, len(history)+len(live))
+	start := 0
+	for index, turn := range live {
+		if turn == nil {
+			continue
+		}
+		if match := matches[index]; match >= 0 {
+			if match >= start {
+				result = append(result, merged[start:match+1]...)
+				start = match + 1
+			}
+			continue
+		}
+		for start < len(history) && !claimed[start] && (turn.StartedAt == 0 || history[start].StartedAt <= turn.StartedAt) {
+			result = append(result, history[start])
+			start++
+		}
+		result = append(result, turn)
+	}
+	return append(result, merged[start:]...)
 }
 
-// matchTimelineTurnByUser 按用户消息内容匹配历史轮次；存在时间戳时要求时间接近，缺失时间戳时按顺序匹配。
-func matchTimelineTurnByUser(merged []*rawTimelineTurn, claimed []bool, liveTurn *rawTimelineTurn, searchFrom int) int {
-	liveKey, ok := rawTurnUserKey(liveTurn)
+// compatibleTurns 排除文字相同但原生轮次不同的消息。
+func compatibleTurns(history, live *rawTimelineTurn) bool {
+	return history.codexTurnID == "" || live.codexTurnID == "" || history.codexTurnID == live.codexTurnID
+}
+
+// matchTimelineTurnByUser 仅在旧记录可唯一定位时按文本和时间回退。
+func matchTimelineTurnByUser(history []*rawTimelineTurn, claimed []bool, live *rawTimelineTurn) int {
+	key, ok := rawTurnUserKey(live)
 	if !ok {
 		return -1
 	}
 	candidate := -1
-	var bestDiff int64 = -1
-	hasTimestamps := false
-	for index, turn := range merged {
-		if claimed[index] {
+	for index, turn := range history {
+		if claimed[index] || turn == nil || !compatibleTurns(turn, live) {
 			continue
 		}
-		key, found := rawTurnUserKey(turn)
-		if !found || key != liveKey {
+		diff := turn.StartedAt - live.StartedAt
+		if turn.StartedAt > 0 && live.StartedAt > 0 && (diff > timelineTurnMatchWindowMS || diff < -timelineTurnMatchWindowMS) {
 			continue
 		}
-		if turn.StartedAt > 0 && liveTurn.StartedAt > 0 {
-			hasTimestamps = true
-			diff := turn.StartedAt - liveTurn.StartedAt
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= timelineTurnMatchWindowMS && (bestDiff < 0 || diff < bestDiff) {
-				bestDiff = diff
-				candidate = index
-			}
-		}
-	}
-	if candidate >= 0 || hasTimestamps {
-		return candidate
-	}
-	for index := searchFrom; index < len(merged); index++ {
-		if claimed[index] {
+		text, found := rawTurnUserKey(turn)
+		if !found {
 			continue
 		}
-		key, found := rawTurnUserKey(merged[index])
-		if found && key == liveKey {
-			return index
+		if turn.codexSkill && key != text {
+			_, args, _ := strings.Cut(text, " ")
+			text = strings.TrimSpace(args)
+		}
+		if text != key {
+			continue
+		}
+		if candidate >= 0 {
+			return -1
+		}
+		candidate = index
+	}
+	return candidate
+}
+
+// withHistoryReplies 将实时流缺少的 Codex 回复放回相邻消息之间，避免修改缓存。
+func withHistoryReplies(history, live *rawTimelineTurn) *rawTimelineTurn {
+	if history.codexTurnID == "" && live.codexTurnID == "" && !history.codexSkill {
+		return live
+	}
+	positions := make(map[string]int)
+	for index, item := range live.Items {
+		if item.Kind == "assistant" {
+			positions[item.ID] = index
 		}
 	}
-	return -1
+	var items []*timelineRawItem
+	start := 0
+	for _, item := range history.Items {
+		if item.Kind != "assistant" {
+			continue
+		}
+		if pos, found := positions[item.ID]; found && pos >= start {
+			items = append(items, live.Items[start:pos+1]...)
+			start = pos + 1
+			continue
+		}
+		for start < len(live.Items) && live.Items[start].Kind != "assistant" {
+			items = append(items, live.Items[start])
+			start++
+		}
+		if start < len(live.Items) && live.Items[start].Text == item.Text {
+			items = append(items, live.Items[start])
+			start++
+			continue
+		}
+		copyItem := *item
+		copyItem.TurnID = live.ID
+		items = append(items, &copyItem)
+	}
+	if len(items) == 0 {
+		return live
+	}
+	result := *live
+	result.Items = append(items, live.Items[start:]...)
+	return &result
 }
 
 func rawTurnUserKey(turn *rawTimelineTurn) (string, bool) {

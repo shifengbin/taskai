@@ -21,6 +21,7 @@ type codexHistoryContent struct {
 }
 
 type codexHistoryPayload struct {
+	TurnID    string                       `json:"turn_id"`
 	Type      string                       `json:"type"`
 	ID        string                       `json:"id"`
 	SessionID string                       `json:"session_id"`
@@ -350,7 +351,7 @@ func mapCodexCompletedUserItem(items *[]HistoryItem, pending *[]codexPendingUser
 			textToAppend = text
 		}
 		if textToAppend != "" && !historyHasItemID(*items, payload.Item.ID) {
-			*items = append(*items, HistoryItem{ID: payload.Item.ID, Kind: "user", Text: textToAppend})
+			*items = append(*items, HistoryItem{ID: payload.Item.ID, Kind: "user", Text: textToAppend, codexSkill: isSkill})
 		}
 		return
 	}
@@ -360,6 +361,7 @@ func mapCodexCompletedUserItem(items *[]HistoryItem, pending *[]codexPendingUser
 		(*items)[itemIndex].ID = payload.Item.ID
 		if isSkill {
 			(*items)[itemIndex].Text = skillText
+			(*items)[itemIndex].codexSkill = true
 		}
 	}
 }
@@ -414,6 +416,7 @@ func parseCodexHistory(source historySource) ([]HistoryItem, *PlanState, error) 
 			capOrdinal = source.caps[fileIndex]
 		}
 		pendingUsers := make([]codexPendingUserItem, 0)
+		var turnID string
 		err := scanHistoryLines(path, func(line []byte) error {
 			var entry codexHistoryLine
 			if json.Unmarshal(line, &entry) != nil {
@@ -422,8 +425,21 @@ func parseCodexHistory(source historySource) ([]HistoryItem, *PlanState, error) 
 			if capOrdinal > 0 && entry.Ordinal >= capOrdinal {
 				return nil
 			}
+			if entry.Type == "event_msg" {
+				switch entry.Payload.Type {
+				case "task_started":
+					turnID = entry.Payload.TurnID
+					pendingUsers = nil
+				case "task_complete", "turn_aborted":
+					turnID = ""
+					pendingUsers = nil
+				}
+			}
 			itemStart := len(items)
 			defer func() {
+				for index := itemStart; index < len(items); index++ {
+					items[index].codexTurnID = turnID
+				}
 				if timestamp := parseHistoryTime(firstNonEmpty(entry.Timestamp, entry.Payload.Timestamp)); !timestamp.IsZero() {
 					millis := timestamp.UnixMilli()
 					for index := itemStart; index < len(items); index++ {
